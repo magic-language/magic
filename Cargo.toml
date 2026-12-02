@@ -1,0 +1,16 @@
+[package]
+name = "magic"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "magic_compiler"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "magic"
+path = "src/main.rs"
+
+[dependencies]
