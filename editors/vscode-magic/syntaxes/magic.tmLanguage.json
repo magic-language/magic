@@ -1,0 +1,308 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Magic",
+  "scopeName": "source.magic",
+  "fileTypes": [
+    "mg"
+  ],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "name": "punctuation.section.block.begin.magic", "match": "\\{" },
+    { "name": "punctuation.section.block.end.magic", "match": "\\}" },
+    { "include": "#contracts" },
+    { "include": "#safety" },
+    { "include": "#concurrency" },
+    { "include": "#error_ops" },
+    { "include": "#systems" },
+    { "include": "#declarations" },
+    { "include": "#control_keywords" },
+    { "include": "#types" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#operators" },
+    { "include": "#calls" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.magic",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.magic",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "patterns": [
+            { "include": "#block_comment" }
+          ]
+        }
+      ]
+    },
+    "block_comment": {
+      "name": "comment.block.magic",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        { "include": "#block_comment" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.raw.magic",
+          "begin": "r(#*)\"",
+          "end": "\"\\1"
+        },
+        {
+          "name": "string.interpolated.magic",
+          "begin": "f\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.magic",
+              "match": "(\\\\.|\\{\\{|\\}\\})"
+            },
+            {
+              "name": "meta.interpolation.magic",
+              "begin": "\\{",
+              "beginCaptures": {
+                "0": { "name": "punctuation.section.interpolation.begin.magic" }
+              },
+              "end": "\\}",
+              "endCaptures": {
+                "0": { "name": "punctuation.section.interpolation.end.magic" }
+              },
+              "patterns": [
+                { "include": "#strings" },
+                { "include": "#types" },
+                { "include": "#constants" },
+                { "include": "#numbers" },
+                { "include": "#operators" },
+                { "include": "#calls" }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.magic",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.magic",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "contracts": {
+      "patterns": [
+        {
+          "name": "keyword.control.contract.magic",
+          "match": "\\b(requires|ensures|invariant|assert)\\b"
+        },
+        {
+          "name": "variable.language.result.magic",
+          "match": "\\bresult\\b"
+        }
+      ]
+    },
+    "safety": {
+      "patterns": [
+        {
+          "name": "keyword.other.safety.magic",
+          "match": "\\b(linear|move|mut|consume|arena|needs|with)\\b"
+        },
+        {
+          "name": "support.function.arena.magic",
+          "match": "\\b(arena_bytes|arena_pos|arena_resets|arena_heap_allocs)\\b"
+        }
+      ]
+    },
+    "systems": {
+      "patterns": [
+        {
+          "name": "storage.modifier.magic",
+          "match": "\\b(?:noalias\\s+readonly|readonly)(?=\\s+[a-zA-Z_]\\w*\\s*:)"
+        },
+        {
+          "name": "keyword.control.magic",
+          "match": "\\b(?:scoped(?=\\s+let\\b)|handle(?=\\s+[a-zA-Z_]\\w*(?:\\.[a-zA-Z_]\\w*)?\\s+with\\b))"
+        },
+        {
+          "match": "\\b(effect|drop)\\s+([a-zA-Z_]\\w*)(?=\\s*[\u007b(])",
+          "captures": {
+            "1": { "name": "storage.type.magic" },
+            "2": { "name": "entity.name.type.magic" }
+          }
+        }
+      ]
+    },
+    "concurrency": {
+      "patterns": [
+        {
+          "name": "keyword.control.concurrency.magic",
+          "match": "\\b(scope|spawn|parallel_map|parallel_sum)\\b"
+        },
+        {
+          "name": "support.function.concurrency.magic",
+          "match": "\\b(chan|send|recv|sched_workers|sched_executed|sched_stolen|cpu_threads)\\b"
+        }
+      ]
+    },
+    "error_ops": {
+      "patterns": [
+        {
+          "name": "keyword.operator.try.magic",
+          "match": "\\?"
+        },
+        {
+          "name": "constant.language.result-option.magic",
+          "match": "\\b(Ok|Err|Some|None)\\b"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "name": "storage.modifier.magic",
+          "match": "\\bvalue(?=\\s+struct\\b)"
+        },
+        {
+          "match": "\\b(priv\\s+)?(fn)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.visibility.magic" },
+            "2": { "name": "storage.type.function.magic" },
+            "3": { "name": "entity.name.function.magic" }
+          }
+        },
+        {
+          "match": "\\b(impl)(?:<([^>]+)>)?\\s+([a-zA-Z_][a-zA-Z0-9_]*)\\s+(for)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.magic" },
+            "2": { "name": "entity.name.type.parameter.magic" },
+            "3": { "name": "entity.name.type.magic" },
+            "4": { "name": "keyword.control.magic" },
+            "5": { "name": "entity.name.type.magic" }
+          }
+        },
+        {
+          "match": "\\b(impl)(?:<([^>]+)>)?\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.magic" },
+            "2": { "name": "entity.name.type.parameter.magic" },
+            "3": { "name": "entity.name.type.magic" }
+          }
+        },
+        {
+          "match": "\\b(struct|enum|trait|module)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.magic" },
+            "2": { "name": "entity.name.type.magic" }
+          }
+        },
+        {
+          "name": "storage.modifier.visibility.magic",
+          "match": "\\bpriv\\b"
+        },
+        {
+          "name": "keyword.control.import.magic",
+          "match": "\\bimport\\b"
+        },
+        {
+          "name": "storage.type.test.magic",
+          "match": "\\btest\\b"
+        }
+      ]
+    },
+    "control_keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.magic",
+          "match": "\\b(if|else|while|for|in|break|continue|match|defer|return)\\b"
+        },
+        {
+          "name": "storage.type.let.magic",
+          "match": "\\blet\\b"
+        },
+        {
+          "name": "keyword.operator.logical.magic",
+          "match": "\\b(and|or|not)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.magic",
+          "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|str|bytes|void)\\b"
+        },
+        {
+          "name": "support.type.builtin.magic",
+          "match": "\\b(Result|Option|List|Map|Set|Table|Idx|Pool|Id|Chan|Channel|Mutex|StrBuf|BytesView|StrView|File|Context)\\b"
+        },
+        {
+          "name": "entity.name.type.magic",
+          "match": "\\b[A-Z][a-zA-Z0-9_]*\\b"
+        }
+      ]
+    },
+    "constants": {
+      "name": "constant.language.boolean.magic",
+      "match": "\\b(true|false)\\b"
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.magic",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.magic",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.implication.magic",
+          "match": "=>"
+        },
+        {
+          "name": "keyword.operator.arrow.magic",
+          "match": "->"
+        },
+        {
+          "name": "keyword.operator.pipe.magic",
+          "match": "\\|>"
+        },
+        {
+          "name": "keyword.operator.range.magic",
+          "match": "(\\.\\.=|\\.\\.)"
+        },
+        {
+          "name": "keyword.operator.comparison.magic",
+          "match": "(==|!=|<=|>=|<|>)"
+        },
+        {
+          "name": "keyword.operator.bitwise.magic",
+          "match": "(<<|>>|&|\\||\\^)"
+        },
+        {
+          "name": "keyword.operator.arithmetic.magic",
+          "match": "(\\+=|-=|\\*=|/=|\\+|-|\\*|/|%|=)"
+        }
+      ]
+    },
+    "calls": {
+      "match": "\\b([a-z_][a-zA-Z0-9_]*)\\s*(?=\\()",
+      "captures": {
+        "1": { "name": "entity.name.function.call.magic" }
+      }
+    }
+  }
+}

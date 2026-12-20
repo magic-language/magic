@@ -1,0 +1,96 @@
+{
+  "name": "magic-lang",
+  "displayName": "Magic (.mg)",
+  "description": "Syntax highlighting, Magic Dark theme, Owl-M icon, and built-in magic lsp language server (diagnostics, hover, goto-definition, formatting) for the Magic (.mg) verified programming language.",
+  "version": "0.1.0",
+  "publisher": "magic-language",
+  "license": "MIT OR Apache-2.0",
+  "homepage": "https://magic-lang.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/magic-language/magic.git"
+  },
+  "icon": "icons/magic-icon.png",
+  "galleryBanner": {
+    "color": "#0d1117",
+    "theme": "dark"
+  },
+  "keywords": [
+    "magic",
+    "mg",
+    "programming-language",
+    "verified",
+    "z3",
+    "wasm",
+    "lsp"
+  ],
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Themes",
+    "Formatters",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:magic",
+    "onCommand:magic.restartLsp"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "magic",
+        "aliases": [
+          "Magic",
+          "magic"
+        ],
+        "extensions": [
+          ".mg"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "magic",
+        "scopeName": "source.magic",
+        "path": "./syntaxes/magic.tmLanguage.json"
+      }
+    ],
+    "themes": [
+      {
+        "label": "Magic Dark",
+        "uiTheme": "vs-dark",
+        "path": "./themes/magic-dark.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "magic.restartLsp",
+        "title": "Magic: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "Magic (.mg)",
+      "properties": {
+        "magic.lsp.command": {
+          "type": "string",
+          "default": "magic",
+          "description": "Path to the magic compiler binary used to launch the built-in language server (`magic lsp`)."
+        },
+        "magic.lsp.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "lsp"
+          ],
+          "description": "Arguments passed to the magic binary to start the stdio language server."
+        }
+      }
+    }
+  }
+}

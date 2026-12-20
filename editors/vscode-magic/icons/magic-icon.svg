@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Magic (.mg) Owl-M">
+  <rect x="4" y="4" width="120" height="120" rx="24" fill="#0d1117"/>
+  <path d="M 21 25 L 64 56 L 107 25 L 107 103 L 94 103 L 94 70 C 94 62 91 57 86 54 L 95 48 L 95 41 L 64 63 L 33 41 L 33 48 L 42 54 C 37 57 34 62 34 70 L 34 103 L 21 103 Z" fill="#ffffff"/>
+  <path d="M 43 56 L 56 66 A 10 10 0 1 1 43 56 Z" fill="#f59e0b"/>
+  <path d="M 85 56 L 72 66 A 10 10 0 1 0 85 56 Z" fill="#f59e0b"/>
+  <polygon points="64,77 69,74 72,80 64,96 56,80 59,74" fill="#ffffff"/>
+</svg>
