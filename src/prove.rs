@@ -19,6 +19,80 @@ enum WatchSort {
     Bool,
 }
 
+#[derive(Clone)]
+struct WatchTarget {
+    label: String,
+    expr: String,
+    sort: WatchSort,
+}
+
+fn collect_val_watches(label: &str, val: &SymVal, out: &mut Vec<WatchTarget>) {
+    match val {
+        SymVal::Int(e, _) => out.push(WatchTarget {
+            label: label.to_string(),
+            expr: e.clone(),
+            sort: WatchSort::Int,
+        }),
+        SymVal::Bool(e) => out.push(WatchTarget {
+            label: label.to_string(),
+            expr: e.clone(),
+            sort: WatchSort::Bool,
+        }),
+        SymVal::Array { len, .. } => out.push(WatchTarget {
+            label: format!("{label}.len()"),
+            expr: len.clone(),
+            sort: WatchSort::Int,
+        }),
+        SymVal::Str { len, .. } => out.push(WatchTarget {
+            label: format!("{label}.len()"),
+            expr: len.clone(),
+            sort: WatchSort::Int,
+        }),
+        SymVal::Struct(_, fields) => {
+            let mut keys: Vec<&String> = fields.keys().collect();
+            keys.sort();
+            for k in keys {
+                if let Some(fv) = fields.get(k) {
+                    collect_val_watches(&format!("{label}.{k}"), fv, out);
+                }
+            }
+        }
+        SymVal::Tuple(elems) => {
+            for (i, ev) in elems.iter().enumerate() {
+                collect_val_watches(&format!("{label}.{i}"), ev, out);
+            }
+        }
+        SymVal::Enum { .. } | SymVal::Opaque(_) => {}
+    }
+}
+
+fn collect_env_watches(env: &SymEnv) -> Vec<WatchTarget> {
+    let mut order: Vec<String> = Vec::new();
+    let mut latest: HashMap<String, &SymVal> = HashMap::new();
+    for frame in &env.frames {
+        let mut keys: Vec<&String> = frame.keys().collect();
+        keys.sort();
+        for k in keys {
+            if k == "_" || k == "result" || k.starts_with('$') || k.starts_with('\0') {
+                continue;
+            }
+            if !latest.contains_key(k) {
+                order.push(k.clone());
+            }
+            if let Some(v) = frame.get(k) {
+                latest.insert(k.clone(), v);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for name in order {
+        if let Some(v) = latest.get(&name) {
+            collect_val_watches(&name, v, &mut out);
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IntKind {
     I8,
@@ -930,7 +1004,8 @@ struct ProveCtx<'a> {
     current_ret_ty: Type,
     decls: Vec<String>,
     bounds: Vec<String>,
-    watched: Vec<(String, WatchSort)>,
+    watched: Vec<WatchTarget>,
+    obligation_watches: HashMap<usize, Vec<WatchTarget>>,
     obligations: Vec<(String, String)>,
     returns: Vec<ReturnPath>,
     fresh_id: usize,
@@ -976,6 +1051,7 @@ impl<'a> ProveCtx<'a> {
     fn capture_safety(&mut self, mark: usize) -> Vec<String> {
         let captured: Vec<String> = self.obligations[mark..].iter().map(|(_, f)| f.clone()).collect();
         self.obligations.truncate(mark);
+        self.obligation_watches.retain(|&idx, _| idx < mark);
         captured
     }
 
@@ -985,31 +1061,10 @@ impl<'a> ProveCtx<'a> {
         id
     }
 
-    fn smt_legal_sym(raw: &str) -> String {
-        let mut out = String::with_capacity(raw.len() + 4);
-        if raw.is_empty() || raw.as_bytes()[0].is_ascii_digit() {
-            out.push_str("~_");
-        }
-        for &b in raw.as_bytes() {
-            if b == b'~' {
-                out.push_str("~~");
-            } else if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
-                out.push(b as char);
-            } else {
-                out.push_str(&format!("~{b:02x}"));
-            }
-        }
-        out
-    }
-
-    fn unique_const(&mut self, base: String) -> String {
-        let base = Self::smt_legal_sym(&base);
-        if self.declared_syms.insert(base.clone()) {
-            return base;
-        }
+    fn unique_const(&mut self, _base: String) -> String {
         loop {
             let id = self.next_id();
-            let cand = format!("{base}$u{id}");
+            let cand = format!("mg_v{id}");
             if self.declared_syms.insert(cand.clone()) {
                 return cand;
             }
@@ -1072,7 +1127,7 @@ impl<'a> ProveCtx<'a> {
         }
     }
 
-    fn declare_sym(&mut self, prefix: &str, ty: &Type, watch: bool) -> SymVal {
+    fn declare_sym(&mut self, prefix: &str, ty: &Type, _watch: bool) -> SymVal {
         if let Some(kind) = IntKind::from_type(ty) {
             let sym = self.unique_const(prefix.to_string());
             let (lo, hi) = kind.bounds();
@@ -1082,18 +1137,12 @@ impl<'a> ProveCtx<'a> {
                 smt_int(lo),
                 smt_int(hi)
             ));
-            if watch {
-                self.watched.push((sym.clone(), WatchSort::Int));
-            }
             return SymVal::Int(sym, kind);
         }
         match ty {
             Type::Bool => {
                 let sym = self.unique_const(prefix.to_string());
                 self.decls.push(format!("(declare-const {sym} Bool)"));
-                if watch {
-                    self.watched.push((sym.clone(), WatchSort::Bool));
-                }
                 SymVal::Bool(sym)
             }
             Type::Str => {
@@ -1118,7 +1167,7 @@ impl<'a> ProveCtx<'a> {
                 let mut fields = HashMap::new();
                 for fd in &sd.fields {
                     let sub = format!("{prefix}$f${}", fd.name);
-                    fields.insert(fd.name.clone(), self.declare_sym(&sub, &fd.ty, watch));
+                    fields.insert(fd.name.clone(), self.declare_sym(&sub, &fd.ty, false));
                 }
                 self.decl_types.pop();
                 SymVal::Struct(sname.clone(), fields)
@@ -1127,7 +1176,7 @@ impl<'a> ProveCtx<'a> {
                 let mut vals = Vec::with_capacity(elems.len());
                 for (i, ety) in elems.iter().enumerate() {
                     let sub = format!("{prefix}$t${i}");
-                    vals.push(self.declare_sym(&sub, ety, watch));
+                    vals.push(self.declare_sym(&sub, ety, false));
                 }
                 SymVal::Tuple(vals)
             }
@@ -1138,9 +1187,6 @@ impl<'a> ProveCtx<'a> {
                     "(assert (and (>= {len_name} 0) (<= {len_name} {})))",
                     smt_int(i64::MAX as i128)
                 ));
-                if watch {
-                    self.watched.push((len_name.clone(), WatchSort::Int));
-                }
                 let origin_id = self.next_id();
                 match self.declare_array_data(prefix, &len_name, elem_ty) {
                     Ok(data) => {
@@ -1175,15 +1221,12 @@ impl<'a> ProveCtx<'a> {
                     "(assert (and (>= {tag_name} 0) (< {tag_name} {})))",
                     schemas.len()
                 ));
-                if watch {
-                    self.watched.push((tag_name.clone(), WatchSort::Int));
-                }
                 let mut payloads = Vec::with_capacity(schemas.len());
                 for (vi, (_, ftypes)) in schemas.iter().enumerate() {
                     let mut p = Vec::with_capacity(ftypes.len());
                     for (fi, fty) in ftypes.iter().enumerate() {
                         let sub = format!("{prefix}$v${vi}${fi}");
-                        p.push(self.declare_sym(&sub, fty, watch));
+                        p.push(self.declare_sym(&sub, fty, false));
                     }
                     payloads.push(p);
                 }
@@ -3628,6 +3671,8 @@ fn eval_block(
             StmtKind::Assert(expr) => {
                 let v = eval_expr(expr, env, None, ctx, path_cond, false, record_overflow)?;
                 let s = v.as_scalar()?.to_string();
+                let obs_idx = ctx.obligations.len();
+                ctx.obligation_watches.insert(obs_idx, collect_env_watches(env));
                 ctx.obligations.push((
                     format!("assert at line {}: {}", stmt.line, expr.fmt_clean()),
                     format!("(=> {path_cond} {s})"),
@@ -3737,6 +3782,7 @@ fn eval_block(
                 ctx.returns.extend(loop_returns);
 
                 if !step_term {
+                    let step_watches = collect_env_watches(&step_env);
                     for inv in invariants {
                         let inv_mark = ctx.safety_mark();
                         let iv = eval_expr(inv, &mut step_env, None, ctx, &mut dummy_pc, true, true)?;
@@ -3748,6 +3794,8 @@ fn eval_block(
                             inv_safety,
                         );
                         let is = iv.as_scalar()?.to_string();
+                        let obs_idx = ctx.obligations.len();
+                        ctx.obligation_watches.insert(obs_idx, step_watches.clone());
                         ctx.obligations.push((
                             format!("loop invariant inductive step at line {}: {}", inv.line, inv.fmt_clean()),
                             format!("(=> {step_pc} {is})"),
@@ -3880,6 +3928,7 @@ fn eval_block(
                 ctx.returns.extend(loop_returns);
 
                 if !step_term {
+                    let step_watches = collect_env_watches(&step_env);
                     step_env.declare(var.clone(), SymVal::Int(format!("(+ {step_var_s} 1)"), elem_kind));
                     for inv in invariants {
                         let inv_mark = ctx.safety_mark();
@@ -3892,6 +3941,8 @@ fn eval_block(
                             inv_safety,
                         );
                         let is = iv.as_scalar()?.to_string();
+                        let obs_idx = ctx.obligations.len();
+                        ctx.obligation_watches.insert(obs_idx, step_watches.clone());
                         ctx.obligations.push((
                             format!("for-loop invariant inductive step at line {}: {}", inv.line, inv.fmt_clean()),
                             format!("(=> {step_pc} {is})"),
@@ -4208,7 +4259,7 @@ impl Z3Session {
         }
     }
 
-    fn check_obligation(&mut self, formula: &str, watched: &[(String, WatchSort)]) -> Result<(String, Vec<(String, String)>), String> {
+    fn check_obligation(&mut self, formula: &str, watched: &[WatchTarget]) -> Result<(String, Vec<(String, String)>), String> {
         if self.rx.try_recv().is_ok() {
             self.broken = true;
             return Err("z3 protocol error: unexpected buffered solver output".into());
@@ -4225,21 +4276,21 @@ impl Z3Session {
         let status = self.read_status_framed(&status_sentinel)?;
         let mut model = Vec::new();
         if status == "sat" && !watched.is_empty() {
-            let mut uniq_watched: Vec<(String, WatchSort)> = Vec::with_capacity(watched.len());
+            let mut uniq_watched: Vec<WatchTarget> = Vec::with_capacity(watched.len());
             let mut seen_w: HashSet<&str> = HashSet::new();
-            for (w, sort) in watched {
-                if seen_w.insert(w.as_str()) {
-                    uniq_watched.push((w.clone(), *sort));
+            for w in watched {
+                if seen_w.insert(w.label.as_str()) {
+                    uniq_watched.push(w.clone());
                 }
             }
-            let names: Vec<&str> = uniq_watched.iter().map(|(w, _)| w.as_str()).collect();
+            let exprs: Vec<&str> = uniq_watched.iter().map(|w| w.expr.as_str()).collect();
             self.send("(get-value (")?;
-            self.send(&names.join(" "))?;
+            self.send(&exprs.join(" "))?;
             self.send("))\n(echo \"__MAGIC_MODEL_END__\")\n")?;
             self.flush()?;
             let max_lines = uniq_watched.len().saturating_mul(8) + 256;
             let raw = self.read_model_until_sentinel(max_lines)?;
-            model = parse_model_strict(&raw, &uniq_watched).map_err(|e| {
+            model = parse_model_targets(&raw, &uniq_watched).map_err(|e| {
                 self.broken = true;
                 e
             })?;
@@ -4392,7 +4443,7 @@ fn parse_smt_model_value(val_tok: &str, sort: WatchSort) -> Result<String, Strin
     }
 }
 
-fn parse_model_strict(raw: &str, watched: &[(String, WatchSort)]) -> Result<Vec<(String, String)>, String> {
+fn parse_model_targets(raw: &str, watched: &[WatchTarget]) -> Result<Vec<(String, String)>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.starts_with('(') {
         return Err(format!("z3 model protocol error: {trimmed}"));
@@ -4407,8 +4458,7 @@ fn parse_model_strict(raw: &str, watched: &[(String, WatchSort)]) -> Result<Vec<
     }
     let mut model = Vec::with_capacity(watched.len());
     let mut pos = 0usize;
-    let mut seen_keys: HashSet<&str> = HashSet::new();
-    let watched_map: HashMap<&str, WatchSort> = watched.iter().map(|(s, sort)| (s.as_str(), *sort)).collect();
+    let mut idx = 0usize;
     while pos < inner.len() {
         let rest = &inner[pos..];
         let ws = rest.len() - rest.trim_start().len();
@@ -4421,20 +4471,21 @@ fn parse_model_strict(raw: &str, watched: &[(String, WatchSort)]) -> Result<Vec<
         if !entry.starts_with('(') || !entry.ends_with(')') {
             return Err(format!("z3 model protocol error: expected pair, got {entry}"));
         }
+        let Some(target) = watched.get(idx) else {
+            return Err(format!("z3 model protocol error: extra binding {entry}"));
+        };
         let pair_inner = entry[1..entry.len() - 1].trim();
         let (sym, after_sym) = parse_sexp_token(pair_inner, 0)?;
-        let Some(&sort) = watched_map.get(sym) else {
-            return Err(format!("z3 model protocol error: unexpected model symbol {sym}"));
-        };
-        if sym.starts_with('(') || !seen_keys.insert(sym) {
+        if !target.expr.starts_with('(') && sym != target.expr {
             return Err(format!("z3 model protocol error: unexpected model symbol {sym}"));
         }
         let (val_tok, after_val) = parse_sexp_token(pair_inner, after_sym)?;
         if !pair_inner[after_val..].trim().is_empty() {
             return Err(format!("z3 model protocol error: extra tokens in pair {entry}"));
         }
-        let val = parse_smt_model_value(val_tok, sort)?;
-        model.push((sym.replace("$f$", "."), val));
+        let val = parse_smt_model_value(val_tok, target.sort)?;
+        model.push((target.label.clone(), val));
+        idx += 1;
     }
     if model.len() != watched.len() {
         return Err(format!(
@@ -4444,6 +4495,19 @@ fn parse_model_strict(raw: &str, watched: &[(String, WatchSort)]) -> Result<Vec<
         ));
     }
     Ok(model)
+}
+
+#[allow(dead_code)]
+fn parse_model_strict(raw: &str, watched: &[(String, WatchSort)]) -> Result<Vec<(String, String)>, String> {
+    let targets: Vec<WatchTarget> = watched
+        .iter()
+        .map(|(s, sort)| WatchTarget {
+            label: s.replace("$f$", "."),
+            expr: s.clone(),
+            sort: *sort,
+        })
+        .collect();
+    parse_model_targets(raw, &targets)
 }
 
 fn fnv1a_hash(parts: &[&[String]], obligations: &[(String, String)]) -> u64 {
@@ -4546,6 +4610,7 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             decls: Vec::new(),
             bounds: Vec::new(),
             watched: Vec::new(),
+            obligation_watches: HashMap::new(),
             obligations: Vec::new(),
             returns: Vec::new(),
             fresh_id: 0,
@@ -4566,6 +4631,7 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             let v = ctx.declare_sym(&key, &p.ty, p.name != "_" && !p.name.starts_with('\0'));
             env.declare(key, v);
         }
+        ctx.watched = collect_env_watches(&env);
         ctx.entry_snapshot = Some(Box::new(env.clone()));
 
         let mut req_asserts = Vec::new();
@@ -4764,6 +4830,7 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             bounds: ctx.bounds,
             req_asserts,
             watched: ctx.watched,
+            obligation_watches: ctx.obligation_watches,
             obligations: ctx.obligations,
             hash: proof_hash,
         });
@@ -4814,7 +4881,8 @@ struct PendingProof {
     decls: Vec<String>,
     bounds: Vec<String>,
     req_asserts: Vec<String>,
-    watched: Vec<(String, WatchSort)>,
+    watched: Vec<WatchTarget>,
+    obligation_watches: HashMap<usize, Vec<WatchTarget>>,
     obligations: Vec<(String, String)>,
     hash: u64,
 }
@@ -4967,8 +5035,9 @@ fn run_pending_item(item: &PendingProof, session: Option<Z3Session>) -> PendingO
     }
 
     if setup_ok {
-        for (desc, formula) in &item.obligations {
-            match sess.check_obligation(formula, &item.watched) {
+        for (idx, (desc, formula)) in item.obligations.iter().enumerate() {
+            let active_watch = item.obligation_watches.get(&idx).map(|v| v.as_slice()).unwrap_or(&item.watched);
+            match sess.check_obligation(formula, active_watch) {
                 Ok((status, _model)) if status == "unsat" => {}
                 Ok((status, model)) if status == "unknown" => {
                     failed_reason = Some(format!(
@@ -6230,7 +6299,14 @@ fn wrong() -> i64 {
         let mut sess2 = Z3Session::start().expect("z3");
         sess2.send("(push 1)\n").unwrap();
         let merr = sess2
-            .check_obligation("false", &[("nonexistent_sym".to_string(), WatchSort::Int)])
+            .check_obligation(
+                "false",
+                &[WatchTarget {
+                    label: "nonexistent_sym".to_string(),
+                    expr: "nonexistent_sym".to_string(),
+                    sort: WatchSort::Int,
+                }],
+            )
             .expect_err("z3 get-value error must fail and poison session");
         assert!(merr.contains("z3 model protocol error"), "{merr}");
 
