@@ -442,7 +442,7 @@ pub(crate) fn is_builtin_call(name: &str) -> bool {
             | "tcp_listen" | "tcp_local_port" | "tcp_accept" | "tcp_connect" | "tcp_read" | "tcp_close" | "tcp_write" | "tcp_set_timeout"
             | "http_respond" | "http_respond_bytes" | "http_respond_full" | "http_req_upgrade"
             | "http_listen" | "http_local_port" | "http_shards" | "http_accept" | "http_accept_timeout" | "http_close"
-            | "http_next" | "http_listen_config" | "http_shutdown" | "http_dispatch_request"
+            | "http_next" | "http_listen_config" | "http_shutdown" | "http_dispatch_request" | "http_serve_start"
             | "ctx_background" | "ctx_with_cancel" | "ctx_with_timeout" | "ctx_cancel" | "ctx_is_done" | "ctx_err"
             | "ctx_remaining_ms" | "sleep_ctx" | "chan_recv_ctx" | "chan_send_ctx"
             | "http_request_ctx" | "http_request_ctx_bytes" | "tcp_connect_ctx" | "tcp_read_ctx" | "http_req_context"
@@ -460,7 +460,7 @@ pub(crate) fn is_builtin_call(name: &str) -> bool {
             | "arena_pos" | "arena_resets" | "arena_heap_allocs" | "sched_executed" | "sched_stolen" | "sched_workers" | "cpu_threads" | "clock_us"
             | "bytes_view" | "str_view"
             | "runtime_stats"
-            | "chan" | "chan_new" | "mutex_new" | "send" | "recv" | "recv_timeout" | "parallel_map" | "parallel_sum"
+            | "chan" | "chan_new" | "mutex_new" | "send" | "recv" | "recv_timeout" | "parallel_map" | "parallel_sum" | "parallel_map_with"
     )
 }
 
@@ -7971,7 +7971,7 @@ fn check_expr_inner(
                         | "ctx_with_cancel" | "ctx_with_timeout" | "ctx_cancel" | "ctx_is_done" | "ctx_err"
                         | "ctx_remaining_ms" | "sleep_ctx" | "chan_recv_ctx" | "chan_send_ctx"
                         | "http_request_ctx" | "http_request_ctx_bytes" | "tcp_connect_ctx" | "tcp_read_ctx" | "http_req_context"
-                        | "http_next" | "http_listen_config" | "http_shutdown" | "http_dispatch_request"
+                        | "http_next" | "http_listen_config" | "http_shutdown" | "http_dispatch_request" | "http_serve_start"
                         | "http_accept" | "http_accept_timeout" | "http_shards" | "http_close" | "http_stream_start" | "http_stream_start_keep_alive" | "http_stream_write" | "http_stream_write_bytes" | "http_stream_end" | "http_stream_finish"
                         | "http_get" | "http_post" | "http_request" | "http_request_timeout"
                         | "http_client_open" | "http_client_open_bytes" | "http_client_read" | "http_client_close"
@@ -7979,7 +7979,7 @@ fn check_expr_inner(
                         | "now_ms" | "sleep_ms" | "advance_clock" | "clock_us" | "runtime_stats"
                         | "arena_bytes" | "arena_pos" | "arena_resets" | "arena_heap_allocs"
                         | "sched_executed" | "sched_stolen" | "sched_workers" | "cpu_threads"
-                        | "chan" | "chan_new" | "mutex_new" | "send" | "recv" | "parallel_map" | "parallel_sum"
+                        | "chan" | "chan_new" | "mutex_new" | "send" | "recv" | "parallel_map" | "parallel_sum" | "parallel_map_with"
                         | "fuzz_int" | "fuzz_slice"
                 )
             {
@@ -9062,7 +9062,7 @@ fn check_expr_inner(
                 }
                 "http_listen_config" | "http_shutdown" => {
                     let parameters: &[Type] = if name == "http_listen_config" {
-                        &[Type::Str, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64]
+                        &[Type::Str, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64]
                     } else {
                         &[Type::I64, Type::I64]
                     };
@@ -9097,6 +9097,27 @@ fn check_expr_inner(
                         }
                     }
                     return (Type::I64, 0);
+                }
+                "http_serve_start" => {
+                    if !ctx.in_spec && !has_cap(ctx.needs, "net", info) {
+                        err(diags, "missing_capability", expr.line, ctx.func, "http_serve_start requires needs { net }");
+                    }
+                    if ctx.current_file != Some("std/http.mg") {
+                        err(diags, "private_function", expr.line, ctx.func, "http_serve_start is internal to std/http");
+                    }
+                    if args.len() != 2 {
+                        err(diags, "arity_mismatch", expr.line, ctx.func, "http_serve_start expects two arguments");
+                    } else {
+                        let (srv, _) = check_expr(&args[0].expr, Some(&Type::I64), env, ctx, diags, info);
+                        if !srv.matches(&Type::I64) {
+                            err(diags, "type_mismatch", expr.line, ctx.func, "http_serve_start server expects i64");
+                        }
+                        let (workers, _) = check_expr(&args[1].expr, Some(&Type::I64), env, ctx, diags, info);
+                        if !workers.matches(&Type::I64) {
+                            err(diags, "type_mismatch", expr.line, ctx.func, "http_serve_start workers expects i64");
+                        }
+                    }
+                    return (Type::Result(Box::new(Type::I64), Box::new(Type::Str)), 0);
                 }
                 "http_accept_timeout" => {
                     if !ctx.in_spec && !has_cap(ctx.needs, "net", info) {
@@ -10444,6 +10465,38 @@ fn check_expr_inner(
                         return (Type::List(Box::new(out_ty)), 0);
                     }
                     err(diags, "type_mismatch", args[0].expr.line, ctx.func, format!("`parallel_map` expects a list, got {}", lty.display()));
+                    return (Type::List(Box::new(Type::Unknown)), 0);
+                }
+                "parallel_map_with" => {
+                    if !ctx.in_spec && !has_cap(ctx.needs, "par", info) {
+                        err(diags, "missing_capability", expr.line, ctx.func, "`parallel_map_with` requires `needs { par }` on enclosing function");
+                    }
+                    if args.len() != 3 {
+                        err(diags, "arity_mismatch", expr.line, ctx.func, "`parallel_map_with(xs, workers, f)` expects 3 arguments");
+                        return (Type::List(Box::new(Type::Unknown)), 0);
+                    }
+                    let (lty, lreg) = check_expr(&args[0].expr, None, env, ctx, diags, info);
+                    if lreg > 0 {
+                        err(diags, "arena_escape", args[0].expr.line, ctx.func, "cannot pass arena-allocated list to `parallel_map_with`");
+                    }
+                    let (wty, _) = check_expr(&args[1].expr, Some(&Type::I64), env, ctx, diags, info);
+                    if !wty.matches(&Type::I64) {
+                        err(diags, "type_mismatch", args[1].expr.line, ctx.func, format!("`parallel_map_with` workers expects i64, got {}", wty.display()));
+                    }
+                    if let Type::List(elem) = lty {
+                        let (out_ty, _) = check_callback(&args[2].expr, &elem, true, env, ctx, diags, info);
+                        if !ctx.in_spec && is_linear(&out_ty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                            err(
+                                diags,
+                                "linear_in_collection",
+                                expr.line,
+                                ctx.func,
+                                format!("cannot store linear type {} in list `[{}]`", out_ty.display(), out_ty.display()),
+                            );
+                        }
+                        return (Type::List(Box::new(out_ty)), 0);
+                    }
+                    err(diags, "type_mismatch", args[0].expr.line, ctx.func, format!("`parallel_map_with` expects a list, got {}", lty.display()));
                     return (Type::List(Box::new(Type::Unknown)), 0);
                 }
                 "parallel_sum" => {

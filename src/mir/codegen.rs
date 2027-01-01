@@ -360,7 +360,8 @@ impl<'a> Codegen<'a> {
                     && args.iter().all(|a| self.expr_scan(a, fn_idx, callees))
             }
             MirExprKind::Intrinsic { name, args } => {
-                self.intrinsic(name) && args.iter().all(|a| self.expr_scan(a, fn_idx, callees))
+                (self.intrinsic(name) || (self.target == Target::Native && name == "parallel_map_with"))
+                    && args.iter().all(|a| self.expr_scan(a, fn_idx, callees))
             }
             MirExprKind::FnRef(_) | MirExprKind::Lambda { .. } => false,
         }
@@ -465,7 +466,8 @@ impl<'a> Codegen<'a> {
         seen.insert(f.name.as_str());
         if let Some(cap) = f.needs.iter().find(|c| {
             c.as_str() != "io"
-                && !(self.target == Target::Native && matches!(c.as_str(), "clock" | "fs" | "net" | "env" | "rand" | "exec" | "proc" | "ffi" | "async"))
+                && !(self.target == Target::Native
+                    && matches!(c.as_str(), "clock" | "fs" | "net" | "env" | "rand" | "exec" | "proc" | "ffi" | "async" | "par"))
         }) {
             return Some(format!("`{}` requires unsupported capability `{cap}`", f.name));
         }
@@ -741,7 +743,8 @@ impl<'a> Codegen<'a> {
             | "http_get" | "http_post" | "http_request" | "http_request_timeout"
             | "http_client_open" | "http_client_open_bytes" | "http_client_read" | "http_client_close"
             | "map_reserve" | "map_capacity"
-            | "chan" | "mutex_new" | "send" | "recv" | "recv_timeout" | "runtime_stats" => self.target == Target::Native,
+            | "chan" | "mutex_new" | "send" | "recv" | "recv_timeout" | "runtime_stats"
+            | "sched_workers" | "parallel_map" | "parallel_map_with" | "parallel_sum" | "http_serve_start" => self.target == Target::Native,
             "min" | "max" | "clamp" | "sqrt" | "sin" | "cos" | "abs" | "consume" | "black_box" | "host_log" | "print"
             | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
             | "is_some" | "is_none" | "is_ok" | "is_err"

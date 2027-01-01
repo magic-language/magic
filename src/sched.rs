@@ -992,6 +992,10 @@ fn worker_loop(wid: usize, module: Arc<BytecodeModule>, sched: Arc<Scheduler>) {
     WORKER_ID.with(|c| c.set(None));
 }
 
+pub(crate) fn scheduler_width() -> i64 {
+    configured_workers() as i64
+}
+
 fn configured_workers() -> usize {
     if let Ok(value) = std::env::var("MAGIC_THREADS") {
         if let Ok(n) = value.trim().parse::<usize>() {
@@ -1020,6 +1024,39 @@ pub fn parallel_map_vm(m: &Arc<BytecodeModule>, items: &[Val], cb: &Val) -> Resu
     }
     let threads = cpu_threads().min(len);
     let chunk = (len + threads - 1) / threads;
+    let mut out = vec![Val::Void; len];
+    let failure = Mutex::new(None);
+    thread::scope(|s| {
+        for (in_chunk, out_chunk) in items.chunks(chunk).zip(out.chunks_mut(chunk)) {
+            let m_ref = Arc::clone(m);
+            let cb_clone = cb.clone();
+            let failure = &failure;
+            worker_thread().spawn_scoped(s, move || {
+                let mut rt = RuntimeCtx::new_host();
+                for (src, dst) in in_chunk.iter().zip(out_chunk.iter_mut()) {
+                    *dst = vm::call_callback(&m_ref, &cb_clone, src.clone(), false, &mut rt);
+                    if let Some(err) = rt.trap.take() {
+                        failure.lock().unwrap().get_or_insert(err);
+                        return;
+                    }
+                }
+            }).map_err(start_error)?;
+        }
+        Ok::<_, RuntimeTrap>(())
+    })?;
+    failure.into_inner().unwrap().map_or(Ok(out), Err)
+}
+
+pub fn parallel_map_with_vm(m: &Arc<BytecodeModule>, items: &[Val], workers: i64, cb: &Val) -> Result<Vec<Val>, RuntimeTrap> {
+    if workers < 1 {
+        return Err(RuntimeTrap::RuntimeError("workers must be >= 1".into()));
+    }
+    let len = items.len();
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let active = workers.min(len as i64).min(256) as usize;
+    let chunk = (len + active - 1) / active;
     let mut out = vec![Val::Void; len];
     let failure = Mutex::new(None);
     thread::scope(|s| {

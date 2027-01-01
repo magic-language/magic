@@ -374,6 +374,7 @@ typedef struct mg_http_shard {
     size_t timer_len;
     size_t timer_cap;
     mg_http_conn *current;
+    mg_http_conn *deferred;
 } mg_http_shard;
 
 struct mg_http_srv {
@@ -385,6 +386,9 @@ struct mg_http_srv {
     bool draining;
     size_t refs;
     uint64_t admitted;
+    int64_t config_workers;
+    int64_t dispatch_limit;
+    uint64_t dispatched;
     size_t body_limit;
     int64_t read_ms;
     int64_t write_ms;
@@ -404,6 +408,7 @@ struct mg_http_conn {
     size_t refs;
     mg_context *context;
     bool dispatched;
+    bool dispatch_slot;
     bool writing;
     bool keep_alive;
     bool response_reusable;
@@ -1267,8 +1272,9 @@ static bool mg_http_draining(mg_http_srv *srv) {
     return __atomic_load_n(&srv->draining, __ATOMIC_ACQUIRE);
 }
 
-MG_API const char *mg_net_http_listen_config(mg_str addr, int64_t body, int64_t read_ms, int64_t write_ms, int64_t idle_ms, int64_t max_connections, int64_t *out) {
+MG_API const char *mg_net_http_listen_config(mg_str addr, int64_t body, int64_t read_ms, int64_t write_ms, int64_t idle_ms, int64_t max_connections, int64_t workers, int64_t *out) {
     if (body < 0 || read_ms <= 0 || write_ms <= 0 || idle_ms <= 0 || max_connections <= 0) return "invalid server config";
+    if (workers < 0 || workers > 256) return "invalid workers";
     char *host = NULL, *port = NULL;
     if (!mg_net_parse_host_port(mg_str_ptr(&addr), (size_t)mg_str_len(addr), &host, &port)) return "cannot bind address";
     struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_flags = AI_PASSIVE };
@@ -1293,6 +1299,7 @@ MG_API const char *mg_net_http_listen_config(mg_str addr, int64_t body, int64_t 
     srv->write_ms = write_ms;
     srv->idle_ms = idle_ms;
     srv->connection_limit = (uint64_t)max_connections;
+    srv->config_workers = workers;
     for (unsigned i = 0; i < count; ++i) {
         mg_http_shard *sh = &srv->shards[i];
         sh->owner = &mg_http_owners[i];
@@ -1347,7 +1354,22 @@ fail:
 }
 
 MG_API const char *mg_net_http_listen(mg_str addr, int64_t *out) {
-    return mg_net_http_listen_config(addr, MG_NET_MAX_BODY_BYTES, 10000, 5000, 30000, 1024, out);
+    return mg_net_http_listen_config(addr, MG_NET_MAX_BODY_BYTES, 10000, 5000, 30000, 1024, 0, out);
+}
+
+MG_API const char *mg_net_http_serve_start(int64_t srv_id, int64_t workers, int64_t *out) {
+    if (workers < 0 || workers > 256) return "invalid workers";
+    mg_http_srv *srv = mg_http_srv_acquire(srv_id);
+    if (!srv) return "invalid server handle";
+    int64_t effective = workers > 0 ? workers : (srv->config_workers > 0 ? srv->config_workers : 1);
+    if (__atomic_load_n(&srv->closed, __ATOMIC_ACQUIRE)) {
+        mg_http_srv_release(srv);
+        return "invalid server handle";
+    }
+    __atomic_store_n(&srv->dispatch_limit, effective, __ATOMIC_RELEASE);
+    *out = effective;
+    mg_http_srv_release(srv);
+    return NULL;
 }
 
 MG_API const char *mg_net_http_local_port(int64_t srv_id, int64_t *out) {
@@ -1891,9 +1913,13 @@ static void mg_http_peer_close(mg_http_srv *srv, mg_http_peer *peer) {
     __atomic_sub_fetch(&srv->admitted, 1u, __ATOMIC_RELEASE);
 }
 
+static void mg_http_dispatch_release(mg_http_srv *srv);
+
 static void mg_http_finish_locked(mg_http_conn *c, bool reuse) {
     mg_http_srv *srv = c->server;
     mg_http_peer *peer = c->peer;
+    bool slot = c->dispatch_slot;
+    c->dispatch_slot = false;
     reuse = reuse && c->handle && !mg_http_draining(srv);
     mg_http_unlink_locked(c);
     if (reuse) {
@@ -1910,6 +1936,7 @@ static void mg_http_finish_locked(mg_http_conn *c, bool reuse) {
     if (!reuse) mg_http_peer_close(srv, peer);
     c->fd = -1;
     mg_http_conn_release(c);
+    if (slot) mg_http_dispatch_release(srv);
     mg_http_srv_release(srv);
 }
 
@@ -2085,10 +2112,37 @@ static mg_http_peer *mg_http_accept_peer(mg_http_srv *srv, mg_http_shard *sh, co
     return NULL;
 }
 
+static bool mg_http_dispatch_available(mg_http_srv *srv) {
+    uint64_t limit = (uint64_t)__atomic_load_n(&srv->dispatch_limit, __ATOMIC_ACQUIRE);
+    return !limit || __atomic_load_n(&srv->dispatched, __ATOMIC_RELAXED) < limit;
+}
+
+static bool mg_http_dispatch_acquire(mg_http_srv *srv) {
+    uint64_t limit = (uint64_t)__atomic_load_n(&srv->dispatch_limit, __ATOMIC_ACQUIRE);
+    if (!limit) {
+        __atomic_add_fetch(&srv->dispatched, 1u, __ATOMIC_ACQ_REL);
+        return true;
+    }
+    uint64_t count = __atomic_load_n(&srv->dispatched, __ATOMIC_RELAXED);
+    while (count < limit) {
+        if (__atomic_compare_exchange_n(&srv->dispatched, &count, count + 1u, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return true;
+    }
+    return false;
+}
+
+static void mg_http_dispatch_release(mg_http_srv *srv) {
+    uint64_t count = __atomic_load_n(&srv->dispatched, __ATOMIC_RELAXED);
+    while (count > 0) {
+        if (__atomic_compare_exchange_n(&srv->dispatched, &count, count - 1u, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) break;
+    }
+    for (unsigned i = 0; i < srv->count; ++i) mg_http_shard_wake(&srv->shards[i]);
+}
+
 static const char *mg_http_try_accept(mg_http_srv *srv, mg_http_shard *sh, bool skip_bad,
         int64_t deadline, int64_t *next, int64_t *out) {
     pthread_mutex_lock(&sh->owner->mu);
     const char *result = NULL;
+    bool limit_blocked = false;
     for (unsigned budget = 0; budget < 32u; ++budget) {
         if (mg_http_draining(srv)) {
             result = __atomic_load_n(&srv->closed, __ATOMIC_ACQUIRE) ? "invalid server handle" : "server shut down";
@@ -2104,6 +2158,22 @@ static const char *mg_http_try_accept(mg_http_srv *srv, mg_http_shard *sh, bool 
                 result = "read timeout";
                 goto done;
             }
+        }
+        if (sh->deferred) {
+            if (!mg_http_dispatch_acquire(srv)) {
+                limit_blocked = true;
+                break;
+            }
+            mg_http_conn *ready = sh->deferred;
+            sh->deferred = NULL;
+            ready->dispatched = true;
+            ready->dispatch_slot = true;
+            *out = ready->handle;
+            break;
+        }
+        if (!mg_http_dispatch_available(srv)) {
+            limit_blocked = true;
+            break;
         }
         if (!sh->ready_head || ++sh->ready_budget == 16u) {
             mg_http_collect(sh);
@@ -2138,7 +2208,14 @@ static const char *mg_http_try_accept(mg_http_srv *srv, mg_http_shard *sh, bool 
                 error = "read failed";
             } else if (!error && !empty) {
                 if (mg_http_handle_put(c)) {
+                    if (!mg_http_dispatch_acquire(srv)) {
+                        c->dispatched = true;
+                        sh->deferred = c;
+                        limit_blocked = true;
+                        break;
+                    }
                     c->dispatched = true;
+                    c->dispatch_slot = true;
                     *out = c->handle;
                     break;
                 }
@@ -2154,8 +2231,12 @@ static const char *mg_http_try_accept(mg_http_srv *srv, mg_http_shard *sh, bool 
         if (budget == 31u) *next = now;
     }
 done:
-    if (sh->ready_head || sh->listener_ready) *next = 0;
-    if (!result && !*out && *next > sh->wake_until) sh->wake_until = *next;
+    if (limit_blocked) {
+        *next = deadline;
+    } else {
+        if (sh->ready_head || sh->listener_ready) *next = 0;
+        if (!result && !*out && *next > sh->wake_until) sh->wake_until = *next;
+    }
     pthread_mutex_unlock(&sh->owner->mu);
     return result;
 }

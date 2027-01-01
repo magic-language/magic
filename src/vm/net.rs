@@ -25,10 +25,11 @@ struct HttpConfig {
     write: Duration,
     idle: Duration,
     connections: usize,
+    workers: i64,
 }
 
 impl HttpConfig {
-    fn new([body, read, write, idle, connections]: [i64; 5]) -> Option<Self> {
+    fn new([body, read, write, idle, connections]: [i64; 5], workers: i64) -> Option<Self> {
         if body < 0 || read <= 0 || write <= 0 || idle <= 0 || connections <= 0 {
             return None;
         }
@@ -38,6 +39,7 @@ impl HttpConfig {
             write: Duration::from_millis(write as u64),
             idle: Duration::from_millis(idle as u64),
             connections: usize::try_from(connections).unwrap_or(usize::MAX),
+            workers,
         })
     }
 }
@@ -50,6 +52,7 @@ impl Default for HttpConfig {
             write: IO_TIMEOUT,
             idle: Duration::from_secs(30),
             connections: 1024,
+            workers: 0,
         }
     }
 }
@@ -58,6 +61,7 @@ struct HttpTransport {
     stream: Arc<TcpStream>,
     config: HttpConfig,
     dispatched: AtomicBool,
+    slot: AtomicBool,
     listener: Weak<HttpListener>,
     io: Mutex<()>,
     lifetime: Mutex<HttpLifetime>,
@@ -83,6 +87,7 @@ impl HttpSocket {
             stream: Arc::new(stream),
             config,
             dispatched: AtomicBool::default(),
+            slot: AtomicBool::default(),
             listener,
             io: Mutex::default(),
             lifetime: Mutex::default(),
@@ -142,6 +147,8 @@ struct HttpIdlePool {
     admitted: HashMap<usize, Weak<HttpTransport>>,
     closed: bool,
     draining: bool,
+    limit: usize,
+    permits: usize,
     #[cfg(unix)]
     waiters: usize,
     #[cfg(unix)]
@@ -152,6 +159,33 @@ impl HttpIdlePool {
     fn detach(&mut self, transport: &Arc<HttpTransport>) {
         self.admitted.remove(&(Arc::as_ptr(transport) as usize));
         transport.dispatched.store(false, Ordering::Release);
+        if transport.slot.swap(false, Ordering::AcqRel) {
+            self.permits = self.permits.saturating_add(1);
+        }
+    }
+
+    fn available(&self) -> bool {
+        self.limit == 0 || self.permits > 0
+    }
+
+    fn acquire(&mut self, transport: &Arc<HttpTransport>) -> bool {
+        if !self.available() || transport.slot.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.permits -= 1;
+        true
+    }
+
+    fn release(&mut self, transport: &HttpTransport) {
+        if transport.slot.swap(false, Ordering::AcqRel) {
+            self.permits = self.permits.saturating_add(1);
+        }
+    }
+
+    fn blocked(&self) -> bool {
+        !self.available() && self.admitted.values().any(|socket| {
+            socket.upgrade().is_some_and(|socket| socket.slot.load(Ordering::Acquire))
+        })
     }
 
     fn reap(&mut self, now: Instant, config: HttpConfig) {
@@ -219,17 +253,19 @@ impl HttpListener {
         self.wake.notify_all();
     }
 
-    fn park(&self, socket: HttpSocket, phase: HttpSocketPhase) -> bool {
+    fn park(&self, socket: HttpSocket, phase: HttpSocketPhase, release: bool) -> bool {
         let mut idle = self.idle.lock().unwrap();
-        if idle.draining || idle.closed {
-            return false;
-        }
+        let open = !idle.draining && !idle.closed;
+        let settings = if open { self.config } else { HttpConfig::default() };
         let now = Instant::now();
         socket.transport.dispatched.store(false, Ordering::Release);
-        idle.reap(now, self.config);
+        if release {
+            idle.release(&socket.transport);
+        }
+        idle.reap(now, settings);
         idle.sockets.push_back(IdleHttpSocket { socket, parked: now, phase });
         self.notify(&mut idle);
-        true
+        open
     }
 
     fn stop(&self, idle: &mut HttpIdlePool, force: bool) {
@@ -295,6 +331,31 @@ impl HttpListener {
             }
             if idle.draining {
                 return Err("server shut down");
+            }
+            if !idle.available() {
+                let cap = if idle.blocked() { Duration::from_millis(50) } else { Duration::from_millis(1) };
+                let wait = self.wait_duration(&idle, timeout, start).map_or(cap, |wait| wait.min(cap));
+                idle.waiters += 1;
+                drop(idle);
+                let millis = wait.as_millis().clamp(1, cap.as_millis().max(1)) as i32;
+                let _ = http_poll(&mut [HttpPollFd::read(self.wake_read.as_raw_fd())], millis);
+                let mut idle = self.idle.lock().unwrap();
+                idle.waiters -= 1;
+                if idle.waiters == 0 && idle.wake_pending {
+                    let mut byte = [0];
+                    while (&self.wake_read).read(&mut byte).is_err_and(|e| e.kind() == std::io::ErrorKind::Interrupted) {}
+                    idle.wake_pending = false;
+                }
+                if idle.closed {
+                    return Err("invalid server handle");
+                }
+                if idle.draining {
+                    return Err("server shut down");
+                }
+                if timeout.is_some_and(|limit| start.elapsed() >= limit) {
+                    return Ok(None);
+                }
+                continue;
             }
             let now = Instant::now();
             idle.reap(now, self.config);
@@ -374,6 +435,15 @@ impl HttpListener {
             }
             if idle.draining {
                 return Err("server shut down");
+            }
+            if !idle.available() {
+                let cap = if idle.blocked() { Duration::from_millis(50) } else { Duration::from_millis(1) };
+                let wait = self.wait_duration(&idle, timeout, start).map_or(cap, |wait| wait.min(cap));
+                if timeout.is_some_and(|limit| start.elapsed() >= limit) {
+                    return Ok(None);
+                }
+                drop(self.wake.wait_timeout(idle, wait).unwrap());
+                continue;
             }
             let now = Instant::now();
             idle.reap(now, self.config);
@@ -1003,9 +1073,37 @@ pub(super) fn http_listen(addr: &str, _rt: &mut RuntimeCtx) -> Val {
     http_bind(addr, HttpConfig::default())
 }
 
-pub(super) fn http_listen_config(addr: &str, fields: [i64; 5]) -> Val {
-    let Some(config) = HttpConfig::new(fields) else { return err_val("invalid server config") };
+pub(super) fn http_listen_config(addr: &str, fields: [i64; 5], workers: i64) -> Val {
+    if !(0..=256).contains(&workers) {
+        return err_val("invalid workers");
+    }
+    let Some(config) = HttpConfig::new(fields, workers) else { return err_val("invalid server config") };
     http_bind(addr, config)
+}
+
+pub(super) fn http_serve_start(srv: i64, workers: i64) -> Val {
+    if !(0..=256).contains(&workers) {
+        return err_val("invalid workers");
+    }
+    let listener = tables().lock().unwrap().listeners.get(&srv).cloned();
+    let Some(listener) = listener else { return err_val("invalid server handle") };
+    let mut idle = listener.idle.lock().unwrap();
+    if idle.closed {
+        return err_val("invalid server handle");
+    }
+    let effective = if workers > 0 {
+        workers
+    } else if listener.config.workers > 0 {
+        listener.config.workers
+    } else {
+        1
+    };
+    let limit = effective as usize;
+    idle.limit = limit;
+    idle.permits = limit.saturating_sub(idle.admitted.values().filter_map(Weak::upgrade).filter(|socket| {
+        socket.slot.load(Ordering::Acquire)
+    }).count());
+    ok_val(Val::Int(effective))
 }
 
 fn http_bind(addr: &str, config: HttpConfig) -> Val {
@@ -1394,10 +1492,13 @@ fn parse_http_conn(srv_id: i64, mut socket: HttpSocket, ignore_empty_eof: bool) 
     let HttpRequestHead { method, path, query, headers, keep_alive, http11, .. } = socket.parsing.take().unwrap();
     stream.set_nonblocking(false).map_err(|_| "read failed")?;
     let listener = socket.transport.listener.upgrade();
-    let idle = listener.as_ref().map(|listener| listener.idle.lock().unwrap());
-    if let Some(idle) = &idle {
+    if let Some(listener) = &listener {
+        let mut idle = listener.idle.lock().unwrap();
         if idle.closed || idle.draining {
             return Err(if idle.closed { "invalid server handle" } else { "server shut down" });
+        }
+        if !idle.acquire(&socket.transport) {
+            return Err("server shut down");
         }
     }
     socket.transport.dispatched.store(true, Ordering::Release);
@@ -1440,7 +1541,7 @@ fn http_accept_next(srv: i64, timeout: Option<Duration>, skip_bad: bool) -> Resu
         match parse_http_conn(srv, socket, reused || skip_bad || timeout.is_some()) {
             Ok(HttpRequestProgress::Ready(id)) => return Ok(Some(id)),
             Ok(HttpRequestProgress::Waiting(socket)) => {
-                listener.park(socket, HttpSocketPhase::Parsing { reused });
+                listener.park(socket, HttpSocketPhase::Parsing { reused }, false);
             }
             Ok(HttpRequestProgress::Closed) => {}
             Err(error) if !skip_bad || matches!(error, "invalid server handle" | "server shut down") => return Err(error),
@@ -1733,7 +1834,9 @@ pub(super) fn http_req_upgrade(
                 return Err("invalid connection handle");
             }
             http_retire_request(&transport);
+            idle.release(&transport);
             idle.detach(&transport);
+            listener.notify(&mut idle);
         }
         http_write(&transport, &[head.as_bytes()])?;
         let connection = TcpConnection::from_stream(Arc::clone(&transport.stream), pending)?;
@@ -1769,13 +1872,15 @@ fn http_finish(c: HttpConn, reuse: bool) {
     let transport = Arc::clone(&c.socket.transport);
     http_retire_request(&transport);
     let listener = transport.listener.upgrade();
-    if reuse && transport.stream.set_nonblocking(true).is_ok()
-        && listener.as_ref().is_some_and(|listener| listener.park(c.socket, HttpSocketPhase::KeepAlive))
-    {
+    let parked = reuse && transport.stream.set_nonblocking(true).is_ok()
+        && listener.as_ref().is_some_and(|listener| listener.park(c.socket, HttpSocketPhase::KeepAlive, true));
+    if parked {
         return;
     }
     if let Some(listener) = listener {
-        listener.idle.lock().unwrap().detach(&transport);
+        let mut idle = listener.idle.lock().unwrap();
+        idle.detach(&transport);
+        listener.notify(&mut idle);
     }
     let _ = transport.stream.shutdown(Shutdown::Both);
 }
