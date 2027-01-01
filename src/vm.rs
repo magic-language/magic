@@ -1,6 +1,7 @@
 mod command;
 mod argon2;
 mod crypto;
+mod fast_loops;
 mod json;
 mod net;
 mod text;
@@ -1229,6 +1230,14 @@ pub struct Chunk {
     pub locals: usize,
     pub mut_params: Vec<usize>,
     pub code: Vec<Op>,
+    pub local_tys: Vec<Type>,
+    loops: OnceLock<Option<fast_loops::Table>>,
+}
+
+impl Chunk {
+    fn loops(&self) -> Option<&fast_loops::Table> {
+        self.loops.get_or_init(|| fast_loops::build(&self.code, &self.local_tys)).as_ref()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1313,6 +1322,14 @@ enum FastBinaryOp {
     Mul,
     Div,
     Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    WrapAdd,
+    WrapSub,
+    WrapMul,
     Eq,
     Ne,
     Lt,
@@ -1329,6 +1346,14 @@ impl FastBinaryOp {
             Op::Mul => Self::Mul,
             Op::Div => Self::Div,
             Op::Mod => Self::Mod,
+            Op::BitAnd => Self::BitAnd,
+            Op::BitOr => Self::BitOr,
+            Op::BitXor => Self::BitXor,
+            Op::Shl => Self::Shl,
+            Op::Shr => Self::Shr,
+            Op::WrapAdd => Self::WrapAdd,
+            Op::WrapSub => Self::WrapSub,
+            Op::WrapMul => Self::WrapMul,
             Op::Eq => Self::Eq,
             Op::Ne => Self::Ne,
             Op::Lt => Self::Lt,
@@ -1346,6 +1371,7 @@ impl FastBinaryOp {
             (Self::Eq | Self::Ne, a, b) if a == b => Some(Bool),
             (Self::Lt | Self::Le | Self::Gt | Self::Ge, Int, Int) => Some(Bool),
             (Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Mod, Int, Int) => Some(Int),
+            (Self::BitAnd | Self::BitOr | Self::BitXor | Self::Shl | Self::Shr | Self::WrapAdd | Self::WrapSub | Self::WrapMul, Int, Int) => Some(Int),
             _ => None,
         }
     }
@@ -1358,6 +1384,14 @@ impl FastBinaryOp {
             Self::Mul => a.checked_mul(b).ok_or("integer overflow in `*`"),
             Self::Div => a.checked_div(b).ok_or("division by zero or overflow"),
             Self::Mod => a.checked_rem(b).ok_or("modulo by zero or overflow"),
+            Self::BitAnd => Ok(a & b),
+            Self::BitOr => Ok(a | b),
+            Self::BitXor => Ok(a ^ b),
+            Self::Shl => (0..64).contains(&b).then(|| a.wrapping_shl(b as u32)).ok_or("shift amount out of range"),
+            Self::Shr => (0..64).contains(&b).then(|| a.wrapping_shr(b as u32)).ok_or("shift amount out of range"),
+            Self::WrapAdd => Ok(a.wrapping_add(b)),
+            Self::WrapSub => Ok(a.wrapping_sub(b)),
+            Self::WrapMul => Ok(a.wrapping_mul(b)),
             Self::Eq => Ok(i64::from(a == b)),
             Self::Ne => Ok(i64::from(a != b)),
             Self::Lt => Ok(i64::from(a < b)),
@@ -2025,6 +2059,8 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
             locals: c.next_local,
             mut_params,
             code: c.code,
+            local_tys: f.locals.iter().map(|l| l.ty.clone()).collect(),
+            loops: OnceLock::new(),
         });
         scalar_chunks.push(ScalarSignature::from_func(f).map(|signature| ScalarChunk {
             signature,
@@ -2054,6 +2090,8 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
             locals: c.next_local,
             mut_params: Vec::new(),
             code: c.code,
+            local_tys: t.locals.iter().map(|l| l.ty.clone()).collect(),
+            loops: OnceLock::new(),
         });
         tests.push(CompiledTest {
             name: t.name.clone(),
@@ -2084,6 +2122,8 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
             locals: c.next_local,
             mut_params: Vec::new(),
             code: c.code,
+            local_tys: fz.locals.iter().map(|l| l.ty.clone()).collect(),
+            loops: OnceLock::new(),
         });
         fuzzes.push(CompiledFuzz {
             name: fz.name.clone(),
@@ -2670,6 +2710,8 @@ impl<'a> MirCompiler<'a> {
                     locals: sub.next_local,
                     mut_params: Vec::new(),
                     code: sub.code,
+                    local_tys: locals.iter().map(|l| l.ty.clone()).collect(),
+                    loops: OnceLock::new(),
                 };
                 let chunk_idx = self.base_count + self.extra_chunks.len();
                 self.extra_chunks.push(chunk);
@@ -6380,6 +6422,9 @@ pub fn exec_func_ctx(m: &Arc<BytecodeModule>, fi: usize, args: &[Val], allow_io:
 
 fn try_exec_scalar(m: &BytecodeModule, fi: usize, args: &[Val], rt: &mut RuntimeCtx) -> Option<Val> {
     let sig = &m.scalar_chunk(fi)?.signature;
+    if sig.params.len() != args.len() {
+        return None;
+    }
     if !sig.params.iter().zip(args).all(|(kind, arg)| kind.unpack(arg).is_some()) {
         return None;
     }
@@ -6444,9 +6489,28 @@ fn exec_func_ctx_muts(
     let mut stack: Vec<Val> = Vec::with_capacity(32);
     let mut ip = 0usize;
     let mut ret_val = Val::Void;
+    let fast_loops = rt.fuel_limit.is_none()
+        && rt.arena.cap_limit.is_none()
+        && rt.sched.is_none()
+        && rt.deadline.is_none();
     while ip < chunk.code.len() {
         if rt.trap.is_some() {
             break;
+        }
+        if fast_loops
+            && stack.is_empty()
+            && let Some(region) = chunk.loops().and_then(|table| table.region(ip))
+        {
+            match region.run(&mut locals) {
+                Ok(()) => {
+                    ip = region.exit;
+                    continue;
+                }
+                Err(err) => {
+                    rt.trap = Some(err);
+                    break;
+                }
+            }
         }
         if let Err(err) = rt.charge_fuel(1) {
             rt.trap = Some(err);
