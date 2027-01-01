@@ -6,7 +6,7 @@
 
 # Magic (`.mg`)
 
-Magic v0.3.1 is a small, statically typed language with explicit capabilities, checked memory access, multi-core work-stealing execution, and optional parallel Z3 proofs. Run and test Magic programs on the included VM, or compile them to native executables or WebAssembly.
+Magic v0.4.0 is a small, statically typed language with explicit capabilities, safe portable SIMD, scoped lexical arenas, multi-core work-stealing execution, and optional parallel Z3 proofs with site-specific check elision in release builds. Run and test Magic programs on the included VM, or compile them to native executables or WebAssembly.
 
 [Read the docs](docs/README.md) · [Read the spec](spec.md) · [Browse the examples](examples/) · [See checked benchmarks](https://github.com/magic-language/benchmarks)
 
@@ -69,14 +69,26 @@ magic build --wasm examples/sandboxed_plugin.mg -o target/plugin.wasm
   `readonly` blocks mutation through a parameter. `noalias readonly` also requires
   the backing storage to be disjoint from other arguments.
 - `value struct` and fixed arrays `[T; N]` store eligible fields inline and copy by
-  value. Arenas bound temporary allocations, and generational pools detect stale IDs.
+  value. Scoped lexical arenas (`arena { ... }`) allocate typed `ArenaRef<T>`
+  handles via `arena.alloc(value)` and bounded `arena.list(cap)` storage with
+  compile-time escape rejection (`arena_escape`) and O(1) bulk reset on scope
+  exit, alongside generational `Pool<T>` handles that detect stale IDs.
+- Safe portable SIMD (`u8x16`, `i64x4`, `f32x4`, `f64x2`, and typed masks
+  `Mask<N>`) provides checked unaligned loads/stores, lane reductions, and
+  Clang `ext_vector_type` codegen in native builds with identical semantics
+  across VM, native dev, native release, and WebAssembly.
 - `linear struct` requires every path to transfer or consume the resource exactly
   once. `scoped let` runs the type's `drop` on normal scope exit and early return.
 - Built-in capabilities such as `io`, `fs`, `net` and `clock` are explicit in
   `needs { ... }`. User-defined `effect` operations are resolved through
   `impl Effect for Provider` and `handle Effect with provider` without runtime
   handler lookup or virtual dispatch.
-- `requires`, `ensures` and loop invariants express properties checked by Z3.
+- `requires`, `ensures` and loop invariants express properties checked by Z3
+  (covering exact signed/unsigned bit-width semantics, narrowing casts, UTF-8
+  byte lengths, `old(...)` snapshots, struct invariants, and `Option`/`Result`
+  refinement). In `magic build --release`, Z3 proof facts can elide proved
+  bounds and arithmetic checks at specific sites while keeping runtime entry
+  preconditions, dev checks, and unproved-site checks intact.
   `magic test` runs unit and fuzz tests. `magic sim` explores deterministic schedules.
 - VM and native builds share the same TCP API and HTTP supports lossless binary
   bodies, incremental binary streaming (`http_stream_write_bytes`), and live
@@ -108,8 +120,8 @@ to exercise the compiler and generated programs. On Linux, `./scripts/e2e.sh`
 runs the extended CLI and runtime suite. Set `WASMTIME_DIR` to exercise the
 standalone Wasmtime host. The native layout tests check outputs, binary size and
 memory use by default. On a dedicated benchmark host, set `MAGIC_BENCH_STRICT=1` (and `MAGIC_REQUIRE_CPYTHON_WIN=1`
-for VM benchmarks) and run `cargo test --release --offline --locked --test value_layout_and_rust_bench --test perf_vs_rust_and_vm --test multicore_http_and_cpu -- --test-threads=1`
-to enforce the Magic-to-Rust, VM-to-CPython, and multi-core HTTP/CPU timing thresholds.
+for VM benchmarks) and run `cargo test --release --offline --locked --test value_layout_and_rust_bench --test perf_vs_rust_and_vm --test multicore_http_and_cpu --test v040_portable_simd --test v040_scoped_arenas --test v040_z3_elision -- --test-threads=1`
+to enforce the Magic-to-Rust, Magic-to-C, VM-to-CPython, SIMD, arena, Z3 elision, and multi-core HTTP/CPU timing thresholds.
 The [benchmark repository](https://github.com/magic-language/benchmarks)
 contains the cross-language workloads and measurement tools.
 

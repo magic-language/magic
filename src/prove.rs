@@ -2011,31 +2011,123 @@ fn havoc_var(
     Ok(cur.clone())
 }
 
+fn expr_has_loop_invariants(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Match(scrut, arms) => {
+            expr_has_loop_invariants(scrut)
+                || arms.iter().any(|arm| {
+                    has_loop_invariants(&arm.stmts)
+                        || arm.value.as_ref().is_some_and(|e| expr_has_loop_invariants(e))
+                })
+        }
+        ExprKind::If(c, t, e) => {
+            expr_has_loop_invariants(c)
+                || expr_has_loop_invariants(t)
+                || e.as_ref().is_some_and(|x| expr_has_loop_invariants(x))
+        }
+        ExprKind::Binary(_, l, r) | ExprKind::Pipe(l, r) | ExprKind::Index(l, r) => {
+            expr_has_loop_invariants(l) || expr_has_loop_invariants(r)
+        }
+        ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Try(x) | ExprKind::Old(x) => {
+            expr_has_loop_invariants(x)
+        }
+        ExprKind::Slice(b, lo, hi) => {
+            expr_has_loop_invariants(b)
+                || lo.as_ref().is_some_and(|e| expr_has_loop_invariants(e))
+                || hi.as_ref().is_some_and(|e| expr_has_loop_invariants(e))
+        }
+        ExprKind::Call(_, _, args) => args.iter().any(|a| expr_has_loop_invariants(&a.expr)),
+        ExprKind::MethodCall(b, _, args) => {
+            expr_has_loop_invariants(b) || args.iter().any(|a| expr_has_loop_invariants(&a.expr))
+        }
+        ExprKind::StructLit(_, _, fields) => fields.iter().any(|(_, v)| expr_has_loop_invariants(v)),
+        ExprKind::ListLit(items, _) | ExprKind::TupleLit(items) => items.iter().any(expr_has_loop_invariants),
+        ExprKind::MapLit(pairs) => pairs
+            .iter()
+            .any(|(k, v)| expr_has_loop_invariants(k) || expr_has_loop_invariants(v)),
+        ExprKind::Interp(parts) => parts.iter().any(|p| match p {
+            InterpPart::Expr(e) => expr_has_loop_invariants(e),
+            InterpPart::Text(_) => false,
+        }),
+        ExprKind::Lambda(_, body) => expr_has_loop_invariants(body),
+        _ => false,
+    }
+}
+
 fn has_loop_invariants(stmts: &[Stmt]) -> bool {
     for s in stmts {
         match &s.kind {
-            StmtKind::While(_, invs, body) | StmtKind::ForRange(_, _, _, _, invs, body) => {
-                if !invs.is_empty() || has_loop_invariants(body) {
+            StmtKind::While(cond, invs, body) => {
+                if !invs.is_empty() || expr_has_loop_invariants(cond) || has_loop_invariants(body) {
                     return true;
                 }
             }
-            StmtKind::For(_, _, body) | StmtKind::WhileLet { body, .. } => {
-                if has_loop_invariants(body) {
+            StmtKind::ForRange(_, lo, hi, _, invs, body) => {
+                if !invs.is_empty()
+                    || expr_has_loop_invariants(lo)
+                    || expr_has_loop_invariants(hi)
+                    || has_loop_invariants(body)
+                {
                     return true;
                 }
             }
-            StmtKind::If(_, t, e) => {
-                if has_loop_invariants(t) || has_loop_invariants(e) {
+            StmtKind::For(_, iter, body) => {
+                if expr_has_loop_invariants(iter) || has_loop_invariants(body) {
                     return true;
                 }
             }
-            StmtKind::Arena(b) | StmtKind::Scope(b) | StmtKind::Defer(b) | StmtKind::Lock { body: b, .. } => {
+            StmtKind::WhileLet { expr, body, .. } => {
+                if expr_has_loop_invariants(expr) || has_loop_invariants(body) {
+                    return true;
+                }
+            }
+            StmtKind::If(cond, t, e) => {
+                if expr_has_loop_invariants(cond) || has_loop_invariants(t) || has_loop_invariants(e) {
+                    return true;
+                }
+            }
+            StmtKind::Block(b)
+            | StmtKind::Arena(b)
+            | StmtKind::Scope(b)
+            | StmtKind::Defer(b)
+            | StmtKind::Lock { body: b, .. } => {
                 if has_loop_invariants(b) {
                     return true;
                 }
             }
-            StmtKind::Match(_, arms) => {
-                if arms.iter().any(|a| has_loop_invariants(&a.body)) {
+            StmtKind::Handle(_, provider, b) => {
+                if expr_has_loop_invariants(provider) || has_loop_invariants(b) {
+                    return true;
+                }
+            }
+            StmtKind::Match(scrut, arms) => {
+                if expr_has_loop_invariants(scrut) || arms.iter().any(|a| has_loop_invariants(&a.body)) {
+                    return true;
+                }
+            }
+            StmtKind::Let(_, _, _, e)
+            | StmtKind::ScopedLet(_, _, _, e)
+            | StmtKind::LetTuple(_, _, e)
+            | StmtKind::Assign(_, e)
+            | StmtKind::Expr(e)
+            | StmtKind::Assert(e)
+            | StmtKind::Return(Some(e)) => {
+                if expr_has_loop_invariants(e) {
+                    return true;
+                }
+            }
+            StmtKind::FieldAssign(b, _, v) => {
+                if expr_has_loop_invariants(b) || expr_has_loop_invariants(v) {
+                    return true;
+                }
+            }
+            StmtKind::IndexAssign(b, i, v) => {
+                if expr_has_loop_invariants(b) || expr_has_loop_invariants(i) || expr_has_loop_invariants(v) {
+                    return true;
+                }
+            }
+            StmtKind::CompoundAssign(_, _, rhs) => {
+                if expr_has_loop_invariants(rhs) {
                     return true;
                 }
             }
@@ -2056,18 +2148,37 @@ fn body_has_local_invariant_work(
         .any(|s| stmt_has_local_invariant_work(s, structs, enums, type_info))
 }
 
-fn place_has_struct_invariant(
+fn type_directly_has_invariant(ty: &Type, structs: &HashMap<&str, &StructDef>) -> bool {
+    matches!(
+        ty,
+        Type::Struct(name) if structs.get(name.as_str()).is_some_and(|sd| !sd.invariants.is_empty())
+    )
+}
+
+fn place_has_direct_invariant(
     expr: &Expr,
     structs: &HashMap<&str, &StructDef>,
-    enums: &HashMap<&str, &EnumDef>,
     type_info: &TypeInfo,
 ) -> bool {
-    if type_has_struct_invariant(type_info.expr_type(expr.id), structs, enums) {
+    if type_directly_has_invariant(type_info.expr_type(expr.id), structs) {
         return true;
     }
     match &expr.kind {
         ExprKind::Field(base, _) | ExprKind::Index(base, _) => {
-            place_has_struct_invariant(base, structs, enums, type_info)
+            place_has_direct_invariant(base, structs, type_info)
+        }
+        _ => false,
+    }
+}
+
+fn place_ancestor_has_direct_invariant(
+    expr: &Expr,
+    structs: &HashMap<&str, &StructDef>,
+    type_info: &TypeInfo,
+) -> bool {
+    match &expr.kind {
+        ExprKind::Field(base, _) | ExprKind::Index(base, _) => {
+            place_has_direct_invariant(base, structs, type_info)
         }
         _ => false,
     }
@@ -2103,7 +2214,7 @@ fn expr_has_local_invariant_work(
 ) -> bool {
     match &expr.kind {
         ExprKind::StructLit(_, _, fields) => {
-            type_has_struct_invariant(type_info.expr_type(expr.id), structs, enums)
+            type_directly_has_invariant(type_info.expr_type(expr.id), structs)
                 || fields
                     .iter()
                     .any(|(_, v)| expr_has_local_invariant_work(v, structs, enums, type_info))
@@ -2116,17 +2227,18 @@ fn expr_has_local_invariant_work(
                 || expr_has_local_invariant_work(v, structs, enums, type_info)
         }),
         ExprKind::Call(_, _, args) => args.iter().any(|a| {
-            (a.is_mut && place_has_struct_invariant(&a.expr, structs, enums, type_info))
+            (a.is_mut && place_ancestor_has_direct_invariant(&a.expr, structs, type_info))
                 || expr_has_local_invariant_work(&a.expr, structs, enums, type_info)
         }),
         ExprKind::MethodCall(base, method, args) => {
             expr_has_local_invariant_work(base, structs, enums, type_info)
                 || args.iter().any(|a| {
-                    (a.is_mut && place_has_struct_invariant(&a.expr, structs, enums, type_info))
+                    (a.is_mut && place_ancestor_has_direct_invariant(&a.expr, structs, type_info))
                         || expr_has_local_invariant_work(&a.expr, structs, enums, type_info)
                 })
-                || ((type_info.method_targets.contains_key(&expr.id) || is_mutating_builtin_method(method))
-                    && place_has_struct_invariant(base, structs, enums, type_info))
+                || (is_mutating_builtin_method(method) && place_has_direct_invariant(base, structs, type_info))
+                || (type_info.method_targets.contains_key(&expr.id)
+                    && place_ancestor_has_direct_invariant(base, structs, type_info))
         }
         ExprKind::Pipe(lhs, rhs) => {
             let pipe_mutates = if type_info.pipe_as_method.contains(&expr.id) {
@@ -2135,8 +2247,9 @@ fn expr_has_local_invariant_work(
                     _ => None,
                 };
                 mname.is_some_and(|m| {
-                    (type_info.method_targets.contains_key(&expr.id) || is_mutating_builtin_method(m))
-                        && place_has_struct_invariant(lhs, structs, enums, type_info)
+                    (is_mutating_builtin_method(m) && place_has_direct_invariant(lhs, structs, type_info))
+                        || (type_info.method_targets.contains_key(&expr.id)
+                            && place_ancestor_has_direct_invariant(lhs, structs, type_info))
                 })
             } else {
                 false
@@ -2217,12 +2330,12 @@ fn stmt_has_local_invariant_work(
         | StmtKind::Expr(e)
         | StmtKind::Assert(e) => expr_has_local_invariant_work(e, structs, enums, type_info),
         StmtKind::FieldAssign(base, _, val) => {
-            place_has_struct_invariant(base, structs, enums, type_info)
+            place_has_direct_invariant(base, structs, type_info)
                 || expr_has_local_invariant_work(base, structs, enums, type_info)
                 || expr_has_local_invariant_work(val, structs, enums, type_info)
         }
         StmtKind::IndexAssign(base, idx, val) => {
-            place_has_struct_invariant(base, structs, enums, type_info)
+            place_has_direct_invariant(base, structs, type_info)
                 || expr_has_local_invariant_work(base, structs, enums, type_info)
                 || expr_has_local_invariant_work(idx, structs, enums, type_info)
                 || expr_has_local_invariant_work(val, structs, enums, type_info)
@@ -2231,11 +2344,11 @@ fn stmt_has_local_invariant_work(
             let target_work = match target {
                 CompoundTarget::Var(_) => false,
                 CompoundTarget::Field(base, _) => {
-                    place_has_struct_invariant(base, structs, enums, type_info)
+                    place_has_direct_invariant(base, structs, type_info)
                         || expr_has_local_invariant_work(base, structs, enums, type_info)
                 }
                 CompoundTarget::Index(base, idx) => {
-                    place_has_struct_invariant(base, structs, enums, type_info)
+                    place_has_direct_invariant(base, structs, type_info)
                         || expr_has_local_invariant_work(base, structs, enums, type_info)
                         || expr_has_local_invariant_work(idx, structs, enums, type_info)
                 }
@@ -2287,7 +2400,7 @@ fn stmt_has_local_invariant_work(
                 || body_has_local_invariant_work(body, structs, enums, type_info)
         }
         StmtKind::Spawn(_, args) => args.iter().any(|a| {
-            (a.is_mut && place_has_struct_invariant(&a.expr, structs, enums, type_info))
+            (a.is_mut && place_ancestor_has_direct_invariant(&a.expr, structs, type_info))
                 || expr_has_local_invariant_work(&a.expr, structs, enums, type_info)
         }),
     }
@@ -3278,12 +3391,15 @@ fn eval_expr(
         ExprKind::Str(s) => Ok(str_literal_val(s.as_bytes().to_vec())),
         ExprKind::RawStr(s, _) => Ok(str_literal_val(s.as_bytes().to_vec())),
         ExprKind::Interp(parts) => {
+            if in_spec {
+                return Err("string interpolation is not symbolically proved yet".into());
+            }
             for part in parts {
                 if let InterpPart::Expr(sub) = part {
                     let _ = eval_expr(sub, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
                 }
             }
-            Err("string interpolation is not symbolically proved yet".into())
+            Ok(ctx.declare_sym("interp", &Type::Str, false))
         }
         ExprKind::Var(name) => {
             if let Some(v) = env.get(name) {
@@ -7441,5 +7557,52 @@ fn const_bounds(s: str) -> i64 {
         assert!(!r_idx.passed, "{r_idx:?}");
         assert!(r_idx.counterexample.iter().any(|(k, v)| k == "x" && v == "2"), "{r_idx:?}");
         assert!(passed(&p2_live, "const_bounds"), "{p2_live:?}");
+
+        let p_real = prove_src(r#"
+struct Permit {
+    active: i64
+    limit: i64
+    invariant limit > 0 and active >= 0 and active <= limit
+}
+struct Coord {
+    permits: Permit
+    tag: i64
+}
+fn make_permit(lim: i64) -> Permit {
+    let l = if lim <= 0 { 1 } else { lim }
+    return Permit(active: 0, limit: l)
+}
+fn try_take(mut p: Permit) -> bool {
+    if p.active >= p.limit { return false }
+    p.active = p.active + 1
+    return true
+}
+fn impure_wrapper() -> i64 needs { io } {
+    let mut c = Coord(permits: make_permit(4), tag: 0)
+    c.tag = c.tag + 1
+    let _ = try_take(mut c.permits)
+    print(c.tag)
+    return c.tag
+}
+fn interp_ok(n: i64) -> str {
+    requires n >= 0
+    return f"n={n}"
+}
+fn interp_div0(n: i64) -> str {
+    requires n >= 0
+    return f"n={10 / n}"
+}
+fn interp_false_ensures(n: i64) -> str {
+    requires n == 0
+    ensures result == "n=0"
+    return f"n={n}"
+}
+"#);
+        assert!(passed(&p_real, "make_permit"), "{p_real:?}");
+        assert!(passed(&p_real, "try_take"), "{p_real:?}");
+        assert!(p_real.iter().all(|p| p.func != "impure_wrapper"), "{p_real:?}");
+        assert!(passed(&p_real, "interp_ok"), "{p_real:?}");
+        assert!(!passed(&p_real, "interp_div0"), "{p_real:?}");
+        assert!(!passed(&p_real, "interp_false_ensures"), "{p_real:?}");
     }
 }
