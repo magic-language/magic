@@ -18,6 +18,7 @@ pub enum Type {
     Bytes,
     Void,
     Unknown,
+    Error,
     Struct(String),
     Enum(String),
     List(Box<Type>),
@@ -63,6 +64,7 @@ impl Type {
             Type::Bytes => "bytes".into(),
             Type::Void => "void".into(),
             Type::Unknown => "_".into(),
+            Type::Error => "!".into(),
             Type::Struct(s) | Type::Enum(s) => name(s),
             Type::Array(inner, n) => format!("[{}; {n}]", inner.display_with(name)),
             Type::BytesView => "BytesView".into(),
@@ -92,6 +94,7 @@ impl Type {
     pub fn matches(&self, other: &Type) -> bool {
         match (self, other) {
             (Type::Unknown, _) | (_, Type::Unknown) => true,
+            (Type::Error, _) | (_, Type::Error) => true,
             (Type::Array(a, n), Type::Array(b, m)) => n == m && a.matches(b),
             (Type::List(a), Type::List(b)) => a.matches(b),
             (Type::Map(k1, v1), Type::Map(k2, v2)) => k1.matches(k2) && v1.matches(v2),

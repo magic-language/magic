@@ -53,6 +53,7 @@ pub fn mangle_type(ty: &Type) -> String {
         Type::Bytes => "bytes".into(),
         Type::Void => "void".into(),
         Type::Unknown => "unk".into(),
+        Type::Error => "err".into(),
         Type::Struct(s) => format!("S{}", enc_chunk(s)),
         Type::Enum(s) => format!("E{}", enc_chunk(s)),
         Type::BytesView => "bv".into(),
@@ -150,6 +151,7 @@ pub fn is_reserved_internal_name(name: &str) -> bool {
 pub fn type_has_unknown(ty: &Type) -> bool {
     match ty {
         Type::Unknown => true,
+        Type::Error => true,
         Type::Array(a, _) | Type::List(a) | Type::Set(a) | Type::Chan(a) | Type::Mutex(a) | Type::Option(a) | Type::Pool(a) | Type::Id(a) | Type::Table(a) | Type::Idx(a) => type_has_unknown(a),
         Type::Map(k, v) | Type::Result(k, v) => type_has_unknown(k) || type_has_unknown(v),
         Type::Tuple(elems) => elems.iter().any(type_has_unknown),
