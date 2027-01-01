@@ -3014,6 +3014,47 @@ fn check_linear_shadow(
     }
 }
 
+fn is_partially_untyped_expr(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::ListLit(items, _) => items.is_empty(),
+        ExprKind::MapLit(entries) => entries.is_empty(),
+        ExprKind::Var(n) if n == "None" => true,
+        ExprKind::Field(base, f) if matches!(&base.kind, ExprKind::Var(n) if n == "Option") && f == "None" => true,
+        ExprKind::TupleLit(elems) => elems.iter().any(is_partially_untyped_expr),
+        ExprKind::If(_, t, Some(el)) => is_partially_untyped_expr(t) && is_partially_untyped_expr(el),
+        _ => false,
+    }
+}
+
+fn propagate_concrete_branch_type(e: &Expr, concrete: &Type, types: &mut TypeInfo) {
+    let cur = types.expr_type(e.id).clone();
+    let next = merge_type(&cur, concrete);
+    if next != cur && e.id < types.expr_types.len() {
+        types.expr_types[e.id] = next;
+    }
+    match &e.kind {
+        ExprKind::TupleLit(elems) => {
+            if let Type::Tuple(tys) = concrete {
+                for (el, ty) in elems.iter().zip(tys) {
+                    propagate_concrete_branch_type(el, ty, types);
+                }
+            }
+        }
+        ExprKind::If(_, t, Some(el)) => {
+            propagate_concrete_branch_type(t, concrete, types);
+            propagate_concrete_branch_type(el, concrete, types);
+        }
+        ExprKind::Match(_, arms) => {
+            for arm in arms {
+                if let Some(v) = &arm.value {
+                    propagate_concrete_branch_type(v, concrete, types);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn merge_type(existing: &Type, incoming: &Type) -> Type {
     match (existing, incoming) {
         (Type::Unknown, other) => other.clone(),
@@ -10549,6 +10590,11 @@ fn check_expr_inner(
                 let th = matches!(e.0, Type::Chan(_)).then_some(&e.0);
                 let t = check_expr(then_e, th, &mut then_env, &then_ctx, diags, info);
                 (t, e)
+            } else if is_partially_untyped_expr(then_e) && !is_partially_untyped_expr(else_e) {
+                let e = check_expr(else_e, None, &mut else_env, &else_ctx, diags, info);
+                let th = if e.0 != Type::Unknown { Some(&e.0) } else { None };
+                let t = check_expr(then_e, th, &mut then_env, &then_ctx, diags, info);
+                (t, e)
             } else {
                 let t = check_expr(then_e, None, &mut then_env, &then_ctx, diags, info);
                 let eh = if t.0 != Type::Unknown { Some(&t.0) } else { None };
@@ -10603,7 +10649,10 @@ fn check_expr_inner(
                     format!("`if` branches must have the same type, got {} and {}", tt.display(), et.display()),
                 );
             }
-            (merge_type(&tt, &et), tr.max(er))
+            let merged_ty = merge_type(&tt, &et);
+            propagate_concrete_branch_type(then_e, &merged_ty, &mut info.info);
+            propagate_concrete_branch_type(else_e, &merged_ty, &mut info.info);
+            (merged_ty, tr.max(er))
         }
         ExprKind::Match(scrutinee, arms) => check_match_expr(expr.id, expr.line, scrutinee, arms, expected, env, ctx, diags, info),
         ExprKind::Lock { mutex, binding, is_mut, stmts, value } => {
@@ -11184,8 +11233,7 @@ fn check_match_expr(
             a.value.as_ref().is_some_and(|v| {
                 !is_untyped_int_expr(v)
                     && !is_untyped_float_expr(v)
-                    && !matches!(&v.kind, ExprKind::MapLit(e) if e.is_empty())
-                    && !matches!(&v.kind, ExprKind::ListLit(e, _) if e.is_empty())
+                    && !is_partially_untyped_expr(v)
             })
         }) {
             arm_order.retain(|&i| i != typed_idx);
@@ -11270,6 +11318,11 @@ fn check_match_expr(
     }
 
     let final_ty = result_ty.unwrap_or(Type::Void);
+    for arm in arms {
+        if let Some(v) = &arm.value {
+            propagate_concrete_branch_type(v, &final_ty, &mut info.info);
+        }
+    }
     (final_ty, max_reg)
 }
 

@@ -414,3 +414,25 @@ fn main() needs { io } {
 }
 "#, "true true true true\n");
 }
+
+#[test]
+fn untyped_branch_literals_and_slice_of_sets_compile_natively() {
+    parity(&common::HOSTS, r#"
+fn pick(flag: bool) -> (Option<i64>, [str], (Option<i64>, Option<str>)) {
+    let a = if flag { None } else { Some(7) }
+    let b = if flag { [] } else { ["ok"] }
+    let c = if flag { (None, None) } else { (Some(3), Some("hi")) }
+    return (a, b, c)
+}
+fn main() needs { io } {
+    let (a, b, c) = pick(false)
+    let mut nums = [1, 2]
+    nums[0] = 9
+    let mut sets: [Set<i64>] = []
+    let mut s = Set<i64>.new()
+    s.insert(nums[0])
+    sets.push(s)
+    print(a.unwrap_or(0), b.len(), c.0.unwrap_or(0), sets[0].contains(9))
+}
+"#, "7 1 3 true\n");
+}

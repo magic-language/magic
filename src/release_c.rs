@@ -3851,7 +3851,7 @@ fn emit_stmts(
                 } else if *check == Check::Proven && !ctx.growing.contains(&vty) && !ctx.needs_rc(&vty) {
                     format!("({ss}).data[({is})] = ({vs});")
                 } else {
-                    format!("mg_slice_set_{m}({ss}, (int64_t)({is}), {vs}, {file}, INT64_C({line}));")
+                    format!("mg_slice_store_{m}({ss}, (int64_t)({is}), {vs}, {file}, INT64_C({line}));")
                 };
                 if init.is_empty() {
                     let _ = writeln!(out, "{pad}{stmt}");
@@ -5100,12 +5100,12 @@ fn emit_slice_helper(c: &mut String, elem: &CType, ctx: &CEmitCtx) {
     if elem_rc {
         let _ = writeln!(
             c,
-            "static inline void mg_slice_set_{m}(mg_slice_{m} s, int64_t i, {decl} v, const char *file, int64_t line) {{ if (__builtin_expect((uint64_t)i >= (uint64_t){view}.len, 0)) mg_panic_oob(file, line, i, {view}.len); {decl} mg_old = {view}.data[i]; {view}.data[i] = mg_retain_{m}(v); mg_release_{m}(mg_old); }}"
+            "static inline void mg_slice_store_{m}(mg_slice_{m} s, int64_t i, {decl} v, const char *file, int64_t line) {{ if (__builtin_expect((uint64_t)i >= (uint64_t){view}.len, 0)) mg_panic_oob(file, line, i, {view}.len); {decl} mg_old = {view}.data[i]; {view}.data[i] = mg_retain_{m}(v); mg_release_{m}(mg_old); }}"
         );
     } else {
         let _ = writeln!(
             c,
-            "static inline void mg_slice_set_{m}(mg_slice_{m} s, int64_t i, {decl} v, const char *file, int64_t line) {{ if (__builtin_expect((uint64_t)i >= (uint64_t){view}.len, 0)) mg_panic_oob(file, line, i, {view}.len); {view}.data[i] = v; }}"
+            "static inline void mg_slice_store_{m}(mg_slice_{m} s, int64_t i, {decl} v, const char *file, int64_t line) {{ if (__builtin_expect((uint64_t)i >= (uint64_t){view}.len, 0)) mg_panic_oob(file, line, i, {view}.len); {view}.data[i] = v; }}"
         );
     }
     if ctx.growing.contains(elem) || ctx.heap_slices.contains(elem) {
