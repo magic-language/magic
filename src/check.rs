@@ -74,7 +74,13 @@ pub fn diagnostic_hint(code: &str, message: &str) -> Option<String> {
             Some("wrap this allocation inside an `arena { ... }` block".into())
         }
         "arena_escape" => {
-            Some("return a plain scalar/copied value or allocate persistent state in a `Pool<T>` instead of returning an arena slice".into())
+            Some("keep arena data inside its `arena { ... }` block; copy scalars out or use `Pool<T>` for persistent state".into())
+        }
+        "arena_payload" => {
+            Some("store a concrete drop-free struct of fixed-width fields, bool, SIMD vectors, masks, or arena handles in the arena".into())
+        }
+        "type_inference" => {
+            Some("add a contextual list type such as `let xs: [i64] = arena.list(cap)`".into())
         }
         "linear_not_consumed" => {
             Some("move the linear value into a consuming function or return it along every branch".into())
@@ -2545,6 +2551,61 @@ fn is_linear(ty: &Type, structs: &HashMap<String, StructDef>, enums: &HashMap<St
     }
     let mut visited = HashSet::new();
     inner(ty, structs, enums, &mut visited)
+}
+
+fn arena_payload_allowed(
+    ty: &Type,
+    structs: &HashMap<String, StructDef>,
+    enums: &HashMap<String, EnumDef>,
+    visited: &mut HashSet<String>,
+) -> bool {
+    match ty {
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64
+        | Type::F32 | Type::F64 | Type::Bool | Type::Simd(_) | Type::Mask(_) => true,
+        Type::ArenaRef(inner) => {
+            matches!(inner.as_ref(), Type::Struct(_))
+                && arena_payload_allowed(inner, structs, enums, visited)
+        }
+        Type::Struct(name) => {
+            let key = format!("S:{name}");
+            if !visited.insert(key.clone()) {
+                return true;
+            }
+            let res = structs.get(name.as_str()).is_some_and(|s| {
+                !s.linear
+                    && s.fields
+                        .iter()
+                        .all(|f| arena_payload_allowed(&f.ty, structs, enums, visited))
+            });
+            visited.remove(&key);
+            res
+        }
+        Type::Enum(name) => {
+            let key = format!("E:{name}");
+            if !visited.insert(key.clone()) {
+                return true;
+            }
+            let res = enums.get(name.as_str()).is_some_and(|e| {
+                e.variants.iter().all(|v| {
+                    v.fields
+                        .iter()
+                        .all(|f| arena_payload_allowed(f, structs, enums, visited))
+                })
+            });
+            visited.remove(&key);
+            res
+        }
+        Type::Option(inner) => arena_payload_allowed(inner, structs, enums, visited),
+        Type::Result(a, b) => {
+            arena_payload_allowed(a, structs, enums, visited)
+                && arena_payload_allowed(b, structs, enums, visited)
+        }
+        Type::Tuple(elems) => elems
+            .iter()
+            .all(|t| arena_payload_allowed(t, structs, enums, visited)),
+        Type::Array(inner, _) => arena_payload_allowed(inner, structs, enums, visited),
+        _ => false,
+    }
 }
 
 fn check_no_linear_in_collection(
@@ -6224,7 +6285,27 @@ fn check_expr_inner(
                 err(diags, "unknown_field", expr.line, ctx.func, format!("type {} has no field `{field}`", bty.display()));
                 return (Type::I64, 0);
             }
-            if let Type::Struct(sname) = &bty {
+            if let Type::ArenaRef(inner) = &bty {
+                if let Type::Struct(sname) = inner.as_ref() {
+                    if let Some(sd) = info.mono.concrete_structs.get(sname.as_str()) {
+                        check_opaque_access(sd, expr.line, ctx, diags);
+                        if let Some(fd) = sd.fields.iter().find(|f| f.name == *field) {
+                            if !ctx.in_spec && !ctx.in_place_target && is_linear(&fd.ty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                                err(
+                                    diags,
+                                    "linear_field_move",
+                                    expr.line,
+                                    ctx.func,
+                                    format!("cannot move linear field `{field}` out of struct `{sname}`"),
+                                );
+                            }
+                            let reg = if fd.ty.is_scalar() { 0 } else { breg };
+                            return (fd.ty.clone(), reg);
+                        }
+                        err(diags, "unknown_field", expr.line, ctx.func, format!("struct `{sname}` has no field `{field}`"));
+                    }
+                }
+            } else if let Type::Struct(sname) = &bty {
                 if let Some(sd) = info.mono.concrete_structs.get(sname.as_str()) {
                     check_opaque_access(sd, expr.line, ctx, diags);
                     if let Some(fd) = sd.fields.iter().find(|f| f.name == *field) {
@@ -6535,9 +6616,60 @@ fn check_expr_inner(
                     };
                     return (out, 0);
                 }
-                if ename == "arena" && (method == "slice" || method == "alloc") {
+                if ename == "arena" && (method == "slice" || method == "alloc" || method == "list") {
                     if ctx.arena_depth == 0 {
                         err(diags, "arena_required", expr.line, ctx.func, format!("`arena.{method}` can only be called inside an `arena` block"));
+                    }
+                    if method == "list" {
+                        if args.len() != 1 {
+                            err(diags, "arity_mismatch", expr.line, ctx.func, "`arena.list(cap)` expects 1 argument");
+                            return (Type::List(Box::new(Type::Unknown)), ctx.arena_depth);
+                        }
+                        let expected_elem = match expected {
+                            Some(Type::List(elem)) if **elem != Type::Unknown => Some(elem.as_ref().clone()),
+                            _ => None,
+                        };
+                        let Some(elem_ty) = expected_elem else {
+                            err(diags, "type_inference", expr.line, ctx.func, "`arena.list(cap)` needs a contextual list type such as `let xs: [i64] = arena.list(cap)`");
+                            check_expr(&args[0].expr, Some(&Type::I64), env, ctx, diags, info);
+                            return (Type::List(Box::new(Type::Unknown)), ctx.arena_depth);
+                        };
+                        if !elem_ty.is_scalar() || elem_ty == Type::Str || elem_ty == Type::StrBuf {
+                            let mut visited = HashSet::new();
+                            if !arena_payload_allowed(&elem_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &mut visited) {
+                                err(diags, "arena_payload", expr.line, ctx.func, format!("list element type {} is not a drop-free arena payload", elem_ty.display()));
+                            }
+                        }
+                        if !ctx.in_spec && is_linear(&elem_ty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                            err(diags, "arena_payload", expr.line, ctx.func, format!("list element type {} carries linear data", elem_ty.display()));
+                        }
+                        let (cty, _) = check_expr(&args[0].expr, Some(&Type::I64), env, ctx, diags, info);
+                        if !cty.matches(&Type::I64) {
+                            err(diags, "type_mismatch", args[0].expr.line, ctx.func, format!("`arena.list` capacity must be i64, got {}", cty.display()));
+                        }
+                        return (Type::List(Box::new(elem_ty)), ctx.arena_depth);
+                    }
+                    if method == "alloc" && args.len() == 1 {
+                        let hint = match expected {
+                            Some(Type::ArenaRef(inner)) if **inner != Type::Unknown => Some(inner.as_ref().clone()),
+                            _ => None,
+                        };
+                        let (vty, _) = check_expr(&args[0].expr, hint.as_ref(), env, ctx, diags, info);
+                        let vty = if vty == Type::Unknown {
+                            hint.clone().unwrap_or(Type::Unknown)
+                        } else {
+                            vty
+                        };
+                        if vty == Type::Unknown {
+                            err(diags, "type_inference", expr.line, ctx.func, "`arena.alloc(value)` needs a concrete drop-free struct type");
+                            return (Type::ArenaRef(Box::new(Type::Unknown)), ctx.arena_depth);
+                        }
+                        let mut visited = HashSet::new();
+                        let is_struct = matches!(vty, Type::Struct(_));
+                        if !is_struct || !arena_payload_allowed(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums, &mut visited) {
+                            err(diags, "arena_payload", expr.line, ctx.func, format!("`arena.alloc(value)` requires a concrete drop-free struct, got {}", vty.display()));
+                        }
+                        return (Type::ArenaRef(Box::new(vty)), ctx.arena_depth);
                     }
                     if args.len() != 2 {
                         err(diags, "arity_mismatch", expr.line, ctx.func, format!("`arena.{method}(len, init)` expects 2 arguments"));

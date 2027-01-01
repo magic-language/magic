@@ -747,6 +747,7 @@ impl<'a> Codegen<'a> {
             Type::Array(t, _) => self.target == Target::Native && self.supports(t),
             Type::Chan(inner) | Type::Mutex(inner) => self.target == Target::Native && self.supports(inner),
             Type::List(t) | Type::Option(t) | Type::Pool(t) | Type::Id(t) | Type::Table(t) | Type::Idx(t) => self.supports(t),
+            Type::ArenaRef(inner) => self.supports(inner),
             Type::Map(k, v) => k.is_map_key() && **k != Type::Unknown && self.supports(k) && self.supports(v),
             Type::Set(k) => k.is_map_key() && **k != Type::Unknown && self.supports(k),
             Type::Result(ok, err) => self.supports(ok) && self.supports(err),
@@ -801,6 +802,7 @@ impl<'a> Codegen<'a> {
             | "map_new" | "map_set" | "map_get" | "map_add" | "map_contains" | "map_remove" | "map_keys" | "map_values" | "map_copy"
             | "set_new" | "set_insert" | "set_contains" | "set_remove" | "set_items" | "set_copy"
             | "table_new" | "table_add" | "table_copy" | "idx_raw" | "view_check"
+            | "arena_object" | "arena_list"
             | "json_valid" | "json_get_str" | "json_get_i64" | "json_get_bool"
             | "json_get_raw" | "json_array_items" | "json_escape"
             | "json_parse_str" | "json_encode" | "json_decode"
