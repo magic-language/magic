@@ -3865,7 +3865,7 @@ fn check_block_inner(
                 };
                 let mut body_env = env.clone();
                 propagate_assigned_linear_depth(&mut body_env, &cond_env, loop_ctx.loop_depth);
-                let inv_ctx = CheckCtx { in_spec: true, in_ensures: false, ..*ctx };
+                let inv_ctx = CheckCtx { in_spec: true, in_ensures: true, ..*ctx };
                 let mut inv_env = body_env.clone();
                 for inv in invariants {
                     let (ity, _) = check_expr(inv, Some(&Type::Bool), &mut inv_env, &inv_ctx, diags, info);
@@ -4268,7 +4268,7 @@ fn check_block_inner(
                         binding_id: info.alloc_binding_id(),
                     },
                 );
-                let inv_ctx = CheckCtx { in_spec: true, in_ensures: false, ..*ctx };
+                let inv_ctx = CheckCtx { in_spec: true, in_ensures: true, ..*ctx };
                 let mut inv_env = body_env.clone();
                 for inv in invariants {
                     let (ity, _) = check_expr(inv, Some(&Type::Bool), &mut inv_env, &inv_ctx, diags, info);

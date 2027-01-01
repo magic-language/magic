@@ -850,6 +850,8 @@ struct ProveCtx<'a> {
     assumed_contracts: BTreeSet<String>,
     array_mutations: Vec<(Type, BTreeSet<AliasOrigin>)>,
     quantifier_depth: usize,
+    entry_snapshot: Option<Box<SymEnv>>,
+    defer_write_invariants: bool,
 }
 
 impl<'a> ProveCtx<'a> {
@@ -1681,6 +1683,70 @@ fn has_loop_invariants(stmts: &[Stmt]) -> bool {
     false
 }
 
+fn body_has_local_invariant_work(
+    stmts: &[Stmt],
+    structs: &HashMap<&str, &StructDef>,
+    enums: &HashMap<&str, &EnumDef>,
+    type_info: &TypeInfo,
+) -> bool {
+    stmts
+        .iter()
+        .any(|s| stmt_has_local_invariant_work(s, structs, enums, type_info))
+}
+
+fn stmt_has_local_invariant_work(
+    stmt: &Stmt,
+    structs: &HashMap<&str, &StructDef>,
+    enums: &HashMap<&str, &EnumDef>,
+    type_info: &TypeInfo,
+) -> bool {
+    let constructs = |e: &Expr| {
+        matches!(e.kind, ExprKind::StructLit(_, _, _))
+            && type_has_struct_invariant(type_info.expr_type(e.id), structs, enums)
+    };
+    let targets_invariant = |e: &Expr| {
+        type_has_struct_invariant(type_info.expr_type(e.id), structs, enums)
+    };
+    match &stmt.kind {
+        StmtKind::Let(_, _, _, e) | StmtKind::ScopedLet(_, _, _, e) => constructs(e),
+        StmtKind::LetTuple(_, _, e) => constructs(e),
+        StmtKind::Assign(_, e) => constructs(e),
+        StmtKind::FieldAssign(base, _, val) => targets_invariant(base) || constructs(val),
+        StmtKind::IndexAssign(base, _, val) => targets_invariant(base) || constructs(val),
+        StmtKind::CompoundAssign(target, _, rhs) => {
+            let base = match target {
+                CompoundTarget::Var(_) => None,
+                CompoundTarget::Field(base, _) | CompoundTarget::Index(base, _) => Some(base),
+            };
+            base.is_some_and(targets_invariant) || constructs(rhs)
+        }
+        StmtKind::Expr(e) | StmtKind::Assert(e) => constructs(e),
+        StmtKind::Return(Some(e)) => constructs(e),
+        StmtKind::If(_, t, e) => {
+            body_has_local_invariant_work(t, structs, enums, type_info)
+                || body_has_local_invariant_work(e, structs, enums, type_info)
+        }
+        StmtKind::While(_, _, body)
+        | StmtKind::Block(body)
+        | StmtKind::Arena(body)
+        | StmtKind::Scope(body)
+        | StmtKind::Defer(body) => body_has_local_invariant_work(body, structs, enums, type_info),
+        StmtKind::WhileLet { body, .. } | StmtKind::For(_, _, body) => {
+            body_has_local_invariant_work(body, structs, enums, type_info)
+        }
+        StmtKind::ForRange(_, _, _, _, _, body) => {
+            body_has_local_invariant_work(body, structs, enums, type_info)
+        }
+        StmtKind::Match(_, arms) => arms
+            .iter()
+            .any(|a| body_has_local_invariant_work(&a.body, structs, enums, type_info)),
+        StmtKind::Lock { body, .. } | StmtKind::Handle(_, _, body) => {
+            body_has_local_invariant_work(body, structs, enums, type_info)
+        }
+        _ => false,
+    }
+}
+
 fn type_has_struct_invariant(
     ty: &Type,
     structs: &HashMap<&str, &StructDef>,
@@ -2099,7 +2165,7 @@ fn write_resolved_lval(
         || new_val.as_scalar().is_err());
     let updated = update_symval_steps(&cur, steps, new_val, ctx, path_cond, record_overflow)?;
     env.update(root, updated.clone(), rebind)?;
-    if record_overflow && steps.iter().any(|s| matches!(s, LvalStep::Field(_))) {
+    if record_overflow && !ctx.defer_write_invariants && steps.iter().any(|s| matches!(s, LvalStep::Field(_))) {
         check_lval_mutated_struct_invariants(&updated, steps, line, ctx, path_cond)?;
     }
     Ok(())
@@ -2289,6 +2355,8 @@ fn eval_call_callee(
         }) {
             return Err("proof_unsupported: callee may mutate collection passed by value".into());
         }
+        let saved_defer = ctx.defer_write_invariants;
+        ctx.defer_write_invariants = true;
         for (idx, p) in callee.params.iter().enumerate() {
             if p.is_mut {
                 let pre_av = &arg_vals[idx];
@@ -2321,6 +2389,7 @@ fn eval_call_callee(
                 }
             }
         }
+        ctx.defer_write_invariants = saved_defer;
         let call_ret = if callee.ret == Type::Void {
             SymVal::Int("0".into(), IntKind::I64)
         } else {
@@ -2343,6 +2412,15 @@ fn eval_call_callee(
             let ev = eval_expr(ens, &mut post_sub_env, Some(&pre_sub_env), ctx, &mut dummy_pc, true, false)?;
             let es = ev.as_scalar()?.to_string();
             *path_cond = conjoin(path_cond, &es);
+        }
+        if record_overflow && !ctx.defer_write_invariants {
+            for (root, steps, arg_line) in mut_targets.iter().flatten() {
+                if steps.iter().any(|s| matches!(s, LvalStep::Field(_))) {
+                    if let Some(updated) = env.get(root).cloned() {
+                        check_lval_mutated_struct_invariants(&updated, steps, *arg_line, ctx, path_cond)?;
+                    }
+                }
+            }
         }
         return Ok(call_ret);
     }
@@ -2397,11 +2475,23 @@ fn eval_call_callee(
             }
         }
     }
+    let saved_defer = ctx.defer_write_invariants;
+    ctx.defer_write_invariants = true;
     for (idx, p) in callee.params.iter().enumerate() {
         if p.is_mut {
             let key = param_sym_key(&p.name, idx);
             if let (Some(val), Some(Some((root, steps, arg_line)))) = (merged_post.get(&key), mut_targets.get(idx)) {
                 write_resolved_lval(root, steps, *arg_line, val.clone(), env, ctx, path_cond, record_overflow, rebinds[idx])?;
+            }
+        }
+    }
+    ctx.defer_write_invariants = saved_defer;
+    if record_overflow && !ctx.defer_write_invariants {
+        for (root, steps, arg_line) in mut_targets.iter().flatten() {
+            if steps.iter().any(|s| matches!(s, LvalStep::Field(_))) {
+                if let Some(updated) = env.get(root).cloned() {
+                    check_lval_mutated_struct_invariants(&updated, steps, *arg_line, ctx, path_cond)?;
+                }
             }
         }
     }
@@ -2651,10 +2741,25 @@ fn eval_expr(
             Ok(SymVal::Tuple(vals))
         }
         ExprKind::Old(inner) => {
-            let Some(oe) = old_env else {
+            let fallback = ctx.entry_snapshot.clone();
+            let Some(oe) = old_env.or(fallback.as_deref()) else {
                 return Err(format!("`old(...)` at line {} is only valid inside `ensures`", expr.line));
             };
             let mut old_copy = oe.clone();
+            let overlaid: Vec<(String, SymVal)> = env
+                .frames
+                .iter()
+                .flat_map(|f| f.iter().map(|(k, v)| (k.clone(), v.clone())))
+                .filter(|(k, _)| !old_copy.contains_key(k))
+                .collect();
+            for (name, val) in overlaid {
+                old_copy.declare(name, val);
+            }
+            let mut binders = HashMap::new();
+            entry_binders_in_expr(inner, &old_copy, ctx, &mut binders);
+            for (name, val) in binders {
+                old_copy.declare(name, val);
+            }
             eval_expr(inner, &mut old_copy, None, ctx, path_cond, true, record_overflow)
         }
         ExprKind::Quantifier { is_forall, var, start, end, inclusive, body } => {
@@ -3104,14 +3209,14 @@ fn eval_expr(
             let mut remaining_pc = path_cond.clone();
             let mut live: Vec<(String, String, SymVal, SymEnv)> = Vec::new();
             for arm in arms {
-                let (mcond, mut arm_env) = match_pattern(&arm.pattern, &sv, env, ctx)?;
+                let (mcond, mut arm_env, arm_old) = match_pattern(&arm.pattern, &sv, env, old_env, ctx)?;
                 let arm_guard = conjoin(&remaining_pc, &mcond);
                 let mut arm_pc = arm_guard.clone();
                 remaining_pc = conjoin(&remaining_pc, &format!("(not {mcond})"));
                 let terminated = eval_block(&arm.stmts, &mut arm_env, ctx, &mut arm_pc, record_overflow)?;
                 if !terminated {
                     let val = match &arm.value {
-                        Some(ve) => eval_expr(ve, &mut arm_env, old_env, ctx, &mut arm_pc, in_spec, record_overflow)?,
+                        Some(ve) => eval_expr(ve, &mut arm_env, Some(&arm_old), ctx, &mut arm_pc, in_spec, record_overflow)?,
                         None => SymVal::Int("0".into(), IntKind::I64),
                     };
                     arm_env.pop_frame();
@@ -3207,24 +3312,83 @@ fn eval_expr(
     }
 }
 
+fn entry_binders_in_expr(
+    expr: &Expr,
+    old_env: &SymEnv,
+    ctx: &mut ProveCtx,
+    out: &mut HashMap<String, SymVal>,
+) {
+    let ExprKind::Match(scrut, arms) = &expr.kind else {
+        return;
+    };
+    let mut env = old_env.clone();
+    env.push_frame();
+    for (name, val) in out.iter() {
+        env.declare(name.clone(), val.clone());
+    }
+    let mut path = "true".to_string();
+    let Ok(val) = eval_expr(scrut, &mut env, None, ctx, &mut path, true, false) else {
+        return;
+    };
+    for arm in arms {
+        match_binders_into(&arm.pattern, &val, ctx, out);
+    }
+}
+
+fn match_binders_into(
+    pat: &Pattern,
+    scrut: &SymVal,
+    ctx: &ProveCtx,
+    out: &mut HashMap<String, SymVal>,
+) {
+    let Pattern::Variant(_, vname, binds) = pat else {
+        return;
+    };
+    let SymVal::Enum { ty, payloads, .. } = scrut else {
+        return;
+    };
+    let vi = match ty {
+        Type::Option(_) => usize::from(vname == "Some"),
+        Type::Result(_, _) => usize::from(vname == "Err"),
+        Type::Enum(name) => match ctx.enums.get(name.as_str()) {
+            Some(ed) => match ed.variants.iter().position(|v| v.name == *vname) {
+                Some(i) => i,
+                None => return,
+            },
+            None => return,
+        },
+        _ => return,
+    };
+    for (bi, bname) in binds.iter().enumerate() {
+        if bname != "_" {
+            if let Some(pval) = payloads.get(vi).and_then(|p| p.get(bi)) {
+                out.insert(bname.clone(), pval.clone());
+            }
+        }
+    }
+}
+
 fn match_pattern(
     pat: &Pattern,
     scrut: &SymVal,
     env: &SymEnv,
+    old_env: Option<&SymEnv>,
     ctx: &ProveCtx,
-) -> Result<(String, SymEnv), String> {
+) -> Result<(String, SymEnv, SymEnv), String> {
     let mut arm_env = env.clone();
     arm_env.push_frame();
+    let mut arm_old = old_env.cloned().unwrap_or_else(|| env.clone());
+    arm_old.push_frame();
     match pat {
-        Pattern::Wildcard => Ok(("true".into(), arm_env)),
+        Pattern::Wildcard => Ok(("true".into(), arm_env, arm_old)),
         Pattern::Int(n) => {
             let s = scrut.as_scalar()?;
-            Ok((format!("(= {s} {})", smt_int(*n)), arm_env))
+            Ok((format!("(= {s} {})", smt_int(*n)), arm_env, arm_old))
         }
         Pattern::Bool(b) => {
             let s = scrut.as_scalar()?;
             let lit = if *b { "true" } else { "false" };
-            Ok((format!("(= {s} {lit})"), arm_env))
+            Ok((format!("(= {s} {lit})"), arm_env, arm_old))
         }
         Pattern::Variant(_, vname, binds) => match scrut {
             SymVal::Enum { ty, tag, payloads } => {
@@ -3240,10 +3404,11 @@ fn match_pattern(
                     if bname != "_" {
                         if let Some(pval) = payloads[vi].get(bi) {
                             arm_env.declare(bname.clone(), pval.clone());
+                            arm_old.declare(bname.clone(), pval.clone());
                         }
                     }
                 }
-                Ok((format!("(= {tag} {vi})"), arm_env))
+                Ok((format!("(= {tag} {vi})"), arm_env, arm_old))
             }
             _ => Err(format!("variant pattern `{vname}` on non-enum value")),
         },
@@ -3627,7 +3792,7 @@ fn eval_block(
                 let mut remaining_pc = path_cond.clone();
                 let mut live: Vec<(String, String, SymEnv)> = Vec::new();
                 for arm in arms {
-                    let (mcond, mut arm_env) = match_pattern(&arm.pattern, &sv, env, ctx)?;
+                    let (mcond, mut arm_env, _) = match_pattern(&arm.pattern, &sv, env, None, ctx)?;
                     let arm_guard = conjoin(&remaining_pc, &mcond);
                     let mut arm_pc = arm_guard.clone();
                     remaining_pc = conjoin(&remaining_pc, &format!("(not {mcond})"));
@@ -4236,6 +4401,7 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             && f.requires.is_empty()
             && !has_loop_invariants(&f.body)
             && !has_struct_inv_contract
+            && !body_has_local_invariant_work(&f.body, &structs, &enums, type_info)
         {
             continue;
         }
@@ -4260,6 +4426,8 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             assumed_contracts: BTreeSet::new(),
             array_mutations: Vec::new(),
             quantifier_depth: 0,
+            entry_snapshot: None,
+            defer_write_invariants: false,
         };
         let mut env = SymEnv::new();
         for (idx, p) in f.params.iter().enumerate() {
@@ -4267,6 +4435,7 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             let v = ctx.declare_sym(&key, &p.ty, p.name != "_" && !p.name.starts_with('\0'));
             env.declare(key, v);
         }
+        ctx.entry_snapshot = Some(Box::new(env.clone()));
 
         let mut req_asserts = Vec::new();
         let mut dummy_pc = "true".to_string();
