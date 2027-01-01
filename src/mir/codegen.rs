@@ -256,7 +256,7 @@ impl<'a> Codegen<'a> {
             Type::Chan(inner) | Type::Mutex(inner) => {
                 self.target == Target::Native && self.collect_support_deps(inner, struct_idx, enum_idx, out)
             }
-            Type::List(t) | Type::Option(t) | Type::Pool(t) | Type::Id(t) | Type::Table(t) | Type::Idx(t) => {
+            Type::List(t) | Type::Option(t) | Type::Pool(t) | Type::Id(t) | Type::Table(t) | Type::Idx(t) | Type::ArenaRef(t) => {
                 self.collect_support_deps(t, struct_idx, enum_idx, out)
             }
             Type::Map(k, v) => {
