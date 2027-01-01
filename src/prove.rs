@@ -278,18 +278,122 @@ fn utf8_lossy_bytes(bytes: &[u8], lo: i128, hi: i128) -> Vec<u8> {
     String::from_utf8_lossy(&bytes[start..end]).as_bytes().to_vec()
 }
 
-fn smt_term_const_int(term: &str) -> Option<i128> {
+fn smt_term_const_bool_env(term: &str, env: &HashMap<String, i128>, depth: usize) -> Option<bool> {
+    if depth > 32 {
+        return None;
+    }
     let t = term.trim();
-    if let Ok(n) = t.parse::<i128>() {
-        return Some(n);
+    if t == "true" {
+        return Some(true);
+    }
+    if t == "false" {
+        return Some(false);
     }
     if !(t.starts_with('(') && t.ends_with(')')) {
         return None;
     }
     let inner = t[1..t.len() - 1].trim();
     let (op, pos) = parse_sexp_token(inner, 0).ok()?;
+    match op {
+        "not" => {
+            let (a_tok, pos) = parse_sexp_token(inner, pos).ok()?;
+            if !inner[pos..].trim().is_empty() {
+                return None;
+            }
+            Some(!smt_term_const_bool_env(a_tok, env, depth + 1)?)
+        }
+        "and" | "or" => {
+            let mut cur = pos;
+            let mut acc = op == "and";
+            let mut count = 0usize;
+            while !inner[cur..].trim().is_empty() {
+                let (tok, next) = parse_sexp_token(inner, cur).ok()?;
+                let v = smt_term_const_bool_env(tok, env, depth + 1)?;
+                acc = if op == "and" { acc && v } else { acc || v };
+                cur = next;
+                count += 1;
+            }
+            (count > 0).then_some(acc)
+        }
+        "=" | "<" | "<=" | ">" | ">=" => {
+            let (a_tok, pos) = parse_sexp_token(inner, pos).ok()?;
+            let (b_tok, pos) = parse_sexp_token(inner, pos).ok()?;
+            if !inner[pos..].trim().is_empty() {
+                return None;
+            }
+            let a = smt_term_const_int_env(a_tok, env, depth + 1)?;
+            let b = smt_term_const_int_env(b_tok, env, depth + 1)?;
+            Some(match op {
+                "=" => a == b,
+                "<" => a < b,
+                "<=" => a <= b,
+                ">" => a > b,
+                ">=" => a >= b,
+                _ => unreachable!(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn smt_term_const_int_env(term: &str, env: &HashMap<String, i128>, depth: usize) -> Option<i128> {
+    if depth > 32 {
+        return None;
+    }
+    let t = term.trim();
+    if let Ok(n) = t.parse::<i128>() {
+        return Some(n);
+    }
+    if let Some(&v) = env.get(t) {
+        return Some(v);
+    }
+    if !(t.starts_with('(') && t.ends_with(')')) {
+        return None;
+    }
+    let inner = t[1..t.len() - 1].trim();
+    let (op, pos) = parse_sexp_token(inner, 0).ok()?;
+    if op == "let" {
+        let (binds_tok, pos) = parse_sexp_token(inner, pos).ok()?;
+        let (body_tok, pos) = parse_sexp_token(inner, pos).ok()?;
+        if !inner[pos..].trim().is_empty() || !(binds_tok.starts_with('(') && binds_tok.ends_with(')')) {
+            return None;
+        }
+        let binds_inner = binds_tok[1..binds_tok.len() - 1].trim();
+        let mut next_env = env.clone();
+        let mut bpos = 0usize;
+        while !binds_inner[bpos..].trim().is_empty() {
+            let (pair_tok, next_bpos) = parse_sexp_token(binds_inner, bpos).ok()?;
+            bpos = next_bpos;
+            if !(pair_tok.starts_with('(') && pair_tok.ends_with(')')) {
+                return None;
+            }
+            let pinner = pair_tok[1..pair_tok.len() - 1].trim();
+            let (name, ppos) = parse_sexp_token(pinner, 0).ok()?;
+            let (val_tok, ppos) = parse_sexp_token(pinner, ppos).ok()?;
+            if !pinner[ppos..].trim().is_empty() {
+                return None;
+            }
+            let val = smt_term_const_int_env(val_tok, env, depth + 1)?;
+            next_env.insert(name.to_string(), val);
+        }
+        return smt_term_const_int_env(body_tok, &next_env, depth + 1);
+    }
+    if op == "ite" {
+        let (c_tok, pos) = parse_sexp_token(inner, pos).ok()?;
+        let (t_tok, pos) = parse_sexp_token(inner, pos).ok()?;
+        let (e_tok, pos) = parse_sexp_token(inner, pos).ok()?;
+        if !inner[pos..].trim().is_empty() {
+            return None;
+        }
+        let cond = smt_term_const_bool_env(c_tok, env, depth + 1)?;
+        return if cond {
+            smt_term_const_int_env(t_tok, env, depth + 1)
+        } else {
+            smt_term_const_int_env(e_tok, env, depth + 1)
+        };
+    }
     let (a_tok, pos) = parse_sexp_token(inner, pos).ok()?;
-    let a = smt_term_const_int(a_tok)?;
+    let a = smt_term_const_int_env(a_tok, env, depth + 1)?;
     if inner[pos..].trim().is_empty() {
         return match op {
             "-" => a.checked_neg(),
@@ -300,17 +404,28 @@ fn smt_term_const_int(term: &str) -> Option<i128> {
     if !inner[pos..].trim().is_empty() {
         return None;
     }
-    let b = smt_term_const_int(b_tok)?;
+    let b = smt_term_const_int_env(b_tok, env, depth + 1)?;
     match op {
         "+" => a.checked_add(b),
         "-" => a.checked_sub(b),
         "*" => a.checked_mul(b),
+        "div" => (b != 0).then(|| a.checked_div_euclid(b)).flatten(),
+        "mod" => (b != 0).then(|| a.checked_rem_euclid(b)).flatten(),
         _ => None,
     }
 }
 
+fn smt_term_const_int(term: &str) -> Option<i128> {
+    smt_term_const_int_env(term, &HashMap::new(), 0)
+}
+
 fn is_full_string_range(lo: &str, hi: &str, len: &str) -> bool {
-    lo.trim() == "0" && hi.trim() == len.trim()
+    let lo_zero = lo.trim() == "0" || smt_term_const_int(lo) == Some(0);
+    if !lo_zero {
+        return false;
+    }
+    hi.trim() == len.trim()
+        || smt_term_const_int(hi).is_some_and(|h| smt_term_const_int(len) == Some(h))
 }
 
 fn str_slice_value(base: SymVal, lo_v: &SymVal, hi_v: &SymVal, ctx: &mut ProveCtx) -> Result<SymVal, String> {
@@ -1914,6 +2029,28 @@ fn place_has_struct_invariant(
     }
 }
 
+fn is_mutating_builtin_method(method: &str) -> bool {
+    matches!(
+        method,
+        "push"
+            | "pop"
+            | "extend"
+            | "insert"
+            | "remove"
+            | "clear"
+            | "reverse"
+            | "sort"
+            | "sort_by"
+            | "truncate"
+            | "swap_remove"
+            | "retain"
+            | "drain"
+            | "append"
+            | "push_str"
+            | "push_byte"
+    )
+}
+
 fn expr_has_local_invariant_work(
     expr: &Expr,
     structs: &HashMap<&str, &StructDef>,
@@ -1938,16 +2075,33 @@ fn expr_has_local_invariant_work(
             (a.is_mut && place_has_struct_invariant(&a.expr, structs, enums, type_info))
                 || expr_has_local_invariant_work(&a.expr, structs, enums, type_info)
         }),
-        ExprKind::MethodCall(base, _, args) => {
+        ExprKind::MethodCall(base, method, args) => {
             expr_has_local_invariant_work(base, structs, enums, type_info)
                 || args.iter().any(|a| {
                     (a.is_mut && place_has_struct_invariant(&a.expr, structs, enums, type_info))
                         || expr_has_local_invariant_work(&a.expr, structs, enums, type_info)
                 })
-                || (type_info.method_targets.contains_key(&expr.id)
+                || ((type_info.method_targets.contains_key(&expr.id) || is_mutating_builtin_method(method))
                     && place_has_struct_invariant(base, structs, enums, type_info))
         }
-        ExprKind::Binary(_, l, r) | ExprKind::Pipe(l, r) => {
+        ExprKind::Pipe(lhs, rhs) => {
+            let pipe_mutates = if type_info.pipe_as_method.contains(&expr.id) {
+                let mname = match &rhs.kind {
+                    ExprKind::Call(n, _, _) | ExprKind::Var(n) => Some(n.as_str()),
+                    _ => None,
+                };
+                mname.is_some_and(|m| {
+                    (type_info.method_targets.contains_key(&expr.id) || is_mutating_builtin_method(m))
+                        && place_has_struct_invariant(lhs, structs, enums, type_info)
+                })
+            } else {
+                false
+            };
+            pipe_mutates
+                || expr_has_local_invariant_work(lhs, structs, enums, type_info)
+                || expr_has_local_invariant_work(rhs, structs, enums, type_info)
+        }
+        ExprKind::Binary(_, l, r) => {
             expr_has_local_invariant_work(l, structs, enums, type_info)
                 || expr_has_local_invariant_work(r, structs, enums, type_info)
         }
@@ -2051,8 +2205,9 @@ fn stmt_has_local_invariant_work(
                 || body_has_local_invariant_work(t, structs, enums, type_info)
                 || body_has_local_invariant_work(e, structs, enums, type_info)
         }
-        StmtKind::While(cond, _, body) => {
-            expr_has_local_invariant_work(cond, structs, enums, type_info)
+        StmtKind::While(cond, invariants, body) => {
+            !invariants.is_empty()
+                || expr_has_local_invariant_work(cond, structs, enums, type_info)
                 || body_has_local_invariant_work(body, structs, enums, type_info)
         }
         StmtKind::Block(body)
@@ -2067,8 +2222,9 @@ fn stmt_has_local_invariant_work(
             expr_has_local_invariant_work(iter, structs, enums, type_info)
                 || body_has_local_invariant_work(body, structs, enums, type_info)
         }
-        StmtKind::ForRange(_, start, end, _, _, body) => {
-            expr_has_local_invariant_work(start, structs, enums, type_info)
+        StmtKind::ForRange(_, start, end, _, invariants, body) => {
+            !invariants.is_empty()
+                || expr_has_local_invariant_work(start, structs, enums, type_info)
                 || expr_has_local_invariant_work(end, structs, enums, type_info)
                 || body_has_local_invariant_work(body, structs, enums, type_info)
         }
@@ -2756,10 +2912,12 @@ fn eval_call_callee(
             ctx.assumed_contracts.insert(callee_name.to_string());
         }
         for ens in &callee.ensures {
-            let ev = eval_expr(ens, &mut post_sub_env, Some(&pre_sub_env), ctx, &mut dummy_pc, true, false)?;
+            let mut single_post = post_sub_env.clone();
+            let ev = eval_expr(ens, &mut single_post, Some(&pre_sub_env), ctx, &mut dummy_pc, true, false)?;
             let es = ev.as_scalar()?.to_string();
             *path_cond = conjoin(path_cond, &es);
         }
+        ctx.set_watches(env);
         if record_overflow && !ctx.defer_write_invariants {
             for (root, steps, arg_line) in mut_targets.iter().flatten() {
                 if steps.iter().any(|s| matches!(s, LvalStep::Field(_))) {
@@ -2838,6 +2996,7 @@ fn eval_call_callee(
         }
     }
     ctx.defer_write_invariants = saved_defer;
+    ctx.set_watches(env);
     if record_overflow && !ctx.defer_write_invariants {
         for (root, steps, arg_line) in mut_targets.iter().flatten() {
             if steps.iter().any(|s| matches!(s, LvalStep::Field(_))) {
@@ -3084,6 +3243,9 @@ fn eval_expr(
                 ctx.check_captured_unmutated(mark, &b, "index")?;
             }
             let is = iv.as_scalar()?.to_string();
+            if !in_spec {
+                ctx.set_watches(env);
+            }
             read_index(b, &is, expr.line, &expr.fmt_clean(), ctx, path_cond, record_overflow)
         }
         ExprKind::ListLit(items, _) => {
@@ -3336,6 +3498,9 @@ fn eval_expr(
                 }
             }
             if method == "push" {
+                if in_spec {
+                    return Err(format!("proof_unsupported: mutation in specification at line {}", expr.line));
+                }
                 let (root, steps) = peel_lval(base, env, old_env, ctx, path_cond, record_overflow)?;
                 let b = read_resolved_lval(&root, &steps, env, ctx, path_cond, record_overflow)?;
                 if let SymVal::Array { data, len, elem_ty, origins } = b {
@@ -3595,7 +3760,15 @@ fn eval_expr(
                 let arm_guard = conjoin(&remaining_pc, &mcond);
                 let mut arm_pc = arm_guard.clone();
                 remaining_pc = conjoin(&remaining_pc, &format!("(not {mcond})"));
-                let terminated = eval_block(&arm.stmts, &mut arm_env, ctx, &mut arm_pc, record_overflow)?;
+                let terminated = eval_block_scoped(
+                    &arm.stmts,
+                    &mut arm_env,
+                    arm_old.as_ref(),
+                    ctx,
+                    &mut arm_pc,
+                    in_spec,
+                    record_overflow,
+                )?;
                 if !terminated {
                     let val = match &arm.value {
                         Some(ve) => eval_expr(ve, &mut arm_env, arm_old.as_ref(), ctx, &mut arm_pc, in_spec, record_overflow)?,
@@ -3753,8 +3926,114 @@ fn eval_block(
     path_cond: &mut String,
     record_overflow: bool,
 ) -> Result<bool, String> {
+    eval_block_scoped(stmts, env, None, ctx, path_cond, false, record_overflow)
+}
+
+fn eval_block_scoped(
+    stmts: &[Stmt],
+    env: &mut SymEnv,
+    old_env: Option<&SymEnv>,
+    ctx: &mut ProveCtx,
+    path_cond: &mut String,
+    in_spec: bool,
+    record_overflow: bool,
+) -> Result<bool, String> {
     for stmt in stmts {
-        ctx.set_watches(env);
+        if !in_spec {
+            ctx.set_watches(env);
+        }
+        if in_spec {
+            match &stmt.kind {
+                StmtKind::Let(name, is_mut, _, expr) => {
+                    if *is_mut {
+                        return Err(format!("proof_unsupported: mutable local in specification at line {}", stmt.line));
+                    }
+                    let v = eval_expr(expr, env, old_env, ctx, path_cond, true, record_overflow)?;
+                    if name != "_" {
+                        env.declare(name.clone(), v);
+                    }
+                }
+                StmtKind::LetTuple(binds, _, expr) => {
+                    if binds.iter().any(|b| b.is_mut) {
+                        return Err(format!("proof_unsupported: mutable local in specification at line {}", stmt.line));
+                    }
+                    let v = eval_expr(expr, env, old_env, ctx, path_cond, true, record_overflow)?;
+                    match v {
+                        SymVal::Tuple(elems) if elems.len() == binds.len() => {
+                            for (b, ev) in binds.iter().zip(elems) {
+                                if b.name != "_" {
+                                    env.declare(b.name.clone(), ev);
+                                }
+                            }
+                        }
+                        _ => return Err(format!("tuple destructuring mismatch at line {}", stmt.line)),
+                    }
+                }
+                StmtKind::Expr(e) => {
+                    let _ = eval_expr(e, env, old_env, ctx, path_cond, true, record_overflow)?;
+                }
+                StmtKind::If(cond, then_b, else_b) => {
+                    let cv = eval_expr(cond, env, old_env, ctx, path_cond, true, record_overflow)?;
+                    let cs = cv.as_scalar()?.to_string();
+                    let init_then_pc = conjoin(path_cond, &cs);
+                    let init_else_pc = conjoin(path_cond, &format!("(not {cs})"));
+                    let mut then_pc = init_then_pc.clone();
+                    let mut else_pc = init_else_pc.clone();
+                    let mut t_env = env.clone();
+                    t_env.push_frame();
+                    let mut e_env = env.clone();
+                    e_env.push_frame();
+                    let t_term = eval_block_scoped(then_b, &mut t_env, old_env, ctx, &mut then_pc, true, record_overflow)?;
+                    t_env.pop_frame();
+                    let e_term = eval_block_scoped(else_b, &mut e_env, old_env, ctx, &mut else_pc, true, record_overflow)?;
+                    e_env.pop_frame();
+                    if t_term || e_term {
+                        return Err(format!("proof_unsupported: control flow in specification at line {}", stmt.line));
+                    }
+                    *env = SymEnv::ite(&cs, &t_env, &e_env)?;
+                    if then_pc != init_then_pc || else_pc != init_else_pc {
+                        *path_cond = format!("(or {then_pc} {else_pc})");
+                    }
+                }
+                StmtKind::Match(scrut, arms) => {
+                    let sv = eval_expr(scrut, env, old_env, ctx, path_cond, true, record_overflow)?;
+                    let mut remaining_pc = path_cond.clone();
+                    let mut live: Vec<(String, String, SymEnv)> = Vec::new();
+                    for arm in arms {
+                        let (mcond, mut arm_env, arm_old) = match_pattern(&arm.pattern, &sv, env, old_env, ctx)?;
+                        let arm_guard = conjoin(&remaining_pc, &mcond);
+                        let mut arm_pc = arm_guard.clone();
+                        remaining_pc = conjoin(&remaining_pc, &format!("(not {mcond})"));
+                        let terminated = eval_block_scoped(&arm.body, &mut arm_env, arm_old.as_ref(), ctx, &mut arm_pc, true, record_overflow)?;
+                        arm_env.pop_frame();
+                        if terminated {
+                            return Err(format!("proof_unsupported: control flow in specification at line {}", stmt.line));
+                        }
+                        live.push((arm_guard, arm_pc, arm_env));
+                    }
+                    if let Some((_, mut merged_pc, mut merged_env)) = live.pop() {
+                        for (guard, apc, aenv) in live.into_iter().rev() {
+                            merged_pc = format!("(or {apc} {merged_pc})");
+                            merged_env = SymEnv::ite(&guard, &aenv, &merged_env)?;
+                        }
+                        *env = merged_env;
+                        *path_cond = merged_pc;
+                    }
+                }
+                StmtKind::Block(inner) => {
+                    env.push_frame();
+                    let term = eval_block_scoped(inner, env, old_env, ctx, path_cond, true, record_overflow)?;
+                    env.pop_frame();
+                    if term {
+                        return Err(format!("proof_unsupported: control flow in specification at line {}", stmt.line));
+                    }
+                }
+                _ => {
+                    return Err(format!("proof_unsupported: impure or control-flow statement in specification at line {}", stmt.line));
+                }
+            }
+            continue;
+        }
         match &stmt.kind {
             StmtKind::ScopedLet(..) | StmtKind::Handle(..) | StmtKind::Block(_) => return Err("scoped cleanup and handler blocks are unsupported in proofs".into()),
             StmtKind::Let(name, _, _, expr) => {
@@ -3889,8 +4168,9 @@ fn eval_block(
                 let entry_old = ctx.entry_snapshot.clone();
                 let mut dummy_pc = "true".to_string();
                 for inv in invariants {
+                    let mut inv_env = env.clone();
                     let inv_mark = ctx.safety_mark();
-                    let iv = eval_expr(inv, env, entry_old.as_deref(), ctx, &mut dummy_pc, true, true)?;
+                    let iv = eval_expr(inv, &mut inv_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, true)?;
                     let inv_safety = ctx.capture_safety(inv_mark);
                     record_trap_checks(
                         ctx,
@@ -3924,7 +4204,8 @@ fn eval_block(
                 }
                 let mut step_pc = path_cond.clone();
                 for inv in invariants {
-                    let iv = eval_expr(inv, &mut step_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, false)?;
+                    let mut inv_env = step_env.clone();
+                    let iv = eval_expr(inv, &mut inv_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, false)?;
                     let is = iv.as_scalar()?.to_string();
                     step_pc = conjoin(&step_pc, &is);
                 }
@@ -3943,8 +4224,9 @@ fn eval_block(
                 if !step_term {
                     ctx.set_watches(&step_env);
                     for inv in invariants {
+                        let mut inv_env = step_env.clone();
                         let inv_mark = ctx.safety_mark();
-                        let iv = eval_expr(inv, &mut step_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, true)?;
+                        let iv = eval_expr(inv, &mut inv_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, true)?;
                         let inv_safety = ctx.capture_safety(inv_mark);
                         record_trap_checks(
                             ctx,
@@ -3967,7 +4249,8 @@ fn eval_block(
                     env.assign(v, exit_fresh)?;
                 }
                 for inv in invariants {
-                    let iv = eval_expr(inv, env, entry_old.as_deref(), ctx, &mut dummy_pc, true, false)?;
+                    let mut inv_env = env.clone();
+                    let iv = eval_expr(inv, &mut inv_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, false)?;
                     let is = iv.as_scalar()?.to_string();
                     *path_cond = conjoin(path_cond, &is);
                 }
@@ -4031,8 +4314,9 @@ fn eval_block(
                 ctx.set_watches(&base_env);
                 let base_pc = conjoin(path_cond, &non_empty);
                 for inv in invariants {
+                    let mut inv_env = base_env.clone();
                     let inv_mark = ctx.safety_mark();
-                    let iv = eval_expr(inv, &mut base_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, true)?;
+                    let iv = eval_expr(inv, &mut inv_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, true)?;
                     let inv_safety = ctx.capture_safety(inv_mark);
                     record_trap_checks(
                         ctx,
@@ -4075,7 +4359,8 @@ fn eval_block(
 
                 let mut step_pc = conjoin(path_cond, &format!("(and (<= {lo_s} {step_var_s}) (< {step_var_s} {end_bound}))"));
                 for inv in invariants {
-                    let iv = eval_expr(inv, &mut step_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, false)?;
+                    let mut inv_env = step_env.clone();
+                    let iv = eval_expr(inv, &mut inv_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, false)?;
                     let is = iv.as_scalar()?.to_string();
                     step_pc = conjoin(&step_pc, &is);
                 }
@@ -4091,8 +4376,9 @@ fn eval_block(
                     ctx.set_watches(&step_env);
                     step_env.declare(var.clone(), SymVal::Int(format!("(+ {step_var_s} 1)"), elem_kind));
                     for inv in invariants {
+                        let mut inv_env = step_env.clone();
                         let inv_mark = ctx.safety_mark();
-                        let iv = eval_expr(inv, &mut step_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, true)?;
+                        let iv = eval_expr(inv, &mut inv_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, true)?;
                         let inv_safety = ctx.capture_safety(inv_mark);
                         record_trap_checks(
                             ctx,
@@ -4119,7 +4405,8 @@ fn eval_block(
                 exit_inv_env.push_frame();
                 exit_inv_env.declare(var.clone(), SymVal::Int(end_bound, elem_kind));
                 for inv in invariants {
-                    let iv = eval_expr(inv, &mut exit_inv_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, false)?;
+                    let mut inv_env = exit_inv_env.clone();
+                    let iv = eval_expr(inv, &mut inv_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, false)?;
                     let is = iv.as_scalar()?.to_string();
                     *path_cond = conjoin(path_cond, &format!("(=> {non_empty} {is})"));
                 }
@@ -4741,7 +5028,7 @@ fn fnv1a_hash(parts: &[&[String]], obligations: &[(String, String)]) -> u64 {
         *h = h.wrapping_mul(0x100000001b3);
     };
     mix(&mut h, env!("CARGO_PKG_VERSION"));
-    mix(&mut h, "v041-r2-astra-fixes");
+    mix(&mut h, "v041-r3-astra-fixes");
     for group in parts {
         for item in *group {
             mix(&mut h, item);
@@ -4877,9 +5164,9 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             }
         }
         if parse_err.is_none() {
-            let mut req_env = env.clone();
             ctx.req_calls.push(fname.clone());
             for req in &f.requires {
+                let mut req_env = env.clone();
                 let req_mark = ctx.safety_mark();
                 match eval_expr(req, &mut req_env, None, &mut ctx, &mut dummy_pc, true, true) {
                     Ok(v) => {
@@ -4981,8 +5268,10 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             }
 
             for ens in &f.ensures {
+                ctx.set_watches(&rp.post_env);
+                let mut single_ens_env = ens_env.clone();
                 let ens_mark = ctx.safety_mark();
-                match eval_expr(ens, &mut ens_env, Some(&env), &mut ctx, &mut dummy_pc, true, true) {
+                match eval_expr(ens, &mut single_ens_env, Some(&env), &mut ctx, &mut dummy_pc, true, true) {
                     Ok(v) => {
                         let ens_safety = ctx.capture_safety(ens_mark);
                         for (safety, watches) in ens_safety {
@@ -5079,7 +5368,17 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             }
         }
     }
+    let verified_funcs: HashSet<String> = results
+        .iter()
+        .filter(|p| p.passed)
+        .map(|p| p.func.clone())
+        .collect();
     let mut failed: Vec<_> = results.iter().filter(|p| !p.passed).map(|p| p.func.clone()).collect();
+    for callee in callers.keys() {
+        if !verified_funcs.contains(callee) && !failed.contains(callee) {
+            failed.push(callee.clone());
+        }
+    }
     while let Some(callee) = failed.pop() {
         let Some(dependents) = callers.remove(&callee) else { continue };
         for index in dependents {
@@ -6883,5 +7182,131 @@ fn idx_watch(rate: i64) -> i64 {
         ];
         assert!(parse_model_targets("((mg_v0 4) (mg_v0 999))", &compound_targets).is_err());
         assert!(parse_model_targets("((__mg_w_1_a_0 4) (__mg_w_1_a_0 999))", &compound_targets).is_err());
+    }
+
+    #[test]
+    fn astra_v041_rereview_regressions() {
+        let p1 = prove_src(r#"
+fn identity(x: i64) -> i64 {
+    ensures match true { true => { let n = old(x); result == n }, false => false }
+    return x
+}
+fn caller_bad(x: i64) -> i64 {
+    requires x == 0
+    ensures result == 0
+    return identity(1)
+}
+fn caller_ok(x: i64) -> i64 {
+    requires x == 0
+    ensures result == 1
+    return identity(1)
+}
+fn bad_match_stmt(k: i64, xs: [i64]) {
+    requires k == 0 and xs.len() == 1
+    ensures match Some(1) { Some(k) => { let n = old(xs[k]); n == n }, None => false }
+}
+fn bad_while_stmt(k: i64, xs: [i64]) {
+    requires k == 0 and xs.len() == 1
+    while false {
+        invariant match Some(1) { Some(k) => { let n = old(xs[k]); n == n }, None => false }
+    }
+}
+fn bad_for_stmt(k: i64, xs: [i64]) {
+    requires k == 0 and xs.len() == 1
+    for i in 0..1 {
+        invariant match Some(1) { Some(k) => { let n = old(xs[k]); n == n }, None => false }
+    }
+}
+"#);
+        assert!(passed(&p1, "identity"), "{p1:?}");
+        assert!(!passed(&p1, "caller_bad"), "{p1:?}");
+        assert!(passed(&p1, "caller_ok"), "{p1:?}");
+        assert!(!passed(&p1, "bad_match_stmt"), "{p1:?}");
+        assert!(!passed(&p1, "bad_while_stmt"), "{p1:?}");
+        assert!(!passed(&p1, "bad_for_stmt"), "{p1:?}");
+
+        for src in [
+            r#"
+fn wrong(mut x: i64) -> i64 {
+    requires x == 1
+    ensures result == 1
+    x = 2
+    while false {
+        invariant match true { true => { x = old(x); true }, false => false }
+    }
+    return x
+}
+"#,
+            r#"
+fn wrong(mut x: i64) -> i64 {
+    requires x == 1
+    requires match true { true => { x = 2; true }, false => false }
+    ensures result == 1
+    return x
+}
+"#,
+        ] {
+            let tokens = crate::lexer::lex(src).expect("lex");
+            let mut prog = crate::parser::Parser::new(tokens).parse_program().expect("parse");
+            let ec = crate::ast::assign_expr_ids(&mut prog);
+            let (diags, _, _) = crate::check::check_program(&prog, ec);
+            assert!(diags.iter().any(|d| d.code == "impure_contract"), "{diags:?}");
+        }
+
+        let p3 = prove_src(r#"
+struct Bag {
+    xs: [i64]
+    invariant xs.len() <= 1
+}
+fn make() -> Bag { return Bag(xs: [1]) }
+fn grow() -> Bag needs { io } {
+    let mut a = make()
+    a.xs.push(2)
+    return a
+}
+fn caller() -> i64 needs { io } {
+    ensures result <= 1
+    let bag = grow()
+    return bag.xs.len()
+}
+fn scalar_grow() -> i64 {
+    let mut a = make()
+    a.xs.push(2)
+    return a.xs.len()
+}
+fn wrong_match_loop(p: bool) -> i64 {
+    return match p {
+        true => { while false { invariant false }; 1 },
+        false => 0
+    }
+}
+"#);
+        assert!(!passed(&p3, "grow"), "{p3:?}");
+        assert!(!passed(&p3, "caller"), "{p3:?}");
+        assert!(!passed(&p3, "scalar_grow"), "{p3:?}");
+        assert!(!passed(&p3, "wrong_match_loop"), "{p3:?}");
+
+        let p2_live = prove_src(r#"
+fn update(mut x: i64) -> i64 { x = 2; return 2 }
+fn idx() -> i64 {
+    ensures true
+    let mut x = 1
+    let xs = [0]
+    return xs[update(mut x)]
+}
+fn const_bounds(s: str) -> i64 {
+    requires s.len() <= 1000
+    ensures result == s.len() + 9
+    let a = "é".slice(0, 2 / 2).len()
+    let b = "é".slice(0, 1 % 2).len()
+    let c = "é".slice(0, i64(i8(1))).len()
+    let d = s.slice(1 - 1, s.len()).len()
+    return a + b + c + d
+}
+"#);
+        let r_idx = p2_live.iter().find(|p| p.func == "idx").unwrap();
+        assert!(!r_idx.passed, "{r_idx:?}");
+        assert!(r_idx.counterexample.iter().any(|(k, v)| k == "x" && v == "2"), "{r_idx:?}");
+        assert!(passed(&p2_live, "const_bounds"), "{p2_live:?}");
     }
 }
