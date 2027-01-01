@@ -355,6 +355,11 @@ impl Flow<'_> {
                     ("arena_bytes", _) => {
                         return vec![Arena(self.depth)];
                     }
+                    ("arena_object" | "arena_list", _) => {
+                        let mut refs: Vec<Node> = inputs.iter().flatten().copied().collect();
+                        refs.push(Arena(self.depth));
+                        return refs;
+                    }
                     _ => {}
                 }
                 inputs.into_iter().flatten().collect()

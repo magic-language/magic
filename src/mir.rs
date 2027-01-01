@@ -2478,7 +2478,23 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 let Type::Struct(sname) = &mb.ty else {
-                    panic!("field access on non-struct: {:?}", mb.ty)
+                    let Type::ArenaRef(inner) = &mb.ty else {
+                        panic!("field access on non-struct: {:?}", mb.ty)
+                    };
+                    let Type::Struct(sname) = inner.as_ref() else {
+                        panic!("field access on non-struct: {:?}", mb.ty)
+                    };
+                    let sname = sname.clone();
+                    let (field_idx, fty) = self.field_index(&sname, field);
+                    return MirExpr {
+                        line: expr.line,
+                        kind: MirExprKind::FieldGet {
+                            base: Box::new(mb),
+                            field_idx,
+                            field_name: field.clone(),
+                        },
+                        ty: fty,
+                    };
                 };
                 let sname = sname.clone();
                 let (field_idx, fty) = self.field_index(&sname, field);
@@ -3070,6 +3086,30 @@ impl<'a> LowerCtx<'a> {
                             line: expr.line,
                             kind: MirExprKind::PoolNew { cap: Box::new(cap_m), elem_ty: elem_ty.clone() },
                             ty: Type::Pool(Box::new(elem_ty)),
+                        };
+                    }
+                    if ename == "arena" && method == "list" {
+                        let cap_m = self.lower_expr(&args[0].expr);
+                        let elem_ty = match &ty {
+                            Type::List(inner) if **inner != Type::Unknown => inner.as_ref().clone(),
+                            _ => Type::I64,
+                        };
+                        return MirExpr {
+                            line: expr.line,
+                            kind: MirExprKind::Intrinsic { name: "arena_list".into(), args: vec![cap_m] },
+                            ty: Type::List(Box::new(elem_ty)),
+                        };
+                    }
+                    if ename == "arena" && method == "alloc" && args.len() == 1 {
+                        let v_m = self.lower_expr(&args[0].expr);
+                        let v_ty = match &ty {
+                            Type::ArenaRef(inner) if **inner != Type::Unknown => inner.as_ref().clone(),
+                            _ => v_m.ty.clone(),
+                        };
+                        return MirExpr {
+                            line: expr.line,
+                            kind: MirExprKind::Intrinsic { name: "arena_object".into(), args: vec![v_m] },
+                            ty: Type::ArenaRef(Box::new(v_ty)),
                         };
                     }
                     if ename == "arena" && (method == "slice" || method == "alloc") {
