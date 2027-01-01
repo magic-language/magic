@@ -54,6 +54,7 @@ enum CType {
     Id,
     Idx,
     Struct(String),
+    ArenaRef(Box<CType>),
     Enum(String),
     Slice(Box<CType>),
     Array(Box<CType>, usize),
@@ -90,6 +91,7 @@ impl CType {
             Type::Id(_) => CType::Id,
             Type::Idx(_) => CType::Idx,
             Type::Struct(s) => CType::Struct(s.clone()),
+            Type::ArenaRef(inner) => CType::ArenaRef(Box::new(CType::from_mir(inner))),
             Type::Enum(s) => CType::Enum(s.clone()),
             Type::Result(ok, err) => CType::Result(Box::new(CType::from_mir(ok)), Box::new(CType::from_mir(err))),
             Type::BytesView | Type::StrView => CType::View,
@@ -147,6 +149,7 @@ impl CType {
             CType::Id => "id".into(),
             CType::Idx => "idx".into(),
             CType::Struct(s) => format!("s_{s}"),
+            CType::ArenaRef(inner) => format!("arena_ref_{}", inner.mangle()),
             CType::Enum(s) => format!("e_{s}"),
             CType::Result(ok, err) => {
                 let name = ok.mangle();
@@ -202,6 +205,7 @@ impl CType {
             CType::Id => "mg_id".into(),
             CType::Idx => "uint32_t".into(),
             CType::Struct(s) => format!("mg_s_{s}"),
+            CType::ArenaRef(inner) => format!("{} *", inner.c_decl()),
             CType::Enum(s) => format!("mg_e_{s}"),
             CType::Result(..) => format!("mg_{}", self.mangle()),
             CType::Array(..) => format!("mg_{}", self.mangle()),
@@ -232,7 +236,7 @@ impl CType {
             CType::Bool => "false".into(),
             CType::Void => "UINT8_C(0)".into(),
             CType::Str => "((mg_str){ UINT64_C(0), .u.h = { \"\", NULL } })".into(),
-            CType::StrBuf => "NULL".into(),
+            CType::StrBuf | CType::ArenaRef(_) => "NULL".into(),
             CType::File => "UINT64_C(0)".into(),
             CType::Context => "NULL".into(),
             CType::Id => "UINT64_C(0)".into(),
@@ -549,9 +553,21 @@ fn collect_compound_types_from_type(ty: &Type, out: &mut BTreeSet<CType>) {
     }
 }
 
-fn collect_compound_types_expr(e: &MirExpr, out: &mut BTreeSet<CType>) {
+fn collect_compound_types_expr(e: &MirExpr, out: &mut BTreeSet<CType>, bounded: &mut BTreeSet<CType>) {
     collect_compound_types_from_type(&e.ty, out);
     match &e.kind {
+        MirExprKind::Intrinsic { name, args } if name == "arena_list" => {
+            if let Type::List(elem) = &e.ty {
+                bounded.insert(CType::from_mir(elem));
+            }
+            for arg in args {
+                collect_compound_types_expr(arg, out, bounded);
+            }
+        }
+        MirExprKind::Lambda { pre, body, .. } => {
+            collect_compound_types_stmts(pre, out, bounded);
+            collect_compound_types_expr(body, out, bounded);
+        }
         MirExprKind::UnaryOp { expr, .. }
         | MirExprKind::Cast { expr, .. }
         | MirExprKind::FieldGet { base: expr, .. }
@@ -561,30 +577,30 @@ fn collect_compound_types_expr(e: &MirExpr, out: &mut BTreeSet<CType>) {
         | MirExprKind::IdIndex { id: expr }
         | MirExprKind::IdGen { id: expr }
         | MirExprKind::Try { expr, .. }
-        | MirExprKind::DeepClone(expr) => collect_compound_types_expr(expr, out),
+        | MirExprKind::DeepClone(expr) => collect_compound_types_expr(expr, out, bounded),
         MirExprKind::PoolNew { cap, elem_ty } => {
-            collect_compound_types_expr(cap, out);
+            collect_compound_types_expr(cap, out, bounded);
             collect_compound_types_from_type(&Type::Pool(Box::new(elem_ty.clone())), out);
         }
-        MirExprKind::ConstructWrapper { payload: Some(expr), .. } => collect_compound_types_expr(expr, out),
+        MirExprKind::ConstructWrapper { payload: Some(expr), .. } => collect_compound_types_expr(expr, out, bounded),
         MirExprKind::BinOp { lhs, rhs, .. }
         | MirExprKind::SliceGet { slice: lhs, idx: rhs, .. }
         | MirExprKind::SliceAlloc { len: lhs, init: rhs, .. }
         | MirExprKind::PoolInsert { pool: lhs, val: rhs }
         | MirExprKind::PoolGet { pool: lhs, id: rhs }
         | MirExprKind::PoolRemove { pool: lhs, id: rhs } => {
-            collect_compound_types_expr(lhs, out);
-            collect_compound_types_expr(rhs, out);
+            collect_compound_types_expr(lhs, out, bounded);
+            collect_compound_types_expr(rhs, out, bounded);
         }
         MirExprKind::PoolSet { pool, id, val } => {
-            collect_compound_types_expr(pool, out);
-            collect_compound_types_expr(id, out);
-            collect_compound_types_expr(val, out);
+            collect_compound_types_expr(pool, out, bounded);
+            collect_compound_types_expr(id, out, bounded);
+            collect_compound_types_expr(val, out, bounded);
         }
         MirExprKind::If { cond, then_expr, else_expr } => {
-            collect_compound_types_expr(cond, out);
-            collect_compound_types_expr(then_expr, out);
-            collect_compound_types_expr(else_expr, out);
+            collect_compound_types_expr(cond, out, bounded);
+            collect_compound_types_expr(then_expr, out, bounded);
+            collect_compound_types_expr(else_expr, out, bounded);
         }
         MirExprKind::Construct { fields, .. }
         | MirExprKind::ConstructEnum { fields, .. }
@@ -592,78 +608,78 @@ fn collect_compound_types_expr(e: &MirExpr, out: &mut BTreeSet<CType>) {
         | MirExprKind::ListLit(fields)
         | MirExprKind::Interp(fields) => {
             for f in fields {
-                collect_compound_types_expr(f, out);
+                collect_compound_types_expr(f, out, bounded);
             }
         }
         MirExprKind::MapLit(entries) => {
             for (k, v) in entries {
-                collect_compound_types_expr(k, out);
-                collect_compound_types_expr(v, out);
+                collect_compound_types_expr(k, out, bounded);
+                collect_compound_types_expr(v, out, bounded);
             }
         }
         MirExprKind::Call { args, .. } => {
             for a in args {
-                collect_compound_types_expr(&a.expr, out);
+                collect_compound_types_expr(&a.expr, out, bounded);
             }
         }
         _ => {}
     }
 }
 
-fn collect_compound_types_place(place: &MirPlace, out: &mut BTreeSet<CType>) {
+fn collect_compound_types_place(place: &MirPlace, out: &mut BTreeSet<CType>, bounded: &mut BTreeSet<CType>) {
     match place {
         MirPlace::Local(_) => {}
-        MirPlace::Field(base, ..) => collect_compound_types_place(base, out),
+        MirPlace::Field(base, ..) => collect_compound_types_place(base, out, bounded),
         MirPlace::Index(base, idx, elem_ty, _) => {
-            collect_compound_types_place(base, out);
-            collect_compound_types_expr(idx, out);
+            collect_compound_types_place(base, out, bounded);
+            collect_compound_types_expr(idx, out, bounded);
             collect_compound_types_from_type(&Type::List(Box::new(elem_ty.clone())), out);
         }
     }
 }
 
-fn collect_compound_types_stmts(stmts: &[MirStmt], out: &mut BTreeSet<CType>) {
+fn collect_compound_types_stmts(stmts: &[MirStmt], out: &mut BTreeSet<CType>, bounded: &mut BTreeSet<CType>) {
     for s in stmts {
         match s {
             MirStmt::Assign { expr, .. }
             | MirStmt::Expr(expr)
-            | MirStmt::Assert { cond: expr, .. } => collect_compound_types_expr(expr, out),
+            | MirStmt::Assert { cond: expr, .. } => collect_compound_types_expr(expr, out, bounded),
             MirStmt::PlaceSet { place, val, .. } => {
-                collect_compound_types_place(place, out);
-                collect_compound_types_expr(val, out);
+                collect_compound_types_place(place, out, bounded);
+                collect_compound_types_expr(val, out, bounded);
             }
             MirStmt::SliceSet { slice, idx, val, .. } => {
-                collect_compound_types_expr(slice, out);
-                collect_compound_types_expr(idx, out);
-                collect_compound_types_expr(val, out);
+                collect_compound_types_expr(slice, out, bounded);
+                collect_compound_types_expr(idx, out, bounded);
+                collect_compound_types_expr(val, out, bounded);
             }
             MirStmt::If { cond, then_body, else_body } => {
-                collect_compound_types_expr(cond, out);
-                collect_compound_types_stmts(then_body, out);
-                collect_compound_types_stmts(else_body, out);
+                collect_compound_types_expr(cond, out, bounded);
+                collect_compound_types_stmts(then_body, out, bounded);
+                collect_compound_types_stmts(else_body, out, bounded);
             }
             MirStmt::While { cond, step, body } => {
-                collect_compound_types_expr(cond, out);
-                collect_compound_types_stmts(step, out);
-                collect_compound_types_stmts(body, out);
+                collect_compound_types_expr(cond, out, bounded);
+                collect_compound_types_stmts(step, out, bounded);
+                collect_compound_types_stmts(body, out, bounded);
             }
             MirStmt::Match { scrutinee, arms } => {
-                collect_compound_types_expr(scrutinee, out);
+                collect_compound_types_expr(scrutinee, out, bounded);
                 for a in arms {
-                    collect_compound_types_stmts(&a.body, out);
+                    collect_compound_types_stmts(&a.body, out, bounded);
                 }
             }
-            MirStmt::ArenaScope { body } | MirStmt::TaskScope { body } => collect_compound_types_stmts(body, out),
+            MirStmt::ArenaScope { body } | MirStmt::TaskScope { body } => collect_compound_types_stmts(body, out, bounded),
             MirStmt::LockScope { mutex, body, .. } => {
-                collect_compound_types_expr(mutex, out);
-                collect_compound_types_stmts(body, out);
+                collect_compound_types_expr(mutex, out, bounded);
+                collect_compound_types_stmts(body, out, bounded);
             }
             MirStmt::Spawn { args, .. } => {
                 for a in args {
-                    collect_compound_types_expr(a, out);
+                    collect_compound_types_expr(a, out, bounded);
                 }
             }
-            MirStmt::Return { val: Some(e), .. } => collect_compound_types_expr(e, out),
+            MirStmt::Return { val: Some(e), .. } => collect_compound_types_expr(e, out, bounded),
             _ => {}
         }
     }
@@ -674,6 +690,7 @@ fn collect_all_compound_types(
     eligible: &HashSet<&str>,
     structs: &HashMap<&str, &MirStruct>,
     enums: &HashMap<&str, &MirEnum>,
+    bounded: &mut BTreeSet<CType>,
 ) -> Vec<CType> {
     let mut set = BTreeSet::new();
     for sd in structs.values() {
@@ -696,7 +713,7 @@ fn collect_all_compound_types(
         for l in &f.locals {
             collect_compound_types_from_type(&l.ty, &mut set);
         }
-        collect_compound_types_stmts(&f.body, &mut set);
+        collect_compound_types_stmts(&f.body, &mut set, bounded);
     }
     set.into_iter().collect()
 }
@@ -878,7 +895,12 @@ fn place_mir_type(place: &MirPlace, f: &MirFunc, structs: &HashMap<&str, &MirStr
     match place {
         MirPlace::Local(id) => f.locals[*id].ty.clone(),
         MirPlace::Field(base, fidx, _) => {
-            if let Type::Struct(sname) = place_mir_type(base, f, structs) {
+            let base_ty = place_mir_type(base, f, structs);
+            let struct_ty = match &base_ty {
+                Type::ArenaRef(inner) => inner.as_ref(),
+                ty => ty,
+            };
+            if let Type::Struct(sname) = struct_ty {
                 if let Some(sd) = structs.get(sname.as_str()) {
                     return sd.fields[*fidx].1.clone();
                 }
@@ -893,6 +915,9 @@ fn emit_place_lval(place: &MirPlace, f: &MirFunc, ctx: &CEmitCtx, next_id: &mut 
     match place {
         MirPlace::Local(id) => ctx.local_value(f, *id),
         MirPlace::Field(base, _, fname) => match base.as_ref() {
+            _ if matches!(place_mir_type(base, f, &ctx.structs), Type::ArenaRef(_)) => {
+                format!("({})->mg_f_{fname}", emit_place_lval(base, f, ctx, next_id))
+            }
             MirPlace::Local(id) if is_mut_param_local(f, *id) || ctx.borrows_struct(f, *id) => {
                 format!("mg_l_{id}->mg_f_{fname}")
             }
@@ -1299,21 +1324,14 @@ fn emit_raw_expr(
         }
         MirExprKind::FieldGet { base, field_name, .. } => {
             let out_ty = CType::from_mir(&e.ty);
-            if rc::is_pure_place(base) {
-                let access = if let MirExprKind::Local(id) = base.kind {
-                    if is_mut_param_local(f, id) || ctx.borrows_struct(f, id) {
-                        format!("mg_l_{id}->mg_f_{field_name}")
-                    } else {
-                        format!("mg_l_{id}.mg_f_{field_name}")
-                    }
-                } else {
-                    format!("({}).mg_f_{field_name}", rc::emit_pure_place_lval(base, f, ctx))
-                };
+            if rc::is_pure_place(e) {
+                let access = rc::emit_pure_place_lval(e, f, ctx);
                 return (ctx.retain(&out_ty, &access), out_ty);
             }
             let mut init = String::new();
             let (bs, _) = emit_borrowed(base, f, ctx, &mut init, next_id, false);
-            let val = ctx.retain(&out_ty, &format!("({bs}).mg_f_{field_name}"));
+            let access = if matches!(base.ty, Type::ArenaRef(_)) { "->" } else { "." };
+            let val = ctx.retain(&out_ty, &format!("({bs}){access}mg_f_{field_name}"));
             (sequence(init, val), out_ty)
         }
         MirExprKind::SliceAlloc { len, init: init_expr, elem_ty } => {
@@ -1947,12 +1965,12 @@ fn emit_raw_expr(
                 if ctx.growing.contains(&elem) {
                     let _ = write!(
                         init,
-                        "mg_list_{em} *mg_pl_{id} = ({xs}).shared; int64_t mg_pn_{id} = mg_pl_{id} ? mg_pl_{id}->len : INT64_C(0); const {edecl} *mg_pd_{id} = mg_pl_{id} ? mg_pl_{id}->data : NULL; "
+                        "mg_list_{em} *mg_pl_{id} = ({xs}).shared; int64_t mg_pn_{id} = mg_pl_{id} ? mg_pl_{id}->len : INT64_C(0); {edecl} const *mg_pd_{id} = mg_pl_{id} ? mg_pl_{id}->data : NULL; "
                     );
                 } else {
                     let _ = write!(
                         init,
-                        "int64_t mg_pn_{id} = ({xs}).len; const {edecl} *mg_pd_{id} = ({xs}).data; "
+                        "int64_t mg_pn_{id} = ({xs}).len; {edecl} const *mg_pd_{id} = ({xs}).data; "
                     );
                 }
                 let file = ctx.file_sym(f);
@@ -2338,6 +2356,26 @@ fn emit_raw_expr(
                 let CType::Map(k, v) = mty else { panic!("expected map in map_remove") };
                 (sequence(init, format!("mg_map_remove_{}_{}({ms}, {ks})", k.mangle(), v.mangle())), CType::Void)
             }
+            "arena_object" => {
+                let file = ctx.file_sym(f);
+                let line = e.line;
+                let ty = CType::from_mir(&e.ty);
+                let (value, payload) = emit_expr(&args[0], f, ctx, next_id);
+                let decl = payload.c_decl();
+                let id = *next_id;
+                *next_id += 1;
+                let init = format!("{decl} mg_av_{id} = {value}; {decl} *mg_ap_{id} = mg_arena_bump(sizeof({decl}), _Alignof({decl}), {file}, INT64_C({line})); *mg_ap_{id} = mg_av_{id}; ");
+                (sequence(init, format!("mg_ap_{id}")), ty)
+            }
+            "arena_list" => {
+                let file = ctx.file_sym(f);
+                let line = e.line;
+                let ty = CType::from_mir(&e.ty);
+                let CType::Slice(elem) = &ty else { panic!("expected slice in arena_list") };
+                let (cap, _) = emit_expr(&args[0], f, ctx, next_id);
+                let m = elem.mangle();
+                (format!("mg_list_{m}_bounded({cap}, {file}, INT64_C({line}))"), ty)
+            }
             "list_push" => {
                 let mut init = String::new();
                 let stage_list = !ctx.single_threaded_release || !rc::is_scalar_atom(&args[1]);
@@ -2356,7 +2394,7 @@ fn emit_raw_expr(
                 let (list, _) = emit_borrowed(&args[0], f, ctx, &mut init, next_id, false);
                 let _ = write!(
                     init,
-                    "mg_list_{m} *mg_lp_{id} = ({list}).shared; if (mg_lp_{id}->len > 0) {{ mg_pop_{id}.is_some = true; mg_pop_{id}.val = mg_lp_{id}->data[--mg_lp_{id}->len]; }} "
+                    "mg_list_{m} *mg_lp_{id} = ({list}).shared; if (mg_lp_{id} && mg_lp_{id}->len > 0) {{ mg_pop_{id}.is_some = true; mg_pop_{id}.val = mg_lp_{id}->data[--mg_lp_{id}->len]; }} "
                 );
                 (sequence(init, format!("mg_pop_{id}")), ty)
             }
@@ -5337,7 +5375,7 @@ fn emit_slice_type(c: &mut String, elem: &CType, ctx: &CEmitCtx) {
     let decl = elem.c_decl();
     let _ = writeln!(c, "typedef struct mg_slice_{m} mg_slice_{m};");
     if ctx.growing.contains(elem) {
-        let _ = writeln!(c, r#"typedef struct {{ mg_buffer cleanup; {decl} *data; int64_t len, cap; uint64_t rc; }} mg_list_{m};
+        let _ = writeln!(c, r#"typedef struct {{ mg_buffer cleanup; {decl} *data; int64_t len, cap; uint64_t rc; bool bounded; }} mg_list_{m};
 struct mg_slice_{m} {{ mg_list_{m} *shared; }};"#);
         let _ = writeln!(c, r#"static inline bool mg_slice_eq_{m}(mg_slice_{m} a, mg_slice_{m} b) {{
     return a.shared == b.shared || (a.shared && b.shared && a.shared->len == 0 && b.shared->len == 0);
@@ -5390,6 +5428,7 @@ fn emit_list_elem_eq_expr(elem: &CType, a: &str, b: &str) -> String {
         CType::Result(..) => format!("mg_eq_{}(({a}).data[i], ({b}).data[i])", elem.mangle()),
         CType::Option(inner) => format!("mg_opt_eq_{}(({a}).data[i], ({b}).data[i])", inner.mangle()),
         CType::Struct(s) => format!("mg_s_eq_{s}(({a}).data[i], ({b}).data[i])"),
+        CType::ArenaRef(_) => format!("(({a}).data[i] == ({b}).data[i])"),
         CType::Enum(e) => format!("mg_e_eq_{e}(({a}).data[i], ({b}).data[i])"),
         CType::Slice(inner) => format!("mg_list_eq_{}(({a}).data[i], ({b}).data[i])", inner.mangle()),
         CType::Set(k) => format!("mg_set_eq_{}(({a}).data[i], ({b}).data[i])", k.mangle()),
@@ -5452,8 +5491,16 @@ fn emit_slice_helper(c: &mut String, elem: &CType, ctx: &CEmitCtx) {
         let _ = writeln!(c, r#"static inline mg_slice_{m} mg_list_{m}_new({decl} *data, int64_t len, bool arena, const char *file, int64_t line) {{
     mg_list_{m} *p = arena ? mg_arena_bump(sizeof(*p), _Alignof(mg_list_{m}), file, line) : malloc(sizeof(*p));
     if (__builtin_expect(!p, 0)) mg_panic("out of memory");
-    *p = (mg_list_{m}){{ {{ mg_growth, NULL, arena ? {drop_fn} : NULL }}, data, len, arena ? -1 : len, arena ? 0 : 1 }};
+    *p = (mg_list_{m}){{ {{ mg_growth, NULL, arena ? {drop_fn} : NULL }}, data, len, arena ? -1 : len, arena ? 0 : 1, false }};
     if (arena) mg_growth = &p->cleanup;
+    return (mg_slice_{m}){{ p }};
+}}
+static inline mg_slice_{m} mg_list_{m}_bounded(int64_t cap, const char *file, int64_t line) {{
+    if (__builtin_expect(cap < 0, 0)) mg_panic_at(file, line, "arena list capacity");
+    if (__builtin_expect((uint64_t)cap > MG_ARENA_CAP / sizeof({decl}), 0)) mg_panic_at(file, line, "arena out of memory");
+    mg_list_{m} *p = mg_arena_bump(sizeof(*p), _Alignof(mg_list_{m}), file, line);
+    {decl} *data = mg_arena_bump((size_t)cap * sizeof({decl}), _Alignof({decl}), file, line);
+    *p = (mg_list_{m}){{ .data = data, .cap = cap, .bounded = true }};
     return (mg_slice_{m}){{ p }};
 }}"#);
     } else if elem_rc {
@@ -5488,6 +5535,7 @@ fn emit_slice_helper(c: &mut String, elem: &CType, ctx: &CEmitCtx) {
         let _ = writeln!(c, r#"static inline void mg_list_{m}_push(mg_slice_{m} list, {decl} value) {{
     mg_list_{m} *s = list.shared;
     if (s->len >= s->cap) {{
+        if (__builtin_expect(s->bounded, 0)) mg_panic("arena list capacity");
         if (__builtin_expect(s->len > INT64_MAX / 2, 0)) mg_panic("list capacity overflow");
         int64_t cap = s->len ? s->len * 2 : 4;
         if (__builtin_expect((uint64_t)cap > SIZE_MAX / sizeof({decl}), 0)) mg_panic("list capacity overflow");
@@ -5509,9 +5557,10 @@ fn emit_slice_helper(c: &mut String, elem: &CType, ctx: &CEmitCtx) {
         let _ = writeln!(c, r#"static inline void mg_list_{m}_extend(mg_slice_{m} dst, mg_slice_{m} src) {{
     mg_list_{m} *d = dst.shared;
     mg_list_{m} *s = src.shared;
-    int64_t add = s->len;
+    int64_t add = s ? s->len : 0;
     if (add <= 0) return;
     int64_t old_len = d->len;
+    if (__builtin_expect(d->bounded && add > d->cap - old_len, 0)) mg_panic("arena list capacity");
     if (__builtin_expect(old_len > INT64_MAX - add, 0)) mg_panic("list capacity overflow");
     int64_t need = old_len + add;
     if (need > d->cap) {{
@@ -5529,7 +5578,7 @@ fn emit_slice_helper(c: &mut String, elem: &CType, ctx: &CEmitCtx) {
         d->data = p;
         d->cap = cap;
     }}
-    const {decl} *src_data = s->data;
+    {decl} const *src_data = s->data;
     {copy_loop}
     d->len = need;
 }}"#);
@@ -7384,13 +7433,13 @@ extern void mg_fiber_join(mg_fiber *f);\n\n",
         rt.push_str("_Thread_local uint8_t *mg_arena_buf = NULL;\n");
         rt.push_str("_Thread_local size_t mg_arena_pos = 0;\n");
         rt.push_str("_Thread_local mg_buffer *mg_growth;\n");
-        rt.push_str("static pthread_key_t mg_arena_tls_key;\n");
+        rt.push_str("#include <sys/mman.h>\nstatic pthread_key_t mg_arena_tls_key;\n");
         rt.push_str("static pthread_once_t mg_arena_tls_once = PTHREAD_ONCE_INIT;\n");
-        rt.push_str("static void mg_arena_tls_free(void *p) { free(p); }\n");
+        rt.push_str("static void mg_arena_tls_free(void *p) { munmap(p, (size_t)MG_ARENA_CAP); }\n");
         rt.push_str("static void mg_arena_tls_init(void) { (void)pthread_key_create(&mg_arena_tls_key, mg_arena_tls_free); }\n\n");
         rt.push_str(include_str!("release_c/fiber.c"));
         rt.push('\n');
-        rt.push_str("__attribute__((noinline)) void * mg_arena_bump(size_t bytes, size_t align, const char *file, int64_t line) {\n    if (__builtin_expect(!mg_arena_buf, 0)) {\n        if (mg_in_fiber()) {\n            mg_arena_buf = mg_fiber_arena_new();\n        } else {\n            (void)pthread_once(&mg_arena_tls_once, mg_arena_tls_init);\n            mg_arena_buf = (uint8_t *)malloc(MG_ARENA_CAP);\n            if (__builtin_expect(!mg_arena_buf, 0)) mg_panic_at(file, line, \"out of memory\");\n            (void)pthread_setspecific(mg_arena_tls_key, mg_arena_buf);\n        }\n    }\n    size_t aligned = (mg_arena_pos + (align - 1u)) & ~(align - 1u);\n    if (__builtin_expect(aligned > MG_ARENA_CAP || bytes > MG_ARENA_CAP - aligned, 0)) mg_panic_at(file, line, \"arena out of memory\");\n    void *p = (void *)(mg_arena_buf + aligned);\n    mg_arena_pos = aligned + bytes;\n");
+        rt.push_str("__attribute__((noinline)) void * mg_arena_bump(size_t bytes, size_t align, const char *file, int64_t line) {\n    if (__builtin_expect(!mg_arena_buf, 0)) {\n        if (mg_in_fiber()) {\n            mg_arena_buf = mg_fiber_arena_new();\n        } else {\n            (void)pthread_once(&mg_arena_tls_once, mg_arena_tls_init);\n            mg_arena_buf = mg_arena_map();\n            (void)pthread_setspecific(mg_arena_tls_key, mg_arena_buf);\n        }\n    }\n    size_t aligned = (mg_arena_pos + (align - 1u)) & ~(align - 1u);\n    if (__builtin_expect(aligned > MG_ARENA_CAP || bytes > MG_ARENA_CAP - aligned, 0)) mg_panic_at(file, line, \"arena out of memory\");\n    void *p = (void *)(mg_arena_buf + aligned);\n    mg_arena_pos = aligned + bytes;\n");
         if uses_telemetry {
             rt.push_str("    mg_rt_record_alloc((uint64_t)bytes);\n");
         }
@@ -7814,7 +7863,7 @@ fn emit_pmap_decl(out: &mut String, site: &PmapSite, external: bool) {
     let id = site.id;
     let edecl = site.elem.c_decl();
     let rdecl = site.ret.c_decl();
-    let _ = writeln!(out, "typedef struct {{ int64_t next; int64_t len; const {edecl} *items; {rdecl} *out;");
+    let _ = writeln!(out, "typedef struct {{ int64_t next; int64_t len; {edecl} const *items; {rdecl} *out;");
     for (i, (_, _, ty)) in site.captures.iter().enumerate() {
         let _ = writeln!(out, "    {} cap_{i};", ty.c_decl());
     }
@@ -7909,6 +7958,59 @@ fn emit_pmap_worker(
     let _ = writeln!(out, "}}\n");
 }
 
+fn native_selection_field_type(ty: &Type) -> Option<Type> {
+    let unary = |inner: &Type, wrap: fn(Box<Type>) -> Type| {
+        native_selection_field_type(inner).map(|ty| wrap(Box::new(ty)))
+    };
+    let binary = |first: &Type, second: &Type, wrap: fn(Box<Type>, Box<Type>) -> Type| {
+        let changed_first = native_selection_field_type(first);
+        let changed_second = native_selection_field_type(second);
+        if changed_first.is_none() && changed_second.is_none() {
+            return None;
+        }
+        Some(wrap(
+            Box::new(changed_first.unwrap_or_else(|| first.clone())),
+            Box::new(changed_second.unwrap_or_else(|| second.clone())),
+        ))
+    };
+    match ty {
+        Type::ArenaRef(inner) => Some(Type::List(inner.clone())),
+        Type::Array(inner, n) => native_selection_field_type(inner).map(|ty| Type::Array(Box::new(ty), *n)),
+        Type::List(inner) => unary(inner, Type::List),
+        Type::Option(inner) => unary(inner, Type::Option),
+        Type::Pool(inner) => unary(inner, Type::Pool),
+        Type::Table(inner) => unary(inner, Type::Table),
+        Type::Id(inner) => unary(inner, Type::Id),
+        Type::Idx(inner) => unary(inner, Type::Idx),
+        Type::Chan(inner) => unary(inner, Type::Chan),
+        Type::Mutex(inner) => unary(inner, Type::Mutex),
+        Type::Map(key, value) => binary(key, value, Type::Map),
+        Type::Result(ok, err) => binary(ok, err, Type::Result),
+        _ => None,
+    }
+}
+
+fn native_selection_program(mir: &MirProgram) -> Option<MirProgram> {
+    let mut selection = None;
+    for (i, sd) in mir.structs.iter().enumerate() {
+        for (j, (_, ty)) in sd.fields.iter().enumerate() {
+            if let Some(ty) = native_selection_field_type(ty) {
+                selection.get_or_insert_with(|| mir.clone()).structs[i].fields[j].1 = ty;
+            }
+        }
+    }
+    for (i, ed) in mir.enums.iter().enumerate() {
+        for (j, (_, fields)) in ed.variants.iter().enumerate() {
+            for (k, ty) in fields.iter().enumerate() {
+                if let Some(ty) = native_selection_field_type(ty) {
+                    selection.get_or_insert_with(|| mir.clone()).enums[i].variants[j].1[k] = ty;
+                }
+            }
+        }
+    }
+    selection
+}
+
 fn emit_c_source(
     raw_mir: &MirProgram,
     proved_funcs: &HashSet<String>,
@@ -7917,7 +8019,8 @@ fn emit_c_source(
 ) -> Result<(CProgramUnits, String, Option<String>, usize, usize, bool, bool, bool), String> {
     let lowered = raw_mir.for_build(release);
     let mir = lowered.as_ref();
-    let codegen = Codegen::select(mir, Target::Native);
+    let selection = native_selection_program(mir);
+    let codegen = Codegen::select(selection.as_ref().unwrap_or(mir), Target::Native);
     let (entry_fn, counted) = if lib_mode {
         if codegen.eligible.is_empty() && !mir.funcs.is_empty() {
             return Err(format!("[native_unsupported] {}", codegen.explain(mir, &mir.funcs[0])));
@@ -7927,7 +8030,11 @@ fn emit_c_source(
         let (e, c) = find_entries(mir, &codegen)?;
         (Some(e), c)
     };
-    let Codegen { structs, enums, eligible, .. } = codegen;
+    let structs = mir.structs.iter().filter(|sd| codegen.structs.contains_key(sd.name.as_str()))
+        .map(|sd| (sd.name.as_str(), sd)).collect::<HashMap<_, _>>();
+    let enums = mir.enums.iter().filter(|ed| codegen.enums.contains_key(ed.name.as_str()))
+        .map(|ed| (ed.name.as_str(), ed)).collect::<HashMap<_, _>>();
+    let eligible = codegen.eligible;
     let func_map: HashMap<&str, &MirFunc> = mir.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
     let entry_name = entry_fn.map(|f| f.name.clone()).unwrap_or_default();
     let uses_sqrt = mir
@@ -7945,9 +8052,9 @@ fn emit_c_source(
     };
     let native_structs: Vec<_> = mir.structs.iter().filter(|s| structs.contains_key(s.name.as_str())).collect();
     let native_enums: Vec<_> = mir.enums.iter().filter(|e| enums.contains_key(e.name.as_str())).collect();
-    let compound_types = collect_all_compound_types(mir, &eligible, &structs, &enums);
-
-    let growing: BTreeSet<CType> = mir.growing_elements().iter().map(CType::from_mir).collect();
+    let mut growing = BTreeSet::new();
+    let compound_types = collect_all_compound_types(mir, &eligible, &structs, &enums, &mut growing);
+    growing.extend(mir.growing_elements().iter().map(CType::from_mir));
     let heap_slices = rc::collect_heap_slices(mir, &eligible, &compound_types, &growing, &structs, &enums);
     let (managed_structs, managed_enums) = rc::compute_managed_types(&structs, &enums, &heap_slices);
 
@@ -8349,14 +8456,14 @@ fn emit_c_source(
         c.push_str("static _Alignas(64) uint8_t mg_main_arena_buf[MG_ARENA_CAP];\n");
         c.push_str("static _Thread_local uint8_t *mg_arena_buf = NULL;\n");
         c.push_str("static _Thread_local size_t mg_arena_pos = 0;\n");
-        c.push_str("static pthread_key_t mg_arena_tls_key;\n");
+        c.push_str("#include <sys/mman.h>\nstatic pthread_key_t mg_arena_tls_key;\n");
         c.push_str("static pthread_once_t mg_arena_tls_once = PTHREAD_ONCE_INIT;\n");
-        c.push_str("static void mg_arena_tls_free(void *p) { free(p); }\n");
+        c.push_str("static void mg_arena_tls_free(void *p) { munmap(p, (size_t)MG_ARENA_CAP); }\n");
         c.push_str("static void mg_arena_tls_init(void) { (void)pthread_key_create(&mg_arena_tls_key, mg_arena_tls_free); }\n");
     } else {
         c.push_str("static _Alignas(64) uint8_t mg_arena_buf[MG_ARENA_CAP];\n");
         c.push_str("static size_t mg_arena_pos = 0;\n");
-        c.push_str("static __attribute__((noinline)) void * mg_arena_bump(size_t bytes, size_t align, const char *file, int64_t line) {\n    size_t aligned = (mg_arena_pos + (align - 1u)) & ~(align - 1u);\n    if (__builtin_expect(aligned > MG_ARENA_CAP || bytes > MG_ARENA_CAP - aligned, 0)) mg_panic_at(file, line, \"arena out of memory\");\n    void *p = (void *)(mg_arena_buf + aligned);\n    mg_arena_pos = aligned + bytes;\n");
+        c.push_str("static inline void *mg_arena_bump(size_t bytes, size_t align, const char *file, int64_t line) {\n    size_t aligned = (mg_arena_pos + (align - 1u)) & ~(align - 1u);\n    if (__builtin_expect(aligned > MG_ARENA_CAP || bytes > MG_ARENA_CAP - aligned, 0)) mg_panic_at(file, line, \"arena out of memory\");\n    void *p = (void *)(mg_arena_buf + aligned);\n    mg_arena_pos = aligned + bytes;\n");
         if uses_telemetry_early {
             c.push_str("    mg_rt_record_alloc((uint64_t)bytes);\n");
         }
@@ -8368,7 +8475,7 @@ fn emit_c_source(
     if uses_threads {
         c.push_str(include_str!("release_c/fiber.c"));
         c.push('\n');
-        c.push_str("static __attribute__((noinline)) void * mg_arena_bump(size_t bytes, size_t align, const char *file, int64_t line) {\n    if (__builtin_expect(!mg_arena_buf, 0)) {\n        if (mg_in_fiber()) {\n            mg_arena_buf = mg_fiber_arena_new();\n        } else {\n            (void)pthread_once(&mg_arena_tls_once, mg_arena_tls_init);\n            mg_arena_buf = (uint8_t *)malloc(MG_ARENA_CAP);\n            if (__builtin_expect(!mg_arena_buf, 0)) mg_panic_at(file, line, \"out of memory\");\n            (void)pthread_setspecific(mg_arena_tls_key, mg_arena_buf);\n        }\n    }\n    size_t aligned = (mg_arena_pos + (align - 1u)) & ~(align - 1u);\n    if (__builtin_expect(aligned > MG_ARENA_CAP || bytes > MG_ARENA_CAP - aligned, 0)) mg_panic_at(file, line, \"arena out of memory\");\n    void *p = (void *)(mg_arena_buf + aligned);\n    mg_arena_pos = aligned + bytes;\n");
+        c.push_str("static inline void *mg_arena_bump(size_t bytes, size_t align, const char *file, int64_t line) {\n    if (__builtin_expect(!mg_arena_buf, 0)) {\n        if (mg_in_fiber()) {\n            mg_arena_buf = mg_fiber_arena_new();\n        } else {\n            (void)pthread_once(&mg_arena_tls_once, mg_arena_tls_init);\n            mg_arena_buf = mg_arena_map();\n            (void)pthread_setspecific(mg_arena_tls_key, mg_arena_buf);\n        }\n    }\n    size_t aligned = (mg_arena_pos + (align - 1u)) & ~(align - 1u);\n    if (__builtin_expect(aligned > MG_ARENA_CAP || bytes > MG_ARENA_CAP - aligned, 0)) mg_panic_at(file, line, \"arena out of memory\");\n    void *p = (void *)(mg_arena_buf + aligned);\n    mg_arena_pos = aligned + bytes;\n");
         if uses_telemetry_early {
             c.push_str("    mg_rt_record_alloc((uint64_t)bytes);\n");
         }
