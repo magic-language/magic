@@ -166,7 +166,7 @@ pub fn diagnostic_hint(code: &str, message: &str) -> Option<String> {
             Some("`?` requires the enclosing function to return a matching `Result<T, E>` or `Option<T>`".into())
         }
         "invalid_old" => {
-            Some("`old(...)` is only valid inside `ensures` clauses to reference pre-call values".into())
+            Some("`old(...)` is only valid inside `ensures` and loop `invariant` clauses to reference pre-call values".into())
         }
         "non_exhaustive_match" => {
             if let Some(missing) = message.split_once("missing ").map(|(_, rest)| rest.trim()).filter(|s| !s.is_empty()) {
@@ -3389,6 +3389,32 @@ fn check_block_inner(
     info: &mut CheckInfo,
 ) -> bool {
     for stmt in stmts {
+        if ctx.in_spec {
+            match &stmt.kind {
+                StmtKind::Let(_, false, _, _)
+                | StmtKind::Expr(_)
+                | StmtKind::If(_, _, _)
+                | StmtKind::Match(_, _)
+                | StmtKind::Block(_) => {}
+                StmtKind::LetTuple(binds, _, _) => {
+                    if binds.iter().any(|b| b.is_mut) {
+                        err(diags, "impure_contract", stmt.line, ctx.func, "cannot bind mutable locals inside a contract or invariant");
+                    }
+                }
+                StmtKind::Let(_, true, _, _) => {
+                    err(diags, "impure_contract", stmt.line, ctx.func, "cannot declare `let mut` inside a contract or invariant");
+                }
+                StmtKind::Assign(..)
+                | StmtKind::FieldAssign(..)
+                | StmtKind::IndexAssign(..)
+                | StmtKind::CompoundAssign(..) => {
+                    err(diags, "impure_contract", stmt.line, ctx.func, "cannot mutate state inside a contract or invariant");
+                }
+                _ => {
+                    err(diags, "impure_contract", stmt.line, ctx.func, "loops, returns, and stateful statements are not allowed inside a contract or invariant");
+                }
+            }
+        }
         match &stmt.kind {
             StmtKind::Let(name, is_mut, ty_ann, expr) | StmtKind::ScopedLet(name, is_mut, ty_ann, expr) => {
                 let scoped = matches!(stmt.kind, StmtKind::ScopedLet(..));
@@ -11313,7 +11339,7 @@ fn check_expr_inner(
         }
         ExprKind::Old(inner) => {
             if !ctx.in_ensures {
-                err(diags, "invalid_old", expr.line, ctx.func, "`old(...)` is only allowed inside `ensures` clauses");
+                err(diags, "invalid_old", expr.line, ctx.func, "`old(...)` is only allowed inside `ensures` or loop `invariant` clauses");
             }
             let mut old_env = ctx.old_env.cloned().unwrap_or_default();
             let old_ctx = CheckCtx { in_ensures: false, old_env: None, ..*ctx };
