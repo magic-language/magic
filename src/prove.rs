@@ -181,6 +181,65 @@ fn shifted_array_data_smt(data: &SymArrayData, lo: &str, qid: usize) -> SymArray
     }
 }
 
+fn str_data_smt(bytes: &[u8]) -> String {
+    let mut data = "((as const (Array Int Int)) 0)".to_string();
+    for (i, b) in bytes.iter().enumerate() {
+        data = format!("(store {data} {i} {b})");
+    }
+    data
+}
+
+fn str_literal_val(bytes: Vec<u8>) -> SymVal {
+    SymVal::Str {
+        len: bytes.len().to_string(),
+        data: str_data_smt(&bytes),
+        literal: Some(bytes),
+    }
+}
+
+fn utf8_lossy_bytes(bytes: &[u8], lo: i128, hi: i128) -> Vec<u8> {
+    let start = lo.max(0).min(bytes.len() as i128) as usize;
+    let end = hi.max(0).min(bytes.len() as i128) as usize;
+    let end = end.max(start);
+    String::from_utf8_lossy(&bytes[start..end]).as_bytes().to_vec()
+}
+
+fn smt_term_const_int(term: &str) -> Option<i128> {
+    let t = term.trim();
+    if let Ok(n) = t.parse::<i128>() {
+        return Some(n);
+    }
+    let inner = t.strip_prefix("(- ")?.strip_suffix(')')?;
+    inner.trim().parse::<i128>().ok().map(|n| -n)
+}
+
+fn is_full_string_range(lo: &str, hi: &str, len: &str) -> bool {
+    lo.trim() == "0" && hi.trim() == len.trim()
+}
+
+fn str_slice_value(base: SymVal, lo_v: &SymVal, hi_v: &SymVal, ctx: &mut ProveCtx) -> Result<SymVal, String> {
+    let SymVal::Str { len, data, literal } = base else {
+        return Err("slice range on unsupported value".into());
+    };
+    let lo = lo_v.as_scalar()?.to_string();
+    let hi = hi_v.as_scalar()?.to_string();
+    if let Some(bytes) = &literal {
+        if let (Some(l), Some(h)) = (smt_term_const_int(&lo), smt_term_const_int(&hi)) {
+            return Ok(str_literal_val(utf8_lossy_bytes(bytes, l, h)));
+        }
+    }
+    if is_full_string_range(&lo, &hi, &len) {
+        return Ok(SymVal::Str { len, data, literal });
+    }
+    if let (Some(l), Some(h)) = (smt_term_const_int(&lo), smt_term_const_int(&hi)) {
+        if l >= h || h <= 0 {
+            return Ok(str_literal_val(Vec::new()));
+        }
+    }
+    let _ = ctx;
+    Err("symbolic partial string slicing is not symbolically proved yet".into())
+}
+
 const FLOAT_PROOF_ERROR: &str = "unsupported floating-point proof (the verifier does not model IEEE 754 semantics)";
 
 #[derive(Debug, Clone)]
@@ -318,6 +377,11 @@ enum SymVal {
         payloads: Vec<Vec<SymVal>>,
     },
     Tuple(Vec<SymVal>),
+    Str {
+        len: String,
+        data: String,
+        literal: Option<Vec<u8>>,
+    },
     Opaque(Type),
 }
 
@@ -329,6 +393,7 @@ impl SymVal {
             SymVal::Array { .. } => Err("expected scalar, got slice".into()),
             SymVal::Enum { ty, .. } => Err(format!("expected scalar, got {}", ty.display())),
             SymVal::Tuple(_) => Err("expected scalar, got tuple".into()),
+            SymVal::Str { .. } => Err("expected scalar, got str".into()),
             SymVal::Opaque(ty) => Err(format!("cannot prove expressions of type {}", ty.display())),
         }
     }
@@ -348,6 +413,7 @@ impl SymVal {
             SymVal::Array { elem_ty, .. } => Type::List(Box::new(elem_ty.clone())),
             SymVal::Enum { ty, .. } => ty.clone(),
             SymVal::Tuple(elems) => Type::Tuple(elems.iter().map(SymVal::to_type).collect()),
+            SymVal::Str { .. } => Type::Str,
             SymVal::Opaque(ty) => ty.clone(),
         }
     }
@@ -420,6 +486,20 @@ impl SymVal {
                 }
                 Ok(SymVal::Tuple(out))
             }
+            (
+                SymVal::Str { len: la, data: da, literal: lit_a },
+                SymVal::Str { len: lb, data: db, literal: lit_b },
+            ) => {
+                let literal = match (lit_a, lit_b) {
+                    (Some(a), Some(b)) if a == b => Some(a.clone()),
+                    _ => None,
+                };
+                Ok(SymVal::Str {
+                    len: format!("(ite {cond} {la} {lb})"),
+                    data: format!("(ite {cond} {da} {db})"),
+                    literal,
+                })
+            }
             _ => Err("mismatched types in if/else".into()),
         }
     }
@@ -488,6 +568,18 @@ impl SymVal {
                 } else {
                     Ok(format!("(and {})", parts.join(" ")))
                 }
+            }
+            (
+                SymVal::Str { len: la, data: da, literal: lit_a },
+                SymVal::Str { len: lb, data: db, literal: lit_b },
+            ) => {
+                if let (Some(a), Some(b)) = (lit_a, lit_b) {
+                    return Ok(if a == b { "true".into() } else { "false".into() });
+                }
+                let qvar = format!("$eq_s_{depth}");
+                Ok(format!(
+                    "(and (= {la} {lb}) (forall (({qvar} Int)) (=> (and (>= {qvar} 0) (< {qvar} {la})) (= (select {da} {qvar}) (select {db} {qvar})))))"
+                ))
             }
             (SymVal::Opaque(ty), _) if ty.is_float() => Err(FLOAT_PROOF_ERROR.into()),
             (SymVal::Opaque(ty), _) | (_, SymVal::Opaque(ty)) => {
@@ -1003,6 +1095,17 @@ impl<'a> ProveCtx<'a> {
                     self.watched.push((sym.clone(), WatchSort::Bool));
                 }
                 SymVal::Bool(sym)
+            }
+            Type::Str => {
+                let len = self.unique_const(format!("{prefix}$len"));
+                self.decls.push(format!("(declare-const {len} Int)"));
+                self.bounds.push(format!(
+                    "(assert (and (>= {len} 0) (<= {len} {})))",
+                    smt_int(i64::MAX as i128)
+                ));
+                let data = self.unique_const(format!("{prefix}$data"));
+                self.decls.push(format!("(declare-const {data} (Array Int Int))"));
+                SymVal::Str { len, data, literal: None }
             }
             Type::Struct(sname) => {
                 if self.decl_types.iter().any(|n| n == sname) {
@@ -2521,15 +2624,32 @@ fn eval_binary(
     expr: &Expr,
     ctx: &mut ProveCtx,
     path_cond: &str,
-    in_spec: bool,
+    _in_spec: bool,
     record_overflow: bool,
 ) -> Result<SymVal, String> {
     let kind = lv.int_kind();
     match op {
         BinOp::Eq => Ok(SymVal::Bool(lv.eq_expr(&rv, 0)?)),
         BinOp::Ne => Ok(SymVal::Bool(format!("(not {})", lv.eq_expr(&rv, 0)?))),
-        BinOp::Add if !in_spec && matches!((&lv, &rv), (SymVal::Opaque(Type::Str), SymVal::Opaque(Type::Str))) => {
-            Ok(SymVal::Opaque(Type::Str))
+        BinOp::Add if matches!((&lv, &rv), (SymVal::Str { .. }, SymVal::Str { .. })) => {
+            let (SymVal::Str { len: la, data: da, literal: lit_a }, SymVal::Str { len: lb, data: db, literal: lit_b }) = (&lv, &rv) else {
+                unreachable!();
+            };
+            let literal = match (lit_a, lit_b) {
+                (Some(a), Some(b)) => {
+                    let mut out = a.clone();
+                    out.extend_from_slice(b);
+                    Some(out)
+                }
+                _ => None,
+            };
+            let q = format!("$cat_{}", ctx.next_id());
+            let data = format!("(lambda (({q} Int)) (ite (< {q} {la}) (select {da} {q}) (select {db} (- {q} {la}))))");
+            Ok(SymVal::Str {
+                len: format!("(+ {la} {lb})"),
+                data,
+                literal,
+            })
         }
         BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
             let ls = lv.as_scalar()?;
@@ -2653,23 +2773,15 @@ fn eval_expr(
         }
         ExprKind::Float(_) => Err(FLOAT_PROOF_ERROR.into()),
         ExprKind::Bool(b) => Ok(SymVal::Bool(if *b { "true".into() } else { "false".into() })),
-        ExprKind::Str(_) | ExprKind::RawStr(_, _) => {
-            if in_spec {
-                Err("string expressions are not symbolically proved yet".into())
-            } else {
-                Ok(SymVal::Opaque(Type::Str))
-            }
-        }
+        ExprKind::Str(s) => Ok(str_literal_val(s.as_bytes().to_vec())),
+        ExprKind::RawStr(s, _) => Ok(str_literal_val(s.as_bytes().to_vec())),
         ExprKind::Interp(parts) => {
-            if in_spec {
-                return Err("string expressions are not symbolically proved yet".into());
-            }
             for part in parts {
                 if let InterpPart::Expr(sub) = part {
                     let _ = eval_expr(sub, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
                 }
             }
-            Ok(SymVal::Opaque(Type::Str))
+            Err("string interpolation is not symbolically proved yet".into())
         }
         ExprKind::Var(name) => {
             if let Some(v) = env.get(name) {
@@ -3012,7 +3124,14 @@ fn eval_expr(
             let mark = ctx.array_mutations.len();
             match (b, method.as_str()) {
                 (SymVal::Array { len, .. }, "len") => Ok(SymVal::Int(len, IntKind::I64)),
+                (SymVal::Str { len, .. }, "len") => Ok(SymVal::Int(len, IntKind::I64)),
                 (SymVal::Array { len, .. }, "is_empty") => Ok(SymVal::Bool(format!("(= {len} 0)"))),
+                (SymVal::Str { len, .. }, "is_empty") => Ok(SymVal::Bool(format!("(= {len} 0)"))),
+                (v @ SymVal::Str { .. }, "slice") => {
+                    let lo_v = eval_expr(&args[0].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
+                    let hi_v = eval_expr(&args[1].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
+                    str_slice_value(v, &lo_v, &hi_v, ctx)
+                }
                 (SymVal::Enum { ty: Type::Option(_), tag, .. }, "is_some") => {
                     Ok(SymVal::Bool(format!("(= {tag} 1)")))
                 }
@@ -3066,10 +3185,21 @@ fn eval_expr(
             }
             if name == "len" {
                 let a = eval_expr(&args[0].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
-                if let SymVal::Array { len, .. } = a {
-                    return Ok(SymVal::Int(len, IntKind::I64));
+                match a {
+                    SymVal::Array { len, .. } => return Ok(SymVal::Int(len, IntKind::I64)),
+                    SymVal::Str { len, .. } => return Ok(SymVal::Int(len, IntKind::I64)),
+                    _ => {}
                 }
                 return Err(format!("unsupported `len` target in proof at line {}", expr.line));
+            }
+            if name == "is_empty" {
+                let a = eval_expr(&args[0].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
+                match a {
+                    SymVal::Array { len, .. } => return Ok(SymVal::Bool(format!("(= {len} 0)"))),
+                    SymVal::Str { len, .. } => return Ok(SymVal::Bool(format!("(= {len} 0)"))),
+                    _ => {}
+                }
+                return Err(format!("unsupported `is_empty` target in proof at line {}", expr.line));
             }
             if let Some(target_kind) = IntKind::from_name(name) {
                 let a = eval_expr(&args[0].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
@@ -3163,9 +3293,6 @@ fn eval_expr(
             Err(format!("unsupported call `{name}` in proof"))
         }
         ExprKind::Slice(base, start, end) => {
-            if matches!(ctx.type_info.expr_type(base.id), Type::Str) {
-                return Err("slice range, map, or lambda expressions are not symbolically proved yet".into());
-            }
             let b = eval_expr(base, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
             let lo_v = match start {
                 Some(s) => eval_expr(s, env, old_env, ctx, path_cond, in_spec, record_overflow)?,
@@ -3175,9 +3302,13 @@ fn eval_expr(
                 Some(e) => eval_expr(e, env, old_env, ctx, path_cond, in_spec, record_overflow)?,
                 None => match &b {
                     SymVal::Array { len, .. } => SymVal::Int(len.clone(), IntKind::I64),
+                    SymVal::Str { len, .. } => SymVal::Int(len.clone(), IntKind::I64),
                     _ => SymVal::Int("0".into(), IntKind::I64),
                 },
             };
+            if let SymVal::Str { .. } = b {
+                return str_slice_value(b, &lo_v, &hi_v, ctx);
+            }
             let lo = lo_v.as_scalar()?.to_string();
             let hi = hi_v.as_scalar()?.to_string();
             let SymVal::Array { data, len, elem_ty, origins } = b else {
