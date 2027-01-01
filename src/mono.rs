@@ -78,6 +78,9 @@ pub fn mangle_type(ty: &Type) -> String {
                 mangle_name(name, args)
             }
         }
+        Type::Simd(kind) => format!("V{}", kind.name()),
+        Type::Mask(lanes) => format!("W{lanes}"),
+        Type::ArenaRef(inner) => format!("H{}", mangle_type(inner)),
     }
 }
 

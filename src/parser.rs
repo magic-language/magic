@@ -450,6 +450,16 @@ impl Parser {
             "BytesView" => Ok(Type::BytesView),
             "StrView" => Ok(Type::StrView),
             "StrBuf" => Ok(Type::StrBuf),
+            "u8x16" => Ok(Type::Simd(SimdKind::U8x16)),
+            "i64x4" => Ok(Type::Simd(SimdKind::I64x4)),
+            "f32x4" => Ok(Type::Simd(SimdKind::F32x4)),
+            "f64x2" => Ok(Type::Simd(SimdKind::F64x2)),
+            "ArenaRef" => {
+                self.expect(TokKind::Lt)?;
+                let inner = self.parse_type()?;
+                self.expect_gt()?;
+                Ok(Type::ArenaRef(Box::new(inner)))
+            }
             "File" => Ok(Type::File),
             "Context" => Ok(Type::Context),
             "bytes" => Ok(Type::Bytes),

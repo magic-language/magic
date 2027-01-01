@@ -1,4 +1,67 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SimdKind {
+    U8x16,
+    I64x4,
+    F32x4,
+    F64x2,
+}
+
+#[allow(dead_code)]
+impl SimdKind {
+    pub fn lanes(self) -> usize {
+        match self {
+            SimdKind::U8x16 => 16,
+            SimdKind::I64x4 => 4,
+            SimdKind::F32x4 => 4,
+            SimdKind::F64x2 => 2,
+        }
+    }
+
+    pub fn lane(self) -> Type {
+        match self {
+            SimdKind::U8x16 => Type::U8,
+            SimdKind::I64x4 => Type::I64,
+            SimdKind::F32x4 => Type::F32,
+            SimdKind::F64x2 => Type::F64,
+        }
+    }
+
+    pub fn byte_size(self) -> usize {
+        self.lanes() * self.lane().elem_byte_size()
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SimdKind::U8x16 => "u8x16",
+            SimdKind::I64x4 => "i64x4",
+            SimdKind::F32x4 => "f32x4",
+            SimdKind::F64x2 => "f64x2",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<SimdKind> {
+        match name {
+            "u8x16" => Some(SimdKind::U8x16),
+            "i64x4" => Some(SimdKind::I64x4),
+            "f32x4" => Some(SimdKind::F32x4),
+            "f64x2" => Some(SimdKind::F64x2),
+            _ => None,
+        }
+    }
+
+    pub fn from_lane(lane: &Type, count: u8) -> Option<SimdKind> {
+        match (lane, count) {
+            (Type::U8, 16) => Some(SimdKind::U8x16),
+            (Type::I64, 4) => Some(SimdKind::I64x4),
+            (Type::F32, 4) => Some(SimdKind::F32x4),
+            (Type::F64, 2) => Some(SimdKind::F64x2),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
 pub enum Type {
     I8,
     I16,
@@ -37,8 +100,12 @@ pub enum Type {
     Idx(Box<Type>),
     Tuple(Vec<Type>),
     Generic(String, Vec<Type>),
+    Simd(SimdKind),
+    Mask(u8),
+    ArenaRef(Box<Type>),
 }
 
+#[allow(dead_code)]
 impl Type {
     pub fn display(&self) -> String {
         self.display_with(&str::to_owned)
@@ -88,6 +155,9 @@ impl Type {
                 let ps: Vec<String> = args.iter().map(|ty| ty.display_with(name)).collect();
                 format!("{}<{}>", name(base), ps.join(", "))
             }
+            Type::Simd(kind) => kind.name().into(),
+            Type::Mask(lanes) => format!("mask{lanes}"),
+            Type::ArenaRef(inner) => format!("ArenaRef<{}>", inner.display_with(name)),
         }
     }
 
@@ -113,6 +183,8 @@ impl Type {
             (Type::Generic(n1, a1), Type::Generic(n2, a2)) => {
                 n1 == n2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| x.matches(y))
             }
+            (Type::Mask(a), Type::Mask(b)) => a == b,
+            (Type::ArenaRef(a), Type::ArenaRef(b)) => a.matches(b),
             _ => self == other,
         }
     }
@@ -157,6 +229,8 @@ impl Type {
             Type::I8 | Type::U8 | Type::Bool | Type::Void => 1,
             Type::I16 | Type::U16 => 2,
             Type::I32 | Type::U32 | Type::F32 | Type::Idx(_) => 4,
+            Type::Simd(kind) => kind.byte_size(),
+            Type::Mask(lanes) => (*lanes as usize).div_ceil(8),
             _ => 8,
         }
     }
@@ -175,6 +249,23 @@ impl Type {
 
     pub fn is_scalar(&self) -> bool {
         self.is_numeric() || matches!(self, Type::Bool | Type::Void | Type::Str | Type::StrBuf | Type::File | Type::Id(_) | Type::Idx(_))
+    }
+
+    pub fn is_simd(&self) -> bool {
+        matches!(self, Type::Simd(_))
+    }
+
+    pub fn is_mask(&self) -> bool {
+        matches!(self, Type::Mask(_))
+    }
+
+    pub fn is_handle(&self) -> bool {
+        match self {
+            Type::ArenaRef(_) => true,
+            Type::Struct(_) | Type::Enum(_) | Type::Tuple(_) => false,
+            Type::Array(inner, _) | Type::List(inner) | Type::Option(inner) | Type::Idx(inner) => inner.is_handle(),
+            _ => false,
+        }
     }
 
     pub fn is_map_key(&self) -> bool {
