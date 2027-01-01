@@ -31,7 +31,9 @@ test "payload" {
 }
 ```
 
-Use `import std/{fs,http,json,crypto,env,time,proc} as ...`, `import lib/a as a`, `module m { ... }`, `priv fn`, `trait T { fn m(self) -> i64 }`, `impl T for S { ... }`, `fn f<T: A + B>(x: T) -> i64`, `StrBuf.new(64)`, `extern "C" fn` (`needs { ffi }`).
+Use `import std/{fs,http,json,log,crypto,env,time,proc} as ...`, `import lib/a as a`, `module m { ... }`, `priv fn`, `trait T { fn m(self) -> i64 }`, `impl T for S { ... }`, `fn f<T: A + B>(x: T) -> i64`, `StrBuf.new(64)`, `extern "C" fn` (`needs { ffi }`).
+
+Use `import std/url`, `import std/router`, `import std/ws`, `import std/uuid` and `import std/datetime` for URL handling, routing, WebSocket frames, UUIDv7 and UTC timestamps. For example, `import std/ws` exposes `ws.accept_key`.
 
 ## Command line
 
@@ -47,7 +49,7 @@ Use `import std/{fs,http,json,crypto,env,time,proc} as ...`, `import lib/a as a`
 Effects: `needs { ... }`. Contracts: `requires`/`ensures`/`invariant` (Z3; `--no-cache`). `arena`, `Table`/`Idx`, `Pool`/`Id`, `linear struct`.
 "##);
 
-pub const MAGIC_SKILL_FULL: &str = r##"# Magic (.mg) v0.1.0 - Canonical Language & Compiler Reference
+pub const MAGIC_SKILL_FULL: &str = r##"# Magic (.mg) v0.1.2 - Canonical Language & Compiler Reference
 
 ## Build a command-line tool
 
@@ -247,7 +249,8 @@ fn sum_slice(xs: [i32]) -> i64 {
   - Strings use UTF-8 byte offsets. A slice that splits a character replaces the incomplete bytes with U+FFFD. `StrBuf.to_str()` preserves a snapshot across later appends. `str_to_int` accepts a trimmed signed decimal and returns `-1` for invalid input or overflow. `parse_i64` reads a decimal prefix with wrapping arithmetic.
   - `StrBuf`: growable string builder (`StrBuf.new(cap)`, `.push(s)`, `.push_i64(n)`, `.push_byte(b)`, `.to_str() -> str`, `.len() -> i64`).
   - String and math builtins on all four targets: `str_len(s)`, `s.is_empty()`, `s.as_bytes()`, `s.parse_f64() -> Option<f64>`, `str_byte_at(s, i) -> i64`, `str_find_byte(s, b, start) -> i64`, `str_slice(s, start, end) -> str` (also `s[a..b]`, `s[a..]`, `s[..b]`), `str_join(parts: [str], sep: str) -> str`, `str_eq`, `str_contains`, `str_starts_with`, `str_find`, `str_trim`, `str_concat`, `s.to_lower()`, `s.to_upper()`, `s.replace(from, to)`, `s.repeat(n)`, `parse_i64(s) -> i64`, `fmt_f64(x, decimals) -> str`, `wrapping_add(a, b)`, `wrapping_sub(a, b)`, `wrapping_mul(a, b)` (non-trapping 2's-complement wrap on `i32`/`i64`/`u32`/`u64`), `sqrt(x)`, `sin(x: f64) -> f64`, `cos(x: f64) -> f64`, `clamp(x, lo, hi)` (polymorphic numeric), `abs(x)`, `abs_f64(x)`, `min(a, b)`, `max(a, b)`, `min_f64(a, b)`, `max_f64(a, b)`.
-  - Embedded `std/*` virtual modules (work identically on CLI, LSP, and browser `magic_compiler.wasm`, with dead-code pruning so unused stdlib functions add zero Wasm/C bloat): `import std/fs as fs` (including `chmod`, `create_private`, `write_atomic`), `import std/http as http` (`http.Request` with `.header(name)`, `.respond`, `.respond_text`, `.respond_json`; `http.Response`; `http.SseEvent`; `http.StreamResponse` with `.header(name)`, `.read_chunk(max_bytes, timeout_ms)`, `.next_sse(timeout_ms)`, `.close()`; `listen`, `local_port`, `accept`, `accept_timeout`, `serve`, `close`, `request`, `get`, `post`, `open_stream`), `import std/json as json` (`valid`, `escape`, `parse_str`, `get_*`, `array_items`, `encode`, `decode<T>`), `import std/crypto as crypto`, `import std/env as env` (`env.get`), `import std/time as time` (`now_ms`, `clock_us`, `sleep_ms`), `import std/proc as proc` (`proc.Output`, `run`, `spawn`, `kill`, `wait`). All existing flat builtins remain 100% supported.
+  - Embedded `std/*` virtual modules (work identically on CLI, LSP, and browser `magic_compiler.wasm`, with dead-code pruning so unused stdlib functions add zero Wasm/C bloat): `import std/fs as fs` (including `chmod`, `create_private`, `write_atomic`), `import std/http as http` (`http.Request` with `.header(name)`, `.respond`, `.respond_text`, `.respond_json`; `http.Response`; `http.SseEvent`; `http.StreamResponse` with `.header(name)`, `.read_chunk(max_bytes, timeout_ms)`, `.next_sse(timeout_ms)`, `.close()`; `listen`, `local_port`, `accept`, `accept_timeout`, `serve`, `close`, `request`, `get`, `post`, `open_stream`), `import std/log as log` (`write`), `import std/json as json` (`valid`, `escape`, `parse_str`, `get_*`, `array_items`, `encode`, `decode<T>`), `import std/crypto as crypto`, `import std/env as env` (`env.get`), `import std/time as time` (`now_ms`, `clock_us`, `sleep_ms`), `import std/proc as proc` (`proc.Output`, `run`, `spawn`, `kill`, `wait`). All existing flat builtins remain 100% supported.
+  - Pure web and timestamp modules use their names as default namespaces. Use `import std/url` for URL, form and cookie handling, `import std/router` for route matching and HTTP policy, `import std/ws` for WebSocket handshakes and frames, `import std/uuid` for UUIDv7, and `import std/datetime` for RFC 3339 and UTC conversion.
   - `std/http` also provides opaque linear `Listener` and `Connection` handles. Use `listen_owned`, `port_owned`, `accept_owned` and `path_owned`. Finish with `close_listener(move listener)`, `close_connection(move conn)` or `respond_owned(move conn, status, content_type, body)`. The owned calls require `net`.
   - `import std/log as log` provides `log.write(level, event, fields: Map<str, str>) -> Result<i64, str> needs { io }`. It writes and flushes one compact JSON line to stderr and returns the number of UTF-8 bytes including LF. Levels are `debug`, `info`, `warn` and `error`. Field keys are sorted.
   - Tuples `(T, U, ...)` (2+ elements) with literals `(lo, hi)`, indexing `p.0`, `p.1`, `p.0.1`, and destructuring `let (a, mut b, _) = expr` have full parity across VM, Native C (with Perceus RC), and Wasm32.

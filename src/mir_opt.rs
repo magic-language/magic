@@ -968,6 +968,12 @@ fn inline_call_into(
     dst_opt: Option<(usize, bool)>,
     structs: &HashMap<String, MirStruct>,
 ) -> Vec<MirStmt> {
+    for element in &callee.growing_elements {
+        if !caller.growing_elements.contains(element) {
+            caller.growing_elements.push(element.clone());
+        }
+    }
+
     let mut out = Vec::new();
     let mut map: HashMap<usize, LocalSubst> = HashMap::new();
     let mut param_ids: HashSet<usize> = HashSet::new();

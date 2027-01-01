@@ -447,3 +447,70 @@ fn check_handles_every_explicit_file() {
     p.cli("check", &["main.mg", "--no-cache"], 0);
     p.cli("check", &["invalid.mg", "--help"], 0);
 }
+
+#[test]
+fn add_defaults_to_latest_registry_version_and_supports_at_shorthand() {
+    let p = Project::new("fn main() {}\n");
+    p.write("magic.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"main.mg\"\n");
+    let reg = p.0.join("reg");
+    let home = p.0.join("home");
+    let pkg010 = reg.join("packages/demo/0.1.0");
+    let pkg020 = reg.join("packages/demo/0.2.0");
+    let index_dir = reg.join("index/demo");
+    fs::create_dir_all(&pkg010).unwrap();
+    fs::create_dir_all(&pkg020).unwrap();
+    fs::create_dir_all(&index_dir).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(pkg010.join("magic.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nentry = \"src/lib.mg\"\n").unwrap();
+    fs::create_dir_all(pkg010.join("src")).unwrap();
+    fs::write(pkg010.join("src/lib.mg"), "fn ver() -> i64 { return 1 }\n").unwrap();
+    fs::write(pkg020.join("magic.toml"), "[package]\nname = \"demo\"\nversion = \"0.2.0\"\nentry = \"src/lib.mg\"\n").unwrap();
+    fs::create_dir_all(pkg020.join("src")).unwrap();
+    fs::write(pkg020.join("src/lib.mg"), "fn ver() -> i64 { return 2 }\n").unwrap();
+    let hash010 = String::from_utf8(Command::new(env!("CARGO_BIN_EXE_magic")).args(["pkg", "hash", pkg010.to_str().unwrap()]).output().unwrap().stdout).unwrap().trim().to_string();
+    let hash020 = String::from_utf8(Command::new(env!("CARGO_BIN_EXE_magic")).args(["pkg", "hash", pkg020.to_str().unwrap()]).output().unwrap().stdout).unwrap().trim().to_string();
+    fs::write(index_dir.join("0.1.0.toml"), format!("name = \"demo\"\nversion = \"0.1.0\"\nsha256 = \"{hash010}\"\npath = \"packages/demo/0.1.0\"\n")).unwrap();
+    fs::write(index_dir.join("0.2.0.toml"), format!("name = \"demo\"\nversion = \"0.2.0\"\nsha256 = \"{hash020}\"\npath = \"packages/demo/0.2.0\"\n")).unwrap();
+    fs::write(reg.join("index/demo.json"), "{\"name\":\"demo\",\"latest\":\"0.2.0\"}\n").unwrap();
+    let reg_url = format!("file://{}", reg.display());
+
+    let out = Command::new(env!("CARGO_BIN_EXE_magic"))
+        .args(["add", "demo"])
+        .current_dir(&p.0)
+        .env("MAGIC_REGISTRY_URL", &reg_url)
+        .env("MAGIC_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("version=0.2.0"), "{stdout}");
+    let manifest = fs::read_to_string(p.0.join("magic.toml")).unwrap();
+    assert!(manifest.contains("version = \"0.2.0\""), "{manifest}");
+
+    let pinned = Command::new(env!("CARGO_BIN_EXE_magic"))
+        .args(["add", "demo@0.1.0", "--registry", &reg_url])
+        .current_dir(&p.0)
+        .env("MAGIC_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(pinned.status.success(), "{pinned:?}");
+    let pinned_out = String::from_utf8(pinned.stdout).unwrap();
+    assert!(pinned_out.contains("version=0.1.0"), "{pinned_out}");
+
+    fs::remove_file(reg.join("index/demo.json")).unwrap();
+    let fallback = Command::new(env!("CARGO_BIN_EXE_magic"))
+        .args(["add", "demo", "--registry", &reg_url])
+        .current_dir(&p.0)
+        .env("MAGIC_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(fallback.status.success(), "{fallback:?}");
+    assert!(String::from_utf8(fallback.stdout).unwrap().contains("version=0.2.0"));
+
+    let conflict = Command::new(env!("CARGO_BIN_EXE_magic"))
+        .args(["add", "demo@0.1.0", "--version", "0.2.0"])
+        .current_dir(&p.0)
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+}

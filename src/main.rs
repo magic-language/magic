@@ -321,7 +321,7 @@ fn command_help(args: &[String]) -> Option<String> {
         "init" => "init [dir] [--force]",
         "init-git" => "init-git",
         "merge-driver" => "merge-driver <base> <ours> <theirs>",
-        "add" => "add <name> --path <dir> | --git <url> [--rev <rev>] | --version <version> [--registry <url>]",
+        "add" => "add <name>[@<version>] [--version <version>] [--registry <url>] | --path <dir> | --git <url> [--rev <rev>]",
         "remove" => "remove <name>",
         "pkg" => match options.iter().find(|arg| matches!(arg.as_str(), "check" | "list" | "hash")).map(String::as_str) {
             Some("check") => "pkg check",

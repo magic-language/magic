@@ -6,7 +6,7 @@
 
 # Magic (`.mg`)
 
-Magic v0.1.0 is a small, statically typed language with explicit capabilities, checked memory access and optional Z3 proofs. Run and test Magic programs on the included VM, or compile them to native executables or WebAssembly.
+Magic v0.1.2 is a small, statically typed language with explicit capabilities, checked memory access and optional Z3 proofs. Run and test Magic programs on the included VM, or compile them to native executables or WebAssembly.
 
 [Read the docs](docs/README.md) · [Read the spec](spec.md) · [Browse the examples](examples/) · [See checked benchmarks](https://github.com/magic-language/benchmarks)
 
@@ -81,6 +81,9 @@ magic build --wasm examples/sandboxed_plugin.mg -o target/plugin.wasm
 - VM and native builds share the same TCP API and HTTP supports lossless binary
   bodies alongside text and JSON. `http.ServerConfig` sets listener limits.
   `Context` carries cancellation and deadlines to tasks, channels and network waits.
+- The embedded web modules cover URL and cookie handling (`std/url`), request
+  dispatch (`std/router`), WebSocket handshakes and frames (`std/ws`), UUIDv7
+  (`std/uuid`) and RFC 3339 timestamps (`std/datetime`).
 
 See the [standard library](docs/stdlib.md) for target support and the
 [Wasm host guide](docs/wasm-host.md) for explicit host grants.

@@ -65,6 +65,27 @@ test "pure router parses json and escapes replies" {
 
 For per-listener limits and worker loops using `http.next`, see the [HTTP reference](../stdlib.md#http-servers).
 
+For services with path parameters, build a table with `std/router` and test
+dispatch without a socket.
+
+```magic
+import std/router
+
+test "route captures a user id" {
+    let mut routes = router.new_router()
+    router.add(mut routes, "GET", "/users/:id", "get_user")?
+    let hit = router.dispatch(routes, "GET", "/users/42")
+    assert hit.status == 200
+    assert hit.handler == "get_user"
+    assert hit.params.get("id") == Some("42")
+}
+```
+
+Use `std/url` to parse URLs, forms, queries and cookies. Use `std/ws` to handle
+WebSocket upgrades and frames over the transport you choose. `std/uuid` converts
+UUIDv7 values to and from text or bytes, and `std/datetime` parses and formats
+RFC 3339 timestamps. See the [standard library reference](../stdlib.md#web-and-timestamp-modules).
+
 ## Random-Access Binary Files
 
 Need a write-ahead log, binary index, or paged storage engine? Magic gives you positioned binary reads and writes (`fs_open_rw`, `fs_pread`, `fs_pwrite`, `fs_size`, `fs_sync`) alongside pure UTF-8 conversion (`str_to_bytes`, `bytes_to_str`):

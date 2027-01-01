@@ -14,6 +14,14 @@ The same constraints make independent edits easier to merge. Braces survive rein
 
 A UTF-8 `.mg` file contains declarations. A program run with `magic run` starts at a zero-argument `main()`. A test file can omit `main`. Use `import lib/pricing` to load `lib/pricing.mg` relative to the current file. Imports are deduplicated. A `module name { ... }` groups declarations and defines who can construct and consume its linear resources.
 
+The compiler resolves `std/*` imports from its embedded standard library. The
+modules `std/url`, `std/router`, `std/ws`, `std/uuid` and `std/datetime` use
+their final path segment as the default namespace. For example, `import std/ws`
+exposes `ws.accept_key`. Use `as` to choose another namespace. Their functions
+work on caller-supplied data without capabilities. The
+[standard library reference](docs/stdlib.md#web-and-timestamp-modules) describes
+the URL, routing, WebSocket, UUIDv7 and RFC 3339 APIs.
+
 Use braces for blocks and newlines between statements. Indentation is cosmetic. Omit semicolons. Write `} else if condition {` or `} else {` between branches. `magic fmt` writes the canonical four-space layout. Parsing and formatting both require braces.
 
 ```magic

@@ -1,10 +1,10 @@
-# Magic v0.1.0 Documentation
+# Magic v0.1.2 Documentation
 
 - [Runnable examples](../README.md#run-the-examples) cover services, verification, storage and tooling.
 - [Quickstart](../README.md#quickstart) to build Magic and run your first program.
 - [The Magic Book](book/README.md) for a chapter-by-chapter introduction.
 - [Language Tour](tour.md) for syntax and examples.
-- [Standard Library Reference](stdlib.md) for core collections, I/O, HTTP, concurrency and cancellation.
+- [Standard Library Reference](stdlib.md) for core collections, I/O, HTTP, web modules and concurrency.
 - [Verification and Sandboxing](verification.md) for Z3 proofs, fuzz tests, simulation and isolation.
 - [AST-Aware Git Merge Driver](vcs.md) for merging independent edits to Magic declarations.
 - [Wasm Host ABI](wasm-host.md) for embedding Magic modules with capability checks and resource limits.

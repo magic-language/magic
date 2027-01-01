@@ -342,7 +342,10 @@ Context-aware operations can stop while waiting and return the cancellation or d
 
 ## Embedded `std/*` Namespace Modules
 
-All flat builtins remain 100% supported. You can also import clean zero-dependency embedded virtual modules via `import std/<name> as <alias>` (or unqualified `import std/<name>`), working identically across CLI, LSP, and browser `magic_compiler.wasm`:
+The compiler resolves embedded modules on the CLI, in the LSP and in the browser
+compiler. Use `import std/<name> as <alias>` to choose a namespace. The
+[web and timestamp modules](#web-and-timestamp-modules) use the module name by
+default. The modules below also support flat imports with `import std/<name>`.
 
 - `import std/log as log` provides `log.write(level: str, event: str, fields: Map<str, str>) -> Result<i64, str>` with `io`. Valid levels are `debug`, `info`, `warn`, and `error`. Each successful call emits one flushed JSON line on stderr with `level`, `event`, and `fields`, and returns the UTF-8 byte count including the newline. An unrecognized level returns `Err("invalid log level")`.
 - `import std/fs as fs` (`needs { fs }`): `read_text`, `write_text`, `write_text_sync`, `append_text`, `read_bytes`, `write_bytes`, `rename`, `exists`, `remove`, `mkdir_all`, `list_dir`, `is_dir`, `stat_size`, `chmod`, `create_private`, `write_atomic`.
@@ -386,6 +389,23 @@ fn serve_all(srv: i64) -> Result<i64, str> needs { net, io, async } {
 - `import std/env as env` (`needs { env }`): `env.get(key) -> Option<str>`.
 - `import std/time as time` (`needs { clock }`): `time.now_ms()`, `time.clock_us()`, `time.sleep_ms(ms)`.
 - `import std/proc as proc` (`needs { exec }`): `struct Output { code: i64, stdout: str, stderr: str }`, `proc.run(...) -> Result<Output, str>`, `proc.spawn(...) -> Result<i64, str>`, `proc.kill(handle) -> bool`, `proc.wait(handle, timeout_ms, max_bytes) -> Result<Output, str>`.
+
+### Web and timestamp modules
+
+These modules work on data supplied by the caller and require no capabilities.
+
+| Import | API |
+| --- | --- |
+| `import std/url` | `parse` and `format` convert between absolute URLs and `Url` records. `percent_encode` and `percent_decode` handle URL components. `parse_query`, `parse_form` and `encode_form` use ordered `Pair` lists. `parse_cookies` reads a Cookie header, and `set_cookie` renders a `Cookie` with its `SameSite` and other attributes. `path_clean`, `safe_next`, `html_text` and `html_attr` handle path, redirect and escaping tasks. |
+| `import std/router` | `new_router`, `add` and `dispatch` register routes and match method and path. Literal segments take precedence over parameters, then trailing wildcards. `Dispatch` carries status, handler, captures and headers. `cors`, `csrf_ok`, `client_ip` and `api_error` handle CORS, origin checks, trusted proxy headers and JSON error responses. |
+| `import std/ws` | `accept_key`, `parse_handshake`, `client_handshake` and `handshake_reply` handle the RFC 6455 upgrade. `encode_text` and `encode_binary` produce wire bytes. `decode_frame` reports the frame and consumed length, or a `WsError`. Use `Assembler` for messages spread across frames. The application owns transport I/O and supplies frame masks. |
+| `import std/uuid` | `v7` takes a Unix timestamp in milliseconds and two caller-supplied random fields. `parse` and `from_bytes` validate version and variant. `to_string` and `to_bytes` emit canonical lowercase text and 16 wire bytes. `validate`, `version`, `variant`, `nil`, `same`, `compare` and `monotonic_next` provide validation, comparison and ordered generation. |
+| `import std/datetime` | `from_epoch` and `epoch_seconds` convert between whole Unix seconds and a UTC `Timestamp`. `is_leap_year` and `days_in_month` handle the Gregorian calendar. `rfc3339_seconds`, `rfc3339_utc`, `rfc3339_millis` and `rfc3339_checked` format UTC text. `rfc3339_parse` accepts optional fractional seconds and a `Z` or numeric zone, then returns whole UTC seconds. |
+
+UUIDv7 uses 48 bits for milliseconds, 12 bits for `rand_a` and 62 bits for
+`rand_b`. `uuid.nil()` returns the v7 value with all three fields set to zero.
+Datetime uses the range from the Unix epoch through the last second of year 9999.
+Use `rfc3339_checked` when formatting an unchecked count of seconds.
 
 ## C FFI (`extern "C"` & `needs { ffi }`  -  Native Host Only, Forbidden in Wasm)
 

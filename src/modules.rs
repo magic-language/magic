@@ -54,6 +54,11 @@ fn embedded_std_module(spec: &str) -> Option<(&'static str, &'static str)> {
         "env" => Some(("std/env.mg", include_str!("std/env.mg"))),
         "time" => Some(("std/time.mg", include_str!("std/time.mg"))),
         "proc" => Some(("std/proc.mg", include_str!("std/proc.mg"))),
+        "url" => Some(("std/url.mg", include_str!("std/url.mg"))),
+        "router" => Some(("std/router.mg", include_str!("std/router.mg"))),
+        "ws" => Some(("std/ws.mg", include_str!("std/ws.mg"))),
+        "uuid" => Some(("std/uuid.mg", include_str!("std/uuid.mg"))),
+        "datetime" => Some(("std/datetime.mg", include_str!("std/datetime.mg"))),
         _ => None,
     }
 }
@@ -320,7 +325,15 @@ fn visit_file(
     }
 
     let mut seen_aliases: HashSet<String> = HashSet::new();
-    for imp in &file_prog.imports {
+    for imp in &mut file_prog.imports {
+        if imp.alias.is_none() {
+            if let Some(path) = imp.path.strip_prefix("std/") {
+                let name = path.strip_suffix(".mg").unwrap_or(path);
+                if matches!(name, "url" | "router" | "ws" | "uuid" | "datetime") {
+                    imp.alias = Some(name.to_owned());
+                }
+            }
+        }
         if let Some(ref al) = imp.alias {
             if !seen_aliases.insert(al.clone()) {
                 let msg = format!(
@@ -353,7 +366,7 @@ fn visit_file(
         if imp.path == "std" || imp.path.starts_with("std/") {
             let Some((vpath, vsrc)) = embedded_std_module(&imp.path) else {
                 let detail = format!(
-                    "unknown standard library module `{}` (available: std/fs, std/http, std/json, std/crypto, std/env, std/time, std/proc)",
+                    "unknown standard library module `{}` (available: std/fs, std/http, std/json, std/log, std/crypto, std/env, std/time, std/proc, std/url, std/router, std/ws, std/uuid, std/datetime)",
                     imp.path
                 );
                 if collect_import_errors && is_root {

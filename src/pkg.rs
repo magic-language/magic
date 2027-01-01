@@ -1341,6 +1341,153 @@ fn verify_and_extract_tar_gz(archive: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_json_latest_field(src: &str) -> Option<String> {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let (key, next) = parse_json_string(bytes, i)?;
+                i = next;
+                if depth == 1 && key == "latest" {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b':' {
+                        i += 1;
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if i < bytes.len() && bytes[i] == b'"' {
+                            let (val, _) = parse_json_string(bytes, i)?;
+                            return Some(val);
+                        }
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn parse_json_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => out.push(esc as char),
+                }
+                i += 1;
+            }
+            b => {
+                out.push(b as char);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn semver_sort_key(ver: &str) -> (u64, u64, u64, String) {
+    let base = ver.split('-').next().unwrap_or(ver);
+    let mut parts = base.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    (major, minor, patch, ver.to_string())
+}
+
+fn resolve_latest_registry_version(name: &str, registry_url: &str) -> Result<String, String> {
+    let version = if let Some(local_root_str) = registry_url.strip_prefix("file://") {
+        let local_root = PathBuf::from(local_root_str);
+        if !local_root.is_dir() {
+            return Err(format!(
+                "local registry directory does not exist: {}",
+                local_root.display()
+            ));
+        }
+        let canon_reg = fs::canonicalize(&local_root)
+            .map_err(|e| format!("cannot canonicalize {}: {e}", local_root.display()))?;
+        let json_path = canon_reg.join("index").join(format!("{name}.json"));
+        if json_path.is_file() {
+            let src = fs::read_to_string(&json_path)
+                .map_err(|e| format!("cannot read {}: {e}", json_path.display()))?;
+            parse_json_latest_field(&src).ok_or_else(|| {
+                format!(
+                    "registry metadata {} is missing a string `latest` version",
+                    json_path.display()
+                )
+            })?
+        } else {
+            let dir_path = canon_reg.join("index").join(name);
+            if !dir_path.is_dir() {
+                return Err(format!(
+                    "package `{name}` not found in registry index at {}",
+                    canon_reg.join("index").display()
+                ));
+            }
+            let mut versions = Vec::new();
+            let entries = fs::read_dir(&dir_path)
+                .map_err(|e| format!("cannot read {}: {e}", dir_path.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("directory error: {e}"))?;
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("toml") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        versions.push(stem.to_string());
+                    }
+                }
+            }
+            versions.sort_by_key(|v| semver_sort_key(v));
+            versions.pop().ok_or_else(|| {
+                format!("package `{name}` has no published versions in {}", dir_path.display())
+            })?
+        }
+    } else if registry_url.starts_with("https://") || registry_url.starts_with("http://") {
+        let meta_url = format!("{registry_url}/index/{name}.json");
+        let meta_src = run_cmd_capture("curl", &["-fsSL", &meta_url]).map_err(|e| {
+            format!("cannot resolve latest version for `{name}` from {meta_url}: {e}")
+        })?;
+        parse_json_latest_field(&meta_src).ok_or_else(|| {
+            format!("registry metadata from {meta_url} is missing a string `latest` version")
+        })?
+    } else {
+        return Err(format!(
+            "unsupported registry URL `{registry_url}` (expected `https://`, `http://`, or `file://`)"
+        ));
+    };
+    if version.is_empty() || version.contains('/') || version.contains("..") || version.contains('\\') {
+        return Err(format!("invalid resolved package version `{version}`"));
+    }
+    Ok(version)
+}
+
 fn fetch_registry_dep(name: &str, version: &str, registry_url: &str) -> Result<(PathBuf, String), String> {
     if version.is_empty() || version.contains('/') || version.contains("..") || version.contains('\\') {
         return Err(format!("invalid package version `{version}`"));
@@ -1586,11 +1733,20 @@ fn lock_entry_for_existing_dep(
 pub fn run_add(rest: &[String]) {
     if rest.is_empty() || rest[0].starts_with('-') {
         eprintln!(
-            "usage:\n  magic add <name> --path <dir>\n  magic add <name> --git <url> [--rev <ref>]\n  magic add <name> --version <ver> [--registry <url>]"
+            "usage:\n  magic add <name>[@<ver>] [--version <ver>] [--registry <url>]\n  magic add <name> --path <dir>\n  magic add <name> --git <url> [--rev <ref>]"
         );
         process::exit(2);
     }
-    let name = rest[0].clone();
+    let (name, at_version) = match rest[0].split_once('@') {
+        Some((pkg_name, ver)) => {
+            if ver.is_empty() {
+                eprintln!("magic add error: empty version after `@` in `{}`", rest[0]);
+                process::exit(2);
+            }
+            (pkg_name.to_string(), Some(ver.to_string()))
+        }
+        None => (rest[0].clone(), None),
+    };
     if let Err(e) = validate_pkg_name(&name) {
         eprintln!("magic add error: {e}");
         process::exit(2);
@@ -1599,7 +1755,8 @@ pub fn run_add(rest: &[String]) {
     let mut path_opt: Option<String> = None;
     let mut git_opt: Option<String> = None;
     let mut rev_opt: Option<String> = None;
-    let mut version_opt: Option<String> = None;
+    let mut version_opt: Option<String> = at_version;
+    let mut has_at_version = version_opt.is_some();
     let mut registry_opt: Option<String> = None;
 
     let mut i = 1usize;
@@ -1618,6 +1775,11 @@ pub fn run_add(rest: &[String]) {
                 i += 2;
             }
             "--version" if i + 1 < rest.len() => {
+                if has_at_version {
+                    eprintln!("magic add error: specify version with either `<name>@<ver>` or `--version`, not both");
+                    process::exit(2);
+                }
+                has_at_version = true;
                 version_opt = Some(rest[i + 1].clone());
                 i += 2;
             }
@@ -1632,18 +1794,15 @@ pub fn run_add(rest: &[String]) {
         }
     }
 
+    let is_registry_explicit = version_opt.is_some() || registry_opt.is_some();
     let source_count =
-        usize::from(path_opt.is_some()) + usize::from(git_opt.is_some()) + usize::from(version_opt.is_some());
-    if source_count != 1 {
-        eprintln!("magic add error: specify exactly one of `--path`, `--git`, or `--version`");
+        usize::from(path_opt.is_some()) + usize::from(git_opt.is_some()) + usize::from(is_registry_explicit);
+    if source_count > 1 {
+        eprintln!("magic add error: specify at most one source (`--path`, `--git`, or registry options)");
         process::exit(2);
     }
     if rev_opt.is_some() && git_opt.is_none() {
         eprintln!("magic add error: `--rev` can only be used with `--git`");
-        process::exit(2);
-    }
-    if registry_opt.is_some() && version_opt.is_none() {
-        eprintln!("magic add error: `--registry` requires `--version`");
         process::exit(2);
     }
 
@@ -1720,8 +1879,17 @@ pub fn run_add(rest: &[String]) {
             summary,
         )
     } else {
-        let version = version_opt.unwrap_or_default();
         let reg_url = resolved_registry_url(registry_opt.as_deref());
+        let version = match version_opt {
+            Some(v) => v,
+            None => match resolve_latest_registry_version(&name, &reg_url) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("magic add error: {e}");
+                    process::exit(1);
+                }
+            },
+        };
         let (_, sha256) = match fetch_registry_dep(&name, &version, &reg_url) {
             Ok(v) => v,
             Err(e) => {
