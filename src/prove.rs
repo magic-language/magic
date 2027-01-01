@@ -4,6 +4,8 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::rc::Rc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -4144,9 +4146,8 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
     let funcs: HashMap<&str, &FuncDef> = all_funcs.iter().map(|(n, f)| (n.as_str(), *f)).collect();
     let mut results = Vec::new();
     let cache = if use_cache { load_cache() } else { HashMap::new() };
-    let mut new_proofs = Vec::new();
     let mut callers: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut session: Option<Z3Session> = None;
+    let mut pending: Vec<PendingProof> = Vec::new();
 
     for (fname, f) in &all_funcs {
         if f.extern_c.is_some() {
@@ -4382,99 +4383,37 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             continue;
         }
 
-        if session.is_none() {
-            match Z3Session::start() {
-                Ok(s) => session = Some(s),
-                Err(e) => {
-                    results.push(ProofResult {
-                        func: fname.clone(),
-                        obligations: ctx.obligations.len(),
-                        passed: false,
-                        cached: false,
-                        failure_reason: Some(e),
-                        counterexample: Vec::new(),
-                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    });
-                    continue;
-                }
-            }
-        }
-
-        let sess = session.as_mut().unwrap();
-        let mut failed_reason = None;
-        let mut counterexample = Vec::new();
-        let mut setup_ok = true;
-        let mut session_broken = false;
-
-        if let Err(e) = sess.send("(push 1)\n") {
-            failed_reason = Some(e);
-            setup_ok = false;
-            session_broken = true;
-        }
-        if setup_ok {
-            for line in ctx.decls.iter().chain(ctx.bounds.iter()).chain(req_asserts.iter()) {
-                if let Err(e) = sess.send(line).and_then(|_| sess.send("\n")) {
-                    failed_reason = Some(e);
-                    setup_ok = false;
-                    session_broken = true;
-                    break;
-                }
-            }
-        }
-
-        if setup_ok {
-            for (desc, formula) in &ctx.obligations {
-                match sess.check_obligation(formula, &ctx.watched) {
-                    Ok((status, _model)) if status == "unsat" => {}
-                    Ok((status, model)) if status == "unknown" => {
-                        failed_reason = Some(format!(
-                            "{desc} (z3: unknown — timed out after {}ms or undecidable quantifier; simplify invariants or raise MAGIC_Z3_TIMEOUT_MS)",
-                            sess.timeout_ms
-                        ));
-                        counterexample = model;
-                        session_broken = true;
-                        break;
-                    }
-                    Ok((status, model)) => {
-                        failed_reason = Some(format!("{desc} (z3: {status})"));
-                        counterexample = model;
-                        session_broken = true;
-                        break;
-                    }
-                    Err(e) => {
-                        failed_reason = Some(e);
-                        session_broken = true;
-                        break;
-                    }
-                }
-            }
-            if !session_broken && sess.send("(pop 1)\n").is_err() {
-                session_broken = true;
-            }
-        }
-        if session_broken {
-            sess.broken = true;
-        }
-        if session_broken {
-            session = None;
-        }
-
-        let passed = failed_reason.is_none();
-        if passed && use_cache {
-            new_proofs.push((results.len(), proof_hash));
-        }
-
+        pending.push(PendingProof {
+            index: results.len(),
+            sess: checkout_session(),
+            decls: ctx.decls,
+            bounds: ctx.bounds,
+            req_asserts,
+            watched: ctx.watched,
+            obligations: ctx.obligations,
+            hash: proof_hash,
+        });
         results.push(ProofResult {
             func: fname.clone(),
-            obligations: ctx.obligations.len(),
-            passed,
+            obligations: 0,
+            passed: false,
             cached: false,
-            failure_reason: failed_reason,
-            counterexample,
+            failure_reason: None,
+            counterexample: Vec::new(),
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         });
     }
 
+    let pending_meta: Vec<(usize, u64)> = pending.iter().map(|item| (item.index, item.hash)).collect();
+    run_pending_jobs(&mut results, pending);
+    let mut new_proofs: Vec<(usize, u64)> = Vec::new();
+    if use_cache {
+        for (index, hash) in &pending_meta {
+            if results[*index].passed && !new_proofs.iter().any(|(seen, _)| seen == index) {
+                new_proofs.push((*index, *hash));
+            }
+        }
+    }
     let mut failed: Vec<_> = results.iter().filter(|p| !p.passed).map(|p| p.func.clone()).collect();
     while let Some(callee) = failed.pop() {
         let Some(dependents) = callers.remove(&callee) else { continue };
@@ -4493,6 +4432,219 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
         append_proofs(new_proofs.into_iter().map(|(index, hash)| (hash, results[index].obligations)));
     }
     results
+}
+
+struct PendingProof {
+    index: usize,
+    sess: Option<Z3Session>,
+    decls: Vec<String>,
+    bounds: Vec<String>,
+    req_asserts: Vec<String>,
+    watched: Vec<(String, WatchSort)>,
+    obligations: Vec<(String, String)>,
+    hash: u64,
+}
+
+fn prove_jobs(work: usize) -> usize {
+    let available = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let default = available.clamp(1, 256);
+    let requested = match std::env::var("MAGIC_PROVE_JOBS") {
+        Ok(value) => value.trim().parse::<usize>().ok().filter(|&n| (1..=256).contains(&n)).unwrap_or(default),
+        Err(_) => default,
+    };
+    requested.min(work.max(1))
+}
+
+fn run_pending_jobs(results: &mut [ProofResult], pending: Vec<PendingProof>) {
+    let jobs = prove_jobs(pending.len());
+    if jobs == 1 {
+        for mut item in pending {
+            let session = item.sess.take();
+            let outcome = run_pending_item(&item, session);
+            apply_job_outcome(&mut results[item.index], outcome);
+        }
+        return;
+    }
+    let items: Vec<Mutex<PendingProof>> = pending.into_iter().map(Mutex::new).collect();
+    let count = items.len();
+    let workers: Vec<Mutex<Option<Z3Session>>> = (0..jobs).map(|_| Mutex::new(None)).collect();
+    for (slot, item) in workers.iter().zip(items.iter()) {
+        *slot.lock().unwrap() = item.lock().unwrap().sess.take();
+    }
+    let next = AtomicUsize::new(0);
+    let outcomes: Vec<Mutex<Option<PendingOutcome>>> = (0..count).map(|_| Mutex::new(None)).collect();
+    thread::scope(|scope| {
+        for slot in &workers {
+            let items = &items;
+            let next = &next;
+            let outcomes = &outcomes;
+            let handle = thread::Builder::new().spawn_scoped(scope, move || {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= count {
+                        return;
+                    }
+                    let session = slot.lock().unwrap().take();
+                    let item = items[idx].lock().unwrap();
+                    let mut outcome = run_pending_item(&item, session);
+                    drop(item);
+                    *slot.lock().unwrap() = outcome.keep_session.take();
+                    *outcomes[idx].lock().unwrap() = Some(outcome);
+                }
+            });
+            if let Err(e) = handle {
+                for idx in 0..count {
+                    let mut slot = outcomes[idx].lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(PendingOutcome {
+                            obligations: items[idx].lock().unwrap().obligations.len(),
+                            passed: false,
+                            cached: false,
+                            failure_reason: Some(format!("cannot start proof worker thread ({e})")),
+                            counterexample: Vec::new(),
+                            keep_session: None,
+                        });
+                    }
+                }
+                break;
+            }
+        }
+    });
+    for slot in &workers {
+        if let Some(session) = slot.lock().unwrap().take() {
+            SESSION_POOL.with(|pool| pool.borrow_mut().push(session));
+        }
+    }
+    for idx in 0..count {
+        let index = items[idx].lock().unwrap().index;
+        let obligations = items[idx].lock().unwrap().obligations.len();
+        let outcome = outcomes[idx].lock().unwrap().take();
+        match outcome {
+            Some(outcome) => apply_job_outcome(&mut results[index], outcome),
+            None => {
+                results[index].obligations = obligations;
+                results[index].passed = false;
+                results[index].cached = false;
+                results[index].failure_reason = Some("proof worker did not run".into());
+                results[index].counterexample = Vec::new();
+            }
+        }
+    }
+}
+
+struct PendingOutcome {
+    obligations: usize,
+    passed: bool,
+    cached: bool,
+    failure_reason: Option<String>,
+    counterexample: Vec<(String, String)>,
+    keep_session: Option<Z3Session>,
+}
+
+fn apply_job_outcome(result: &mut ProofResult, outcome: PendingOutcome) {
+    result.obligations = outcome.obligations;
+    result.passed = outcome.passed;
+    result.cached = outcome.cached;
+    result.failure_reason = outcome.failure_reason;
+    result.counterexample = outcome.counterexample;
+    if let Some(session) = outcome.keep_session {
+        SESSION_POOL.with(|pool| pool.borrow_mut().push(session));
+    }
+}
+
+fn run_pending_item(item: &PendingProof, session: Option<Z3Session>) -> PendingOutcome {
+    let mut failed_reason = None;
+    let mut counterexample = Vec::new();
+    let mut setup_ok = true;
+    let mut session_broken = false;
+
+    let mut session = session.or_else(checkout_session);
+    if session.is_none() {
+        match Z3Session::start() {
+            Ok(s) => session = Some(s),
+            Err(e) => {
+                return PendingOutcome {
+                    obligations: item.obligations.len(),
+                    passed: false,
+                    cached: false,
+                    failure_reason: Some(e),
+                    counterexample: Vec::new(),
+                    keep_session: None,
+                };
+            }
+        }
+    }
+
+    let sess = session.as_mut().unwrap();
+    if let Err(e) = sess.send("(push 1)\n") {
+        failed_reason = Some(e);
+        setup_ok = false;
+        session_broken = true;
+    }
+    if setup_ok {
+        for line in item.decls.iter().chain(item.bounds.iter()).chain(item.req_asserts.iter()) {
+            if let Err(e) = sess.send(line).and_then(|_| sess.send("\n")) {
+                failed_reason = Some(e);
+                setup_ok = false;
+                session_broken = true;
+                break;
+            }
+        }
+    }
+
+    if setup_ok {
+        for (desc, formula) in &item.obligations {
+            match sess.check_obligation(formula, &item.watched) {
+                Ok((status, _model)) if status == "unsat" => {}
+                Ok((status, model)) if status == "unknown" => {
+                    failed_reason = Some(format!(
+                        "{desc} (z3: unknown — timed out after {}ms or undecidable quantifier; simplify invariants or raise MAGIC_Z3_TIMEOUT_MS)",
+                        sess.timeout_ms
+                    ));
+                    counterexample = model;
+                    session_broken = true;
+                    break;
+                }
+                Ok((status, model)) => {
+                    failed_reason = Some(format!("{desc} (z3: {status})"));
+                    counterexample = model;
+                    session_broken = true;
+                    break;
+                }
+                Err(e) => {
+                    failed_reason = Some(e);
+                    session_broken = true;
+                    break;
+                }
+            }
+        }
+        if !session_broken && sess.send("(pop 1)\n").is_err() {
+            session_broken = true;
+        }
+    }
+    if session_broken {
+        sess.broken = true;
+    }
+    if session_broken {
+        session = None;
+    }
+
+    PendingOutcome {
+        obligations: item.obligations.len(),
+        passed: failed_reason.is_none(),
+        cached: false,
+        failure_reason: failed_reason,
+        counterexample,
+        keep_session: session,
+    }
+}
+
+thread_local! {
+    static SESSION_POOL: std::cell::RefCell<Vec<Z3Session>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn checkout_session() -> Option<Z3Session> {
+    SESSION_POOL.with(|pool| pool.borrow_mut().pop())
 }
 
 #[cfg(test)]
