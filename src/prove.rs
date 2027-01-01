@@ -148,6 +148,39 @@ fn wrap_arith_smt(op: &str, lhs: &str, rhs: &str, kind: IntKind) -> String {
     }
 }
 
+fn narrow_to_kind_smt(expr: &str, kind: IntKind) -> String {
+    let w = kind.bit_width();
+    let full: u128 = 1u128 << w;
+    if kind.is_signed() {
+        let half: u128 = 1u128 << (w - 1);
+        format!("(let ((__nw (mod {expr} {full}))) (ite (>= __nw {half}) (- __nw {full}) __nw))")
+    } else {
+        format!("(mod {expr} {full})")
+    }
+}
+
+fn shifted_array_data_smt(data: &SymArrayData, lo: &str, qid: usize) -> SymArrayData {
+    let q = format!("$sl_{qid}");
+    match data {
+        SymArrayData::Int(d, k) => {
+            SymArrayData::Int(format!("(lambda (({q} Int)) (select {d} (+ {q} {lo})))"), *k)
+        }
+        SymArrayData::Bool(d) => {
+            SymArrayData::Bool(format!("(lambda (({q} Int)) (select {d} (+ {q} {lo})))"))
+        }
+        SymArrayData::Struct(name, fields) => {
+            let mut out = HashMap::new();
+            for (k, fd) in fields {
+                out.insert(k.clone(), shifted_array_data_smt(fd, lo, qid));
+            }
+            SymArrayData::Struct(name.clone(), out)
+        }
+        SymArrayData::Tuple(elems) => SymArrayData::Tuple(
+            elems.iter().map(|e| shifted_array_data_smt(e, lo, qid)).collect(),
+        ),
+    }
+}
+
 const FLOAT_PROOF_ERROR: &str = "unsupported floating-point proof (the verifier does not model IEEE 754 semantics)";
 
 #[derive(Debug, Clone)]
@@ -2857,9 +2890,14 @@ fn eval_expr(
                     ctx.check_captured_unmutated(mark, &captured, "push argument")?;
                     check_mut_arg_aliasing_resolved(&root, &steps, env, expr.line)?;
                     ctx.record_array_mutations(&captured);
+                    if record_overflow {
+                        ctx.obligations.push((
+                            format!("slice length bound check at line {}: {}", expr.line, expr.fmt_clean()),
+                            format!("(=> {path_cond} (< {len} {}))", smt_int(i64::MAX as i128)),
+                        ));
+                    }
                     let new_data = data.store(&len, &v)?;
                     let new_len = format!("(+ {len} 1)");
-                    *path_cond = conjoin(path_cond, &format!("(< {len} {})", smt_int(i64::MAX as i128)));
                     let updated = SymVal::Array { data: new_data, len: new_len, elem_ty, origins };
                     write_resolved_lval(&root, &steps, base.line, updated, env, ctx, path_cond, record_overflow, false)?;
                     return Ok(SymVal::Int("0".into(), IntKind::I64));
@@ -2930,20 +2968,12 @@ fn eval_expr(
             }
             if let Some(target_kind) = IntKind::from_name(name) {
                 let a = eval_expr(&args[0].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
+                let source_kind = a.int_kind();
                 let sa = a.as_scalar()?.to_string();
-                if record_overflow && a.int_kind() != target_kind {
-                    let (lo, hi) = target_kind.bounds();
-                    let check = format!(
-                        "(=> {path_cond} (and (>= {sa} {}) (<= {sa} {})))",
-                        smt_int(lo),
-                        smt_int(hi)
-                    );
-                    ctx.obligations.push((
-                        format!("{} conversion range check at line {}: {}", target_kind.label(), expr.line, expr.fmt_clean()),
-                        check,
-                    ));
+                if source_kind == target_kind {
+                    return Ok(SymVal::Int(sa, target_kind));
                 }
-                return Ok(SymVal::Int(sa, target_kind));
+                return Ok(SymVal::Int(narrow_to_kind_smt(&sa, target_kind), target_kind));
             }
             if matches!(name.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul") {
                 let a = eval_expr(&args[0].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
@@ -3027,7 +3057,43 @@ fn eval_expr(
             }
             Err(format!("unsupported call `{name}` in proof"))
         }
-        ExprKind::Slice(_, _, _) | ExprKind::MapLit(_) | ExprKind::Lambda(_, _) => {
+        ExprKind::Slice(base, start, end) => {
+            if matches!(ctx.type_info.expr_type(base.id), Type::Str) {
+                return Err("slice range, map, or lambda expressions are not symbolically proved yet".into());
+            }
+            let b = eval_expr(base, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
+            let lo_v = match start {
+                Some(s) => eval_expr(s, env, old_env, ctx, path_cond, in_spec, record_overflow)?,
+                None => SymVal::Int("0".into(), IntKind::I64),
+            };
+            let hi_v = match end {
+                Some(e) => eval_expr(e, env, old_env, ctx, path_cond, in_spec, record_overflow)?,
+                None => match &b {
+                    SymVal::Array { len, .. } => SymVal::Int(len.clone(), IntKind::I64),
+                    _ => SymVal::Int("0".into(), IntKind::I64),
+                },
+            };
+            let lo = lo_v.as_scalar()?.to_string();
+            let hi = hi_v.as_scalar()?.to_string();
+            let SymVal::Array { data, len, elem_ty, origins } = b else {
+                return Err(format!("slice range on unsupported value at line {}", expr.line));
+            };
+            if record_overflow {
+                ctx.obligations.push((
+                    format!("slice bounds check at line {}: {}", expr.line, expr.fmt_clean()),
+                    format!("(=> {path_cond} (and (>= {lo} 0) (<= {lo} {hi}) (<= {hi} {len})))"),
+                ));
+            }
+            let qid = ctx.next_id();
+            let shifted = shifted_array_data_smt(&data, &lo, qid);
+            Ok(SymVal::Array {
+                data: shifted,
+                len: format!("(- {hi} {lo})"),
+                elem_ty,
+                origins,
+            })
+        }
+        ExprKind::MapLit(_) | ExprKind::Lambda(_, _) => {
             Err("slice range, map, or lambda expressions are not symbolically proved yet".into())
         }
         ExprKind::Lock { .. } => {
@@ -4095,6 +4161,7 @@ fn fnv1a_hash(parts: &[&[String]], obligations: &[(String, String)]) -> u64 {
         *h = h.wrapping_mul(0x100000001b3);
     };
     mix(&mut h, env!("CARGO_PKG_VERSION"));
+    mix(&mut h, "v041-slice1-int-slice-push");
     for group in parts {
         for item in *group {
             mix(&mut h, item);
@@ -5564,7 +5631,7 @@ fn forall_stops_at_first_false() -> u8 {
     fn push_preserves_i64_len_bound() {
         let proofs = prove_src(r#"
 fn push_nonneg(mut xs: [i64], v: i64) {
-    requires v >= 0
+    requires xs.len() < 100 and v >= 0
     requires forall k in 0..xs.len() { xs[k] >= 0 }
     ensures xs.len() == old(xs.len()) + 1
     ensures xs[old(xs.len())] == v
@@ -5573,13 +5640,24 @@ fn push_nonneg(mut xs: [i64], v: i64) {
 }
 
 fn push_len_stays_in_i64(mut xs: [i64]) -> i64 {
+    requires xs.len() < 100
     ensures result == xs.len()
     xs.push(1)
     return xs.len() + 0
 }
+
+fn push_at_max_len(mut xs: [i64]) -> i64 {
+    requires xs.len() == 9223372036854775807
+    ensures true
+    xs.push(1)
+    return xs.len()
+}
 "#);
         assert!(passed(&proofs, "push_nonneg"), "{proofs:?}");
         assert!(passed(&proofs, "push_len_stays_in_i64"), "{proofs:?}");
+        let maxed = proofs.iter().find(|p| p.func == "push_at_max_len").unwrap();
+        assert!(!maxed.passed, "{maxed:?}");
+        assert!(maxed.failure_reason.as_deref().unwrap_or_default().contains("length"), "{maxed:?}");
     }
 
     #[test]
