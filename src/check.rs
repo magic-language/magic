@@ -4023,7 +4023,12 @@ fn check_block_inner(
                 } else if lhs_ty != Type::Unknown {
                     let ok = lhs_ty.is_numeric() && (rty.is_numeric() || rty == Type::Unknown) && lhs_ty.matches(&rty);
                     if !ok {
-                        err(diags, "type_mismatch", stmt.line, ctx.func, format!("compound assignment expects matching numeric types, got {} and {}", lhs_ty.display(), rty.display()));
+                        let msg = if lhs_ty.is_simd() || rty.is_simd() {
+                            format!("compound assignment is not supported for SIMD type {}", lhs_ty.display())
+                        } else {
+                            format!("compound assignment expects matching numeric types, got {} and {}", lhs_ty.display(), rty.display())
+                        };
+                        err(diags, "type_mismatch", stmt.line, ctx.func, msg);
                     }
                 }
             }

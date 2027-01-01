@@ -513,6 +513,7 @@ fn encode_value(
     ty: &Type,
     structs: &HashMap<String, Vec<VmJsonField>>,
     enums: &HashMap<String, (usize, Vec<String>)>,
+    arena: &mut super::Arena,
     out: &mut String,
     depth: usize,
 ) -> Result<(), RuntimeTrap> {
@@ -577,20 +578,28 @@ fn encode_value(
         }
         Type::Option(inner) => match val {
             Val::None => out.push_str("null"),
-            Val::Some(v) => encode_value(v, inner, structs, enums, out, depth + 1)?,
+            Val::Some(v) => encode_value(v, inner, structs, enums, arena, out, depth + 1)?,
             _ => return Err(RuntimeTrap::error("expected Option")),
         },
         Type::List(inner) => {
-            let Val::List(items) = val else {
-                return Err(RuntimeTrap::error("expected list"));
+            let elems = match val {
+                Val::List(items) => items.lock().unwrap().clone(),
+                Val::ArenaList(list) => {
+                    let len = list.len(arena);
+                    let mut values = Vec::with_capacity(len);
+                    for i in 0..len {
+                        values.push(arena.list_get(list, i as i64)?);
+                    }
+                    values
+                }
+                _ => return Err(RuntimeTrap::error("expected list")),
             };
-            let elems = items.lock().unwrap().clone();
             out.push('[');
             for (i, item) in elems.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                encode_value(item, inner, structs, enums, out, depth + 1)?;
+                encode_value(item, inner, structs, enums, arena, out, depth + 1)?;
             }
             out.push(']');
         }
@@ -614,7 +623,7 @@ fn encode_value(
                 };
                 push_escaped_str(ks, out);
                 out.push(':');
-                encode_value(v, vty, structs, enums, out, depth + 1)?;
+                encode_value(v, vty, structs, enums, arena, out, depth + 1)?;
             }
             out.push('}');
         }
@@ -636,7 +645,7 @@ fn encode_value(
                     .values
                     .get(i)
                     .ok_or_else(|| RuntimeTrap::error("missing struct field"))?;
-                encode_value(fval, &fdef.ty, structs, enums, out, depth + 1)?;
+                encode_value(fval, &fdef.ty, structs, enums, arena, out, depth + 1)?;
             }
             out.push('}');
         }
@@ -653,7 +662,7 @@ pub(super) fn encode(
     rt: &mut RuntimeCtx,
 ) -> Result<Val, RuntimeTrap> {
     let mut out = String::new();
-    encode_value(val, ty, structs, enums, &mut out, 0)?;
+    encode_value(val, ty, structs, enums, &mut rt.arena, &mut out, 0)?;
     rt.charge_heap(out.len())?;
     Ok(Val::Str(out.into()))
 }

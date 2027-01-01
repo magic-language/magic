@@ -2178,6 +2178,16 @@ impl<'a> FuncEmitter<'a> {
                 emit_i32_const(&mut self.code, 0);
                 self.code.push(0x0b);
             }
+            Type::Simd(kind) => {
+                let lane = kind.lane();
+                let lane_size = lane.elem_byte_size() as u32;
+                for i in 0..kind.lanes() as u32 {
+                    self.emit_field_eq(&lane, a, b, i * lane_size);
+                    if i > 0 {
+                        self.code.push(0x71);
+                    }
+                }
+            }
             _ => unreachable!(),
         }
     }

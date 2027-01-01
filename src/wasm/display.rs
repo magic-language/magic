@@ -440,6 +440,18 @@ pub(super) fn build(
             w.runtime.call(&mut w.code, "append_unsigned");
             w.text(")");
         }
+        Type::Simd(kind) => {
+            let lane = kind.lane();
+            let lane_size = lane.elem_byte_size() as u32;
+            w.text("[");
+            for i in 0..kind.lanes() as u32 {
+                if i > 0 {
+                    w.text(", ");
+                }
+                w.field(&lane, VALUE, i * lane_size);
+            }
+            w.text("]");
+        }
         Type::ArenaRef(inner) => {
             if let Type::Struct(name) = inner.as_ref() {
                 w.text("(");

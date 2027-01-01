@@ -245,7 +245,7 @@ pub struct GreenTask {
     pub frames: Vec<TaskFrame>,
     pub allow_io: bool,
     pub scope: Arc<ScopeState>,
-    pub local: Option<Arc<Mutex<vm::TaskState>>>,
+    pub state: Arc<Mutex<vm::TaskState>>,
     pub recv_deadline: Option<Instant>,
     pub chan_transfer: Option<ContextTransfer>,
     pub scopes: Vec<Arc<ScopeState>>,
@@ -868,7 +868,7 @@ impl Scheduler {
             frames: vec![TaskFrame { fi, locals, stack: Vec::with_capacity(16), ip: 0 }],
             allow_io,
             scope: Arc::clone(scope),
-            local: self.is_local().then(|| Arc::new(Mutex::new(vm::TaskState::default()))),
+            state: Arc::new(Mutex::new(vm::TaskState::default())),
             recv_deadline: None,
             chan_transfer: None,
             scopes: Vec::new(),
@@ -966,7 +966,13 @@ fn worker_loop(wid: usize, module: Arc<BytecodeModule>, sched: Arc<Scheduler>) {
                 sched.finish_task(&task.scope, None);
                 continue;
             }
-            match vm::step_task(&module, task, &mut rt, 256) {
+            let task_state = Arc::clone(&task.state);
+            let mut state = task_state.lock().unwrap();
+            rt.swap_task_arena(&mut state);
+            let outcome = vm::step_task(&module, task, &mut rt, 256);
+            rt.swap_task_arena(&mut state);
+            drop(state);
+            match outcome {
                 StepOutcome::Done(scope) => {
                     sched.finish_task(&scope, rt.trap.take());
                 }

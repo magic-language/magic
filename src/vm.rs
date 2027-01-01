@@ -413,10 +413,31 @@ impl Val {
             Val::F64(n) => text.push_str(&n.to_string()),
             Val::SimdU8x16(x) => text.push_str(&format!("{x:?}")),
             Val::SimdI64x4(x) => text.push_str(&format!("{x:?}")),
-            Val::SimdF32x4(x) => text.push_str(&format!("{x:?}")),
-            Val::SimdF64x2(x) => text.push_str(&format!("{x:?}")),
+            Val::SimdF32x4(x) => {
+                text.push('[');
+                for (i, v) in x.iter().enumerate() {
+                    if i > 0 { text.push_str(", "); }
+                    text.push_str(&v.to_string());
+                }
+                text.push(']');
+            }
+            Val::SimdF64x2(x) => {
+                text.push('[');
+                for (i, v) in x.iter().enumerate() {
+                    if i > 0 { text.push_str(", "); }
+                    text.push_str(&v.to_string());
+                }
+                text.push(']');
+            }
             Val::Mask(_, bits) => text.push_str(&format!("{bits}")),
-            Val::ArenaRef(_) => text.push_str("<arena ref>"),
+            Val::ArenaRef(handle) => {
+                if let (Some(a), Some(layout)) = (arena.as_deref_mut(), m.arena_layouts.get(handle.layout_id())) {
+                    let v = a.read_object(*handle, layout)?;
+                    v.write_value(m, Some(a), text, limit, depth + 1)?;
+                } else {
+                    text.push_str("<arena ref>");
+                }
+            }
             Val::ArenaList(list) => {
                 if let Some(a) = arena.as_deref_mut() {
                     let len = list.len(a);
@@ -911,6 +932,12 @@ impl RuntimeCtx {
         result.map_err(|_| RuntimeTrap::ArenaOom(format!("cannot grow string by {growth} bytes")))
     }
 
+    pub(crate) fn swap_task_arena(&mut self, task: &mut TaskState) {
+        std::mem::swap(&mut self.arena.pos, &mut task.pos);
+        std::mem::swap(&mut self.arena.marks, &mut task.marks);
+        std::mem::swap(&mut self.arena.slab, &mut task.slab);
+    }
+
     fn switch_task(&mut self, task: &mut TaskState) {
         let used = self.arena.pos + self.arena.heap_bytes;
         std::mem::swap(&mut self.scopes, &mut task.scopes);
@@ -924,9 +951,7 @@ impl RuntimeCtx {
         let Some(task) = sched.next_local() else {
             return Err(RuntimeTrap::error("channel deadlock: no runnable tasks"));
         };
-        let Some(local) = task.local.clone() else {
-            return Err(RuntimeTrap::error("missing isolate task state"));
-        };
+        let local = Arc::clone(&task.state);
         let mut state = local.lock().unwrap();
         let bytes = task_bytes(task.frames[0].locals.len());
         self.switch_task(&mut state);
@@ -1091,7 +1116,7 @@ pub enum Op {
     Range(bool),
     BytesFromStr,
     Simd(simd::SimdOp),
-    ArenaObject(Arc<lexical_arena::Layout>, Option<usize>),
+    ArenaObject(u32, Option<usize>),
     ArenaList(Arc<lexical_arena::Layout>),
     GetArenaField(Arc<lexical_arena::Layout>, usize),
     ArenaEnter,
@@ -2015,6 +2040,7 @@ pub struct BytecodeModule {
     pub enum_variants: Vec<Vec<String>>,
     pub json_structs: HashMap<String, Vec<VmJsonField>>,
     pub json_enums: HashMap<String, (usize, Vec<String>)>,
+    arena_layouts: Vec<Arc<lexical_arena::Layout>>,
 }
 
 impl BytecodeModule {
@@ -2092,6 +2118,7 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
     let mut chunks = Vec::new();
     let mut scalar_chunks = Vec::with_capacity(mir.funcs.len());
     let mut extra_chunks = Vec::new();
+    let mut arena_layouts = Vec::new();
     let base_count = mir.funcs.len() + mir.tests.len() + mir.fuzzes.len();
 
     for f in &mir.funcs {
@@ -2101,6 +2128,7 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
             next_local: f.locals.len(),
             code: Vec::new(),
             extra_chunks: &mut extra_chunks,
+            arena_layouts: &mut arena_layouts,
             base_count,
             loop_stack: Vec::new(),
         };
@@ -2137,6 +2165,7 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
             next_local: t.locals.len(),
             code: Vec::new(),
             extra_chunks: &mut extra_chunks,
+            arena_layouts: &mut arena_layouts,
             base_count,
             loop_stack: Vec::new(),
         };
@@ -2170,6 +2199,7 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
             next_local: fz.locals.len(),
             code: Vec::new(),
             extra_chunks: &mut extra_chunks,
+            arena_layouts: &mut arena_layouts,
             base_count,
             loop_stack: Vec::new(),
         };
@@ -2215,6 +2245,7 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
         enum_variants,
         json_structs,
         json_enums,
+        arena_layouts,
     }
 }
 
@@ -2233,6 +2264,7 @@ struct MirCompiler<'a> {
     next_local: usize,
     code: Vec<Op>,
     extra_chunks: &'a mut Vec<Chunk>,
+    arena_layouts: &'a mut Vec<Arc<lexical_arena::Layout>>,
     base_count: usize,
     loop_stack: Vec<LoopPatch>,
 }
@@ -2769,6 +2801,7 @@ impl<'a> MirCompiler<'a> {
                     next_local: locals.len(),
                     code: Vec::new(),
                     extra_chunks: self.extra_chunks,
+                    arena_layouts: self.arena_layouts,
                     base_count: self.base_count,
                     loop_stack: Vec::new(),
                 };
@@ -2835,14 +2868,16 @@ impl<'a> MirCompiler<'a> {
                 }
                 if name == "arena_object" {
                     let layout = Arc::new(lexical_arena::Layout::new(&args[0].ty, self.mir));
+                    let layout_id = self.arena_layouts.len() as u32;
+                    self.arena_layouts.push(layout);
                     if let MirExprKind::Construct { fields, .. } = &args[0].kind {
                         for field in fields {
                             self.compile_expr(field);
                         }
-                        self.code.push(Op::ArenaObject(layout, Some(fields.len())));
+                        self.code.push(Op::ArenaObject(layout_id, Some(fields.len())));
                     } else {
                         self.compile_expr(&args[0]);
-                        self.code.push(Op::ArenaObject(layout, None));
+                        self.code.push(Op::ArenaObject(layout_id, None));
                     }
                     return;
                 }
@@ -3181,6 +3216,11 @@ fn compare_values(a: &Val, b: &Val, pending: &mut Vec<(Val, Val)>) -> bool {
         (Val::U64(x), Val::U64(y)) => x == y,
         (Val::F32(x), Val::F32(y)) => x == y,
         (Val::F64(x), Val::F64(y)) => x == y,
+        (Val::SimdU8x16(x), Val::SimdU8x16(y)) => x == y,
+        (Val::SimdI64x4(x), Val::SimdI64x4(y)) => x == y,
+        (Val::SimdF32x4(x), Val::SimdF32x4(y)) => x == y,
+        (Val::SimdF64x2(x), Val::SimdF64x2(y)) => x == y,
+        (Val::Mask(w1, b1), Val::Mask(w2, b2)) => w1 == w2 && b1 == b2,
         (Val::Bool(x), Val::Bool(y)) => x == y,
         (Val::ArenaRef(x), Val::ArenaRef(y)) => x == y,
         (Val::Str(x), Val::Str(y)) => x == y,
@@ -3993,17 +4033,19 @@ fn try_op(
         }
         Op::View(op) => op.run(stack, rt)?,
         Op::Simd(op) => op.run(stack, &mut rt.arena)?,
-        Op::ArenaObject(layout, Some(count)) => {
+        Op::ArenaObject(layout_id, Some(count)) => {
             let start = stack.len().checked_sub(*count).ok_or_else(|| RuntimeTrap::error("missing operands"))?;
-            let value = rt.arena.object(layout, &stack[start..])?;
+            let layout = &m.arena_layouts[*layout_id as usize];
+            let value = rt.arena.object(*layout_id, layout, &stack[start..])?;
             stack.truncate(start);
             stack.push(value);
         }
-        Op::ArenaObject(layout, None) => {
+        Op::ArenaObject(layout_id, None) => {
             let Val::Struct(fields) = pop(stack)? else {
                 return Err(RuntimeTrap::error("expected struct"));
             };
-            stack.push(rt.arena.object(layout, &fields.values)?);
+            let layout = &m.arena_layouts[*layout_id as usize];
+            stack.push(rt.arena.object(*layout_id, layout, &fields.values)?);
         }
         Op::ArenaList(layout) => {
             let cap = pop(stack)?.as_i64()?;

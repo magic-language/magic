@@ -1372,7 +1372,8 @@ fn emit_raw_expr(
                 let i = ctx.local_value(f, access.index);
                 return (format!("{}[{i}]", access.data), ecty);
             }
-            let stage_slice = crate::mir_opt::may_mutate_local(idx)
+            let idx_mutates = crate::mir_opt::may_mutate_local(idx);
+            let stage_slice = idx_mutates
                 || (ctx.growing.contains(&ecty) && !(ctx.single_threaded_release && rc::is_scalar_atom(idx)))
                 || (slice.ty.is_view() && !rc::is_pure_place(slice));
             let (ss, sty) = emit_borrowed(slice, f, ctx, &mut init, next_id, stage_slice);
@@ -1387,7 +1388,7 @@ fn emit_raw_expr(
                 format!("({ss}).data[{offset}]")
             } else if matches!(sty, CType::Table(_)) {
                 format!("mg_table_get_{m}({ss}, (int64_t)({is}), {file}, INT64_C({line}))")
-            } else if *check == Check::Proven {
+            } else if *check == Check::Proven && !idx_mutates {
                 ctx.retain(&ecty, &format!("({}).data[({is})]", ctx.view(&ecty, &ss)))
             } else {
                 format!("mg_slice_get_{m}({ss}, (int64_t)({is}), {file}, INT64_C({line}))")
@@ -8983,6 +8984,7 @@ fn compile_c_units(
         "-std=c11".into(),
         "-ffp-contract=off".into(),
         "-fno-math-errno".into(),
+        "-fno-finite-loops".into(),
     ];
     if lib_mode {
         clang_flags.push("-c".into());

@@ -3541,6 +3541,9 @@ fn eval_expr(
             }
             if let ExprKind::Var(ename) = &base.kind {
                 if ename == "arena" && (method == "slice" || method == "alloc") {
+                    if args.len() != 2 {
+                        return Err("proof_unsupported: arena allocation".into());
+                    }
                     let len_v = eval_expr(&args[0].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
                     let init_v = eval_expr(&args[1].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
                     let ls = len_v.as_scalar()?.to_string();
@@ -3555,6 +3558,9 @@ fn eval_expr(
                     let mut origins = BTreeSet::new();
                     origins.insert(AliasOrigin::Fresh(ctx.next_id()));
                     return Ok(SymVal::Array { data, len: ls, elem_ty, origins });
+                }
+                if ename == "arena" && method == "list" {
+                    return Err("proof_unsupported: arena allocation".into());
                 }
                 if ename == "Option" {
                     let ety = ctx.type_info.expr_type(expr.id).clone();

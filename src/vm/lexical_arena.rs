@@ -11,7 +11,16 @@ const WORD: usize = size_of::<usize>();
 const LEXICAL_ARENA_CAP: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArenaHandle(usize);
+pub struct ArenaHandle {
+    offset: usize,
+    layout_id: u32,
+}
+
+impl ArenaHandle {
+    pub(super) fn layout_id(self) -> usize {
+        self.layout_id as usize
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ArenaList {
@@ -157,7 +166,10 @@ impl Layout {
                 Val::SimdF32x4(n) => { lanes!(n); }
                 Val::SimdF64x2(n) => { lanes!(n); }
                 Val::Mask(_, bits) => bytes.copy_from_slice(&bits.to_le_bytes()[..self.size]),
-                Val::ArenaRef(handle) => bytes.copy_from_slice(&(handle.0 as u64).to_le_bytes()),
+                Val::ArenaRef(handle) => {
+                    let packed = (handle.offset as u64) | ((handle.layout_id as u64) << 32);
+                    bytes.copy_from_slice(&packed.to_le_bytes());
+                }
                 _ => unreachable!(),
             },
             _ => unreachable!(),
@@ -199,7 +211,13 @@ impl Layout {
                 bits[..self.size].copy_from_slice(bytes);
                 Val::Mask(*width, u16::from_le_bytes(bits))
             }
-            Type::ArenaRef(_) => Val::ArenaRef(ArenaHandle(read!(u64) as usize)),
+            Type::ArenaRef(_) => {
+                let packed = read!(u64);
+                Val::ArenaRef(ArenaHandle {
+                    offset: (packed & 0xffff_ffff) as usize,
+                    layout_id: (packed >> 32) as u32,
+                })
+            }
             _ => unreachable!(),
         }
     }
@@ -272,15 +290,15 @@ impl Slab {
 
 impl ArenaList {
     fn slot(&self, index: usize) -> usize {
-        self.handle.0 + 2 * WORD + index * self.layout.size
+        self.handle.offset + 2 * WORD + index * self.layout.size
     }
 
     pub(super) fn len(&self, arena: &Arena) -> usize {
-        arena.slab.word(self.handle.0)
+        arena.slab.word(self.handle.offset)
     }
 
     fn capacity(&self, arena: &Arena) -> usize {
-        arena.slab.word(self.handle.0 + WORD)
+        arena.slab.word(self.handle.offset + WORD)
     }
 
     pub(super) fn byte_span<'a>(&self, arena: &'a Arena, range: std::ops::Range<usize>) -> Option<&'a [u8]> {
@@ -323,14 +341,19 @@ impl Arena {
             self.slab.bytes.resize(end, 0);
         }
         self.slab.end = end;
-        Ok(ArenaHandle(start))
+        Ok(ArenaHandle { offset: start, layout_id: 0 })
     }
 
-    pub(super) fn object(&mut self, layout: &Layout, values: &[Val]) -> Result<Val, RuntimeTrap> {
+    pub(super) fn object(&mut self, layout_id: u32, layout: &Layout, values: &[Val]) -> Result<Val, RuntimeTrap> {
         let Shape::Struct(fields) = &layout.shape else { unreachable!() };
-        let handle = self.reserve_lexical(layout.size)?;
-        Layout::write_fields(fields, values, &mut self.slab.bytes[handle.0..handle.0 + layout.size]);
+        let mut handle = self.reserve_lexical(layout.size)?;
+        handle.layout_id = layout_id;
+        Layout::write_fields(fields, values, &mut self.slab.bytes[handle.offset..handle.offset + layout.size]);
         Ok(Val::ArenaRef(handle))
+    }
+
+    pub(super) fn read_object(&mut self, handle: ArenaHandle, layout: &Layout) -> Result<Val, RuntimeTrap> {
+        self.read_lexical(layout, handle.offset)
     }
 
     fn read_lexical(&mut self, layout: &Layout, offset: usize) -> Result<Val, RuntimeTrap> {
@@ -353,8 +376,8 @@ impl Arena {
         }
         let size = cap.checked_mul(layout.size).and_then(|bytes| bytes.checked_add(2 * WORD)).ok_or_else(out_of_memory)?;
         let handle = self.reserve_lexical(size)?;
-        self.slab.set_word(handle.0, 0);
-        self.slab.set_word(handle.0 + WORD, cap);
+        self.slab.set_word(handle.offset, 0);
+        self.slab.set_word(handle.offset + WORD, cap);
         Ok(Val::ArenaList(ArenaList { handle, layout: Arc::clone(layout) }))
     }
 
@@ -364,7 +387,7 @@ impl Arena {
             return Err(capacity_error());
         }
         list.write(self, len, value);
-        self.slab.set_word(list.handle.0, len + 1);
+        self.slab.set_word(list.handle.offset, len + 1);
         Ok(())
     }
 
@@ -373,7 +396,7 @@ impl Arena {
             return Ok(None);
         };
         let value = self.read_lexical(&list.layout, list.slot(index))?;
-        self.slab.set_word(list.handle.0, index);
+        self.slab.set_word(list.handle.offset, index);
         Ok(Some(value))
     }
 
@@ -388,7 +411,7 @@ impl Arena {
     }
 
     pub(super) fn read_field(&mut self, handle: ArenaHandle, offset: usize, layout: &Layout) -> Result<Val, RuntimeTrap> {
-        self.read_lexical(layout, handle.0 + offset)
+        self.read_lexical(layout, handle.offset + offset)
     }
 }
 
@@ -419,7 +442,7 @@ impl RuntimeCtx {
             }
             _ => return Err(RuntimeTrap::error("expected list")),
         };
-        self.arena.slab.set_word(list.handle.0, len + n);
+        self.arena.slab.set_word(list.handle.offset, len + n);
         Ok(())
     }
 
