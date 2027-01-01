@@ -303,6 +303,15 @@ MG_API const char *mg_cli_fs_rename(mg_str from, mg_str to, bool *out) {
     return ok ? NULL : "cannot rename file";
 }
 
+MG_API const char *mg_cli_fs_hard_link(mg_str src, mg_str dst, bool *out) {
+    char *from = mg_path(src), *to = mg_path(dst);
+    bool ok = from && to && link(from, to) == 0;
+    free(from);
+    free(to);
+    *out = ok;
+    return ok ? NULL : "cannot create hard link";
+}
+
 MG_API const char *mg_cli_fs_exists(mg_str path, bool *out) {
     char *name = mg_path(path);
     if (!name) return "cannot check file";

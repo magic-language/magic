@@ -118,6 +118,14 @@ pub(super) fn execute(op: Command, stack: &mut Vec<Val>, rt: &mut RuntimeCtx, pr
             }
             success(Val::Bool(true))
         }
+        Command::HardLink => {
+            let dst = pop(stack)?;
+            let src = pop(stack)?;
+            if fs::hard_link(src.as_str()?, dst.as_str()?).is_err() {
+                return Ok(failure("cannot create hard link"));
+            }
+            success(Val::Bool(true))
+        }
         Command::MtimeMs => {
             let path = pop(stack)?;
             let stamp = fs::metadata(path.as_str()?).and_then(|metadata| metadata.modified());

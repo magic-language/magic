@@ -428,6 +428,8 @@ struct mg_http_conn {
     bool streaming;
     bool stream_reuse;
     bool stream_suppress_body;
+    bool deferred;
+    bool deferred_continue;
     int64_t parse_deadline_ms;
     size_t body_received;
     size_t body_cap;
@@ -583,6 +585,7 @@ static inline int64_t mg_net_handle_rebind(int64_t h) {
 static void mg_http_client_cleanup_locked(void);
 static void mg_keepalive_cleanup_locked(void);
 static void mg_http_client_stream_destroy(void *raw);
+static const char *mg_http_write(mg_http_conn *c, const void *prefix, size_t prefix_len, const void *body, size_t body_len, const void *suffix, size_t suffix_len);
 
 static void mg_http_conn_free(mg_http_conn *c) {
     if (!c) return;
@@ -1567,10 +1570,8 @@ static const char *mg_http_parse_headers(mg_http_conn *conn, bool ignore_empty_e
     conn->http11 = vstart[7] == '1';
     conn->keep_alive = !wants_close && (conn->http11 || wants_keep_alive);
     if (expects_100 && conn->http11 && have == 0u && (has_te || content_len > 0u)) {
-        const char reply[] = "HTTP/1.1 100 Continue\r\n\r\n";
-        ssize_t n;
-        do { n = send(cfd, reply, sizeof(reply) - 1u, 0); } while (n < 0 && errno == EINTR);
-        if (n != (ssize_t)(sizeof(reply) - 1u)) return "write failed";
+        conn->deferred = true;
+        conn->deferred_continue = true;
     }
     if (has_te) {
         conn->raw = (char *)malloc(body_offset);
@@ -1721,6 +1722,7 @@ static const char *mg_net_http_parse_conn_handle(mg_http_conn *c, bool ignore_em
         const char *error = mg_http_parse_headers(c, ignore_empty_eof, empty, waiting, &reads);
         if (error || *empty || *waiting) return error;
     }
+    if (c->deferred) return NULL;
     if (c->parse_state == MG_REQ_FIXED && c->body_received == c->body_len) return NULL;
     return mg_http_parse_body(c, waiting, &reads);
 }
@@ -2268,8 +2270,30 @@ MG_API mg_str mg_net_http_req_query(int64_t id) {
     return val;
 }
 
+static const char *mg_http_deferred_read(mg_http_conn *c) {
+    if (!c->deferred) return NULL;
+    if (c->deferred_continue) {
+        const char reply[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        const char *error = mg_http_write(c, reply, sizeof(reply) - 1u, NULL, 0, NULL, 0);
+        if (error) return error;
+        c->deferred_continue = false;
+    }
+    c->deferred = false;
+    c->parse_deadline_ms = mg_net_after_ms(c->server->read_ms);
+    for (;;) {
+        bool waiting = false;
+        unsigned reads = 16;
+        const char *error = mg_http_parse_body(c, &waiting, &reads);
+        if (!waiting) return error;
+        int64_t left = c->parse_deadline_ms - mg_net_mono_ms();
+        if (left <= 0) return "read timeout";
+        if (!mg_net_await(c->fd, 0, left)) return "read timeout";
+    }
+}
+
 MG_API mg_str mg_net_http_req_body(int64_t id) {
     mg_http_conn *c = mg_http_conn_acquire(id);
+    if (c && c->deferred) (void)mg_http_deferred_read(c);
     mg_str val = c && c->body_len ? mg_net_utf8_lossy(c->body, c->body_len) : mg_str_from_static("", 0);
     mg_http_conn_drop(c);
     return val;
@@ -2277,6 +2301,7 @@ MG_API mg_str mg_net_http_req_body(int64_t id) {
 
 MG_API void *mg_net_http_req_body_view(int64_t id, const uint8_t **out_data, int64_t *out_len) {
     mg_http_conn *c = mg_http_conn_acquire(id);
+    if (c && c->deferred) (void)mg_http_deferred_read(c);
     *out_data = c ? c->body : NULL;
     *out_len = c ? (int64_t)c->body_len : 0;
     return c;
@@ -2352,7 +2377,7 @@ static mg_http_conn *mg_http_claim(int64_t id, bool streaming, const char **erro
     mg_http_conn *c = mg_http_handle_get(owner, id);
     if (c && !c->writing && c->streaming == streaming) {
         c->writing = true;
-        c->response_reusable = c->keep_alive && !mg_http_draining(c->server);
+        c->response_reusable = !c->deferred && c->keep_alive && !mg_http_draining(c->server);
     } else {
         *error = c && !c->writing ? wrong_state : "invalid connection handle";
         c = NULL;
