@@ -2,6 +2,7 @@ mod display;
 mod json_codec;
 mod loops;
 mod rc;
+mod simd;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -95,6 +96,9 @@ impl CType {
             Type::Enum(s) => CType::Enum(s.clone()),
             Type::Result(ok, err) => CType::Result(Box::new(CType::from_mir(ok)), Box::new(CType::from_mir(err))),
             Type::BytesView | Type::StrView => CType::View,
+            Type::Simd(kind) => simd::storage(*kind),
+            Type::Mask(16) => CType::U16,
+            Type::Mask(_) => CType::U8,
             Type::Array(inner, n) => CType::Array(Box::new(CType::from_mir(inner)), *n),
             Type::List(inner) => CType::Slice(Box::new(CType::from_mir(inner))),
             Type::Option(inner) => CType::Option(Box::new(CType::from_mir(inner))),
@@ -483,6 +487,9 @@ fn compute_inline_hints(mir: &MirProgram, eligible: &HashSet<&str>) -> HashSet<S
 
 fn collect_compound_types_from_type(ty: &Type, out: &mut BTreeSet<CType>) {
     match ty {
+        Type::Simd(kind) => {
+            out.insert(simd::storage(*kind));
+        }
         Type::Array(inner, _) => {
             collect_compound_types_from_type(inner, out);
             out.insert(CType::from_mir(ty));
@@ -1756,6 +1763,7 @@ fn emit_raw_expr(
             )
         }
         MirExprKind::Intrinsic { name, args } => match name.as_str() {
+            name if name.starts_with("simd_") => simd::emit(e, name, args, f, ctx, next_id),
             "array_len" => {
                 let Type::Array(_, n) = args[0].ty else { unreachable!() };
                 let (val, _) = emit_expr(&args[0], f, ctx, next_id);
@@ -7605,6 +7613,7 @@ fn emit_types_and_helpers(
         c.push_str(include_str!("release_c/small_slab.c"));
     }
     c.push_str(include_str!("release_c/views.c"));
+    c.push_str(include_str!("release_c/simd.c"));
     for sd in native_structs {
         let name = &sd.name;
         let _ = writeln!(c, "typedef struct mg_s_{name} mg_s_{name};");
