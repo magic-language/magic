@@ -151,7 +151,7 @@ fn collect_heap_slices_expr(
                     | "http_request_ctx_bytes"
             ) {
                 out.insert(CType::U8);
-            } else if name == "list_slice" || name == "list_copy" {
+            } else if name == "list_slice" || name == "list_copy" || name == "parallel_map_with" {
                 if let Type::List(ref elem_ty) = e.ty {
                     out.insert(CType::from_mir(elem_ty));
                 }

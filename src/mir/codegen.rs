@@ -168,7 +168,7 @@ impl<'a> Codegen<'a> {
         let mut fn_alive: Vec<bool> = vec![false; n_funcs];
         for (i, f) in mir.funcs.iter().enumerate() {
             steps += 1;
-            if (target != Target::Native || f.needs.iter().all(|c| matches!(c.as_str(), "io" | "clock" | "fs" | "net" | "env" | "rand" | "exec" | "proc" | "ffi" | "async")))
+            if (target != Target::Native || f.needs.iter().all(|c| matches!(c.as_str(), "io" | "clock" | "fs" | "net" | "env" | "rand" | "exec" | "proc" | "ffi" | "async" | "par")))
                 && selected.supports(&f.ret)
                 && f.params.iter().all(|p| selected.supports(&p.ty))
                 && f.locals.iter().all(|l| selected.supports(&l.ty))
@@ -360,6 +360,24 @@ impl<'a> Codegen<'a> {
                     && args.iter().all(|a| self.expr_scan(a, fn_idx, callees))
             }
             MirExprKind::Intrinsic { name, args } => {
+                if self.target == Target::Native && name == "parallel_map_with" {
+                    if args.len() != 3 {
+                        return false;
+                    }
+                    match &args[2].kind {
+                        MirExprKind::FnRef(callee) => match fn_idx.get(callee.as_str()) {
+                            Some(&id) => callees.push(id),
+                            None => return false,
+                        },
+                        MirExprKind::Lambda { pre, body, .. } => {
+                            if !self.block_scan(pre, fn_idx, callees) || !self.expr_scan(body, fn_idx, callees) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                    return self.expr_scan(&args[0], fn_idx, callees) && self.expr_scan(&args[1], fn_idx, callees);
+                }
                 self.intrinsic(name) && args.iter().all(|a| self.expr_scan(a, fn_idx, callees))
             }
             MirExprKind::FnRef(_) | MirExprKind::Lambda { .. } => false,
@@ -465,7 +483,8 @@ impl<'a> Codegen<'a> {
         seen.insert(f.name.as_str());
         if let Some(cap) = f.needs.iter().find(|c| {
             c.as_str() != "io"
-                && !(self.target == Target::Native && matches!(c.as_str(), "clock" | "fs" | "net" | "env" | "rand" | "exec" | "proc" | "ffi" | "async"))
+                && !(self.target == Target::Native
+                    && matches!(c.as_str(), "clock" | "fs" | "net" | "env" | "rand" | "exec" | "proc" | "ffi" | "async" | "par"))
         }) {
             return Some(format!("`{}` requires unsupported capability `{cap}`", f.name));
         }
@@ -574,6 +593,32 @@ impl<'a> Codegen<'a> {
                     ));
                 }
                 args.iter().find_map(|a| self.explain_expr(mir, fn_name, a, seen))
+            }
+            MirExprKind::Intrinsic { name, args } if name == "parallel_map_with" && self.target == Target::Native => {
+                if args.len() != 3 {
+                    return Some(format!("`{fn_name}` uses unsupported call `parallel_map_with`"));
+                }
+                if let Some(reason) = args.iter().take(2).find_map(|a| self.explain_expr(mir, fn_name, a, seen)) {
+                    return Some(reason);
+                }
+                match &args[2].kind {
+                    MirExprKind::FnRef(callee) => {
+                        if self.eligible.contains(callee.as_str()) {
+                            None
+                        } else if let Some(g) = mir.funcs.iter().find(|g| g.name == *callee)
+                            && !seen.contains(g.name.as_str())
+                            && let Some(reason) = self.explain_fn(mir, g, seen)
+                        {
+                            Some(reason)
+                        } else {
+                            Some(format!("`{fn_name}` uses unsupported call `{callee}`"))
+                        }
+                    }
+                    MirExprKind::Lambda { pre, body, .. } => self
+                        .explain_block(mir, fn_name, pre.as_slice(), seen)
+                        .or_else(|| self.explain_expr(mir, fn_name, body, seen)),
+                    _ => Some(format!("`{fn_name}` uses unsupported call `parallel_map_with`")),
+                }
             }
             MirExprKind::Intrinsic { name, args } => {
                 if !self.intrinsic(name) {
@@ -741,7 +786,8 @@ impl<'a> Codegen<'a> {
             | "http_get" | "http_post" | "http_request" | "http_request_timeout"
             | "http_client_open" | "http_client_open_bytes" | "http_client_read" | "http_client_close"
             | "map_reserve" | "map_capacity"
-            | "chan" | "mutex_new" | "send" | "recv" | "recv_timeout" | "runtime_stats" => self.target == Target::Native,
+            | "chan" | "mutex_new" | "send" | "recv" | "recv_timeout" | "runtime_stats"
+            | "sched_workers" | "parallel_map_with" | "http_serve_start" => self.target == Target::Native,
             "min" | "max" | "clamp" | "sqrt" | "sin" | "cos" | "abs" | "consume" | "black_box" | "host_log" | "print"
             | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
             | "is_some" | "is_none" | "is_ok" | "is_err"

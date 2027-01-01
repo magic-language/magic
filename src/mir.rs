@@ -3670,6 +3670,18 @@ impl<'a> LowerCtx<'a> {
                     let xs = self.guard_head(xs, mark);
                     MirExpr { line: expr.line, kind: MirExprKind::Intrinsic { name: "parallel_map".into(), args: vec![xs, cb] }, ty }
                 }
+                "parallel_map_with" => {
+                    let xs = self.lower_expr(&args[0].expr);
+                    let elem = match &xs.ty {
+                        Type::List(e) => e.as_ref().clone(),
+                        _ => Type::I64,
+                    };
+                    let mark = self.pending_pre.len();
+                    let workers = self.lower_expr(&args[1].expr);
+                    let cb = self.lower_callback(&args[2].expr, &elem);
+                    let xs = self.guard_head(xs, mark);
+                    MirExpr { line: expr.line, kind: MirExprKind::Intrinsic { name: "parallel_map_with".into(), args: vec![xs, workers, cb] }, ty }
+                }
                 "parallel_sum" => {
                     let n = self.lower_expr(&args[0].expr);
                     let mark = self.pending_pre.len();

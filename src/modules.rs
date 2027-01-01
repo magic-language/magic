@@ -48,6 +48,7 @@ fn embedded_std_module(spec: &str) -> Option<(&'static str, &'static str)> {
     match name {
         "fs" => Some(("std/fs.mg", include_str!("std/fs.mg"))),
         "http" => Some(("std/http.mg", include_str!("std/http.mg"))),
+        "runtime" => Some(("std/runtime.mg", include_str!("std/runtime.mg"))),
         "json" => Some(("std/json.mg", include_str!("std/json.mg"))),
         "log" => Some(("std/log.mg", include_str!("std/log.mg"))),
         "crypto" => Some(("std/crypto.mg", include_str!("std/crypto.mg"))),
@@ -366,7 +367,7 @@ fn visit_file(
         if imp.path == "std" || imp.path.starts_with("std/") {
             let Some((vpath, vsrc)) = embedded_std_module(&imp.path) else {
                 let detail = format!(
-                    "unknown standard library module `{}` (available: std/fs, std/http, std/json, std/log, std/crypto, std/env, std/time, std/proc, std/url, std/router, std/ws, std/uuid, std/datetime)",
+                    "unknown standard library module `{}` (available: std/fs, std/http, std/json, std/log, std/crypto, std/env, std/time, std/proc, std/url, std/router, std/ws, std/uuid, std/datetime, std/runtime)",
                     imp.path
                 );
                 if collect_import_errors && is_root {
