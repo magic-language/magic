@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::ast::*;
 use crate::check::TypeInfo;
+use crate::mir::{ProofFacts, ProofOp, ProofSite};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WatchSort {
@@ -1023,12 +1024,16 @@ struct ProveCtx<'a> {
     enums: &'a HashMap<&'a str, &'a EnumDef>,
     funcs: &'a HashMap<&'a str, &'a FuncDef>,
     type_info: &'a TypeInfo,
+    current_func: String,
     current_ret_ty: Type,
     decls: Vec<String>,
     bounds: Vec<String>,
     watched: Vec<WatchTarget>,
     current_watches: Vec<WatchTarget>,
     obligation_watches: HashMap<usize, Vec<WatchTarget>>,
+    obligation_sites: HashMap<usize, ProofSite>,
+    stmt_site_occ: HashMap<(usize, usize, usize, ProofOp), u32>,
+    site_occ_counter: HashMap<(usize, usize, ProofOp), u32>,
     obligations: Vec<(String, String)>,
     returns: Vec<ReturnPath>,
     fresh_id: usize,
@@ -1100,15 +1105,54 @@ impl<'a> ProveCtx<'a> {
         self.obligations.push((desc, formula));
     }
 
+    fn make_site(
+        &mut self,
+        stmt_ptr: usize,
+        expr_id: usize,
+        stmt_line: usize,
+        op: ProofOp,
+        width_bits: u8,
+        signed: bool,
+    ) -> Option<ProofSite> {
+        if !self.inline_calls.is_empty() || self.quantifier_depth > 0 {
+            return None;
+        }
+        let occ = if expr_id > 0 && stmt_ptr == 0 {
+            0
+        } else {
+            let key = (stmt_ptr, expr_id, stmt_line, op);
+            if let Some(&existing) = self.stmt_site_occ.get(&key) {
+                existing
+            } else {
+                let counter = self.site_occ_counter.entry((expr_id, stmt_line, op)).or_insert(0);
+                let next = *counter;
+                *counter += 1;
+                self.stmt_site_occ.insert(key, next);
+                next
+            }
+        };
+        Some(ProofSite::new(self.current_func.clone(), expr_id, stmt_line, op, occ, width_bits, signed))
+    }
+
+    fn push_site_obligation(&mut self, desc: String, formula: String, site: Option<ProofSite>) {
+        let idx = self.obligations.len();
+        self.push_obligation(desc, formula);
+        if let Some(s) = site {
+            self.obligation_sites.insert(idx, s);
+        }
+    }
+
     fn capture_safety(&mut self, mark: usize) -> Vec<(String, Option<Vec<WatchTarget>>)> {
         let mut captured = Vec::with_capacity(self.obligations.len().saturating_sub(mark));
         for idx in mark..self.obligations.len() {
             let formula = self.obligations[idx].1.clone();
             let watches = self.obligation_watches.remove(&idx);
+            self.obligation_sites.remove(&idx);
             captured.push((formula, watches));
         }
         self.obligations.truncate(mark);
         self.obligation_watches.retain(|&idx, _| idx < mark);
+        self.obligation_sites.retain(|&idx, _| idx < mark);
         captured
     }
 
@@ -2256,11 +2300,12 @@ fn collect_value_invariants(
 
 enum LvalStep {
     Field(String),
-    Index(String, usize, String),
+    Index(String, usize, String, usize, usize),
 }
 
 fn peel_lval(
     target: &Expr,
+    stmt_ptr: usize,
     env: &mut SymEnv,
     old_env: Option<&SymEnv>,
     ctx: &mut ProveCtx,
@@ -2270,12 +2315,12 @@ fn peel_lval(
     match &target.kind {
         ExprKind::Var(name) => Ok((name.clone(), Vec::new())),
         ExprKind::Field(base, field) => {
-            let (root, mut steps) = peel_lval(base, env, old_env, ctx, path_cond, record_overflow)?;
+            let (root, mut steps) = peel_lval(base, 0, env, old_env, ctx, path_cond, record_overflow)?;
             steps.push(LvalStep::Field(field.clone()));
             Ok((root, steps))
         }
         ExprKind::Index(base, idx) => {
-            let (root, mut steps) = peel_lval(base, env, old_env, ctx, path_cond, record_overflow)?;
+            let (root, mut steps) = peel_lval(base, 0, env, old_env, ctx, path_cond, record_overflow)?;
             let stamp = env.binding_stamp(&root);
             let captured = (!steps.is_empty()).then(|| env.get(&root).cloned()).flatten();
             let mark = ctx.array_mutations.len();
@@ -2287,7 +2332,7 @@ fn peel_lval(
                 ctx.check_captured_unmutated(mark, &captured, "target index")?;
             }
             let is = iv.as_scalar()?.to_string();
-            steps.push(LvalStep::Index(is, target.line, target.fmt_clean()));
+            steps.push(LvalStep::Index(is, target.line, target.fmt_clean(), target.id, stmt_ptr));
             Ok((root, steps))
         }
         _ => Err(format!("unsupported assignment target at line {}", target.line)),
@@ -2310,7 +2355,7 @@ fn check_lval_aliasing(
                 prefix.push(AccessSeg::for_field(&node, fname)?);
                 node = node.field(fname)?;
             }
-            LvalStep::Index(idx_smt, line, _) => {
+            LvalStep::Index(idx_smt, line, ..) => {
                 if let SymVal::Array { data, elem_ty, origins, .. } = &node {
                     check_array_mutation_aliasing(env, target_frame, root, &prefix, elem_ty, origins, *line)?;
                     ctx.array_mutations.push((elem_ty.clone(), origins.clone()));
@@ -2347,7 +2392,7 @@ fn check_lval_mutated_struct_invariants(
             LvalStep::Field(fname) => {
                 cur = cur.field(fname)?;
             }
-            LvalStep::Index(idx_smt, _, _) => {
+            LvalStep::Index(idx_smt, ..) => {
                 if let SymVal::Array { data, .. } = cur {
                     cur = data.select(idx_smt);
                 } else {
@@ -2395,12 +2440,18 @@ fn update_symval_steps(
             }
             _ => Err(format!("field assignment `.{fname}` on unsupported value")),
         },
-        LvalStep::Index(idx_smt, line, desc) => match cur {
+        LvalStep::Index(idx_smt, line, desc, site_expr_id, site_stmt_ptr) => match cur {
             SymVal::Array { data, len, elem_ty, origins } => {
                 if record_overflow {
-                    ctx.push_obligation(
+                    let site = if rest.is_empty() && *site_expr_id > 0 && *site_stmt_ptr > 0 {
+                        ctx.make_site(*site_stmt_ptr, *site_expr_id, *line, ProofOp::SliceSet, 64, true)
+                    } else {
+                        None
+                    };
+                    ctx.push_site_obligation(
                         format!("slice index bounds check at line {line}: {desc}"),
                         format!("(=> {path_cond} (and (>= {idx_smt} 0) (< {idx_smt} {len})))"),
+                        site,
                     );
                 }
                 let updated_elem = if rest.is_empty() {
@@ -2430,13 +2481,15 @@ fn read_index(
     ctx: &mut ProveCtx,
     path_cond: &str,
     record_overflow: bool,
+    site: Option<ProofSite>,
 ) -> Result<SymVal, String> {
     match base {
         SymVal::Array { data, len, .. } => {
             if record_overflow {
-                ctx.push_obligation(
+                ctx.push_site_obligation(
                     format!("slice index bounds check at line {line}: {desc}"),
                     format!("(=> {path_cond} (and (>= {index} 0) (< {index} {len})))"),
+                    site,
                 );
             }
             Ok(data.select(index))
@@ -2454,11 +2507,17 @@ fn read_resolved_lval(
     record_overflow: bool,
 ) -> Result<SymVal, String> {
     let mut cur = env.get(root).cloned().ok_or_else(|| format!("unknown var {root} in proof"))?;
-    for step in steps {
+    let last_idx = steps.len().saturating_sub(1);
+    for (si, step) in steps.iter().enumerate() {
         cur = match step {
             LvalStep::Field(field) => cur.field(field)?,
-            LvalStep::Index(index, line, desc) => {
-                read_index(cur, index, *line, desc, ctx, path_cond, record_overflow)?
+            LvalStep::Index(index, line, desc, site_expr_id, site_stmt_ptr) => {
+                let site = if si == last_idx && *site_expr_id > 0 && *site_stmt_ptr > 0 {
+                    ctx.make_site(*site_stmt_ptr, *site_expr_id, *line, ProofOp::SliceGet, 64, true)
+                } else {
+                    None
+                };
+                read_index(cur, index, *line, desc, ctx, path_cond, record_overflow, site)?
             }
         };
     }
@@ -2535,7 +2594,7 @@ fn check_mut_arg_aliasing_resolved(
                 prefix.push(AccessSeg::for_field(&node, f)?);
                 node = node.field(f)?;
             }
-            LvalStep::Index(idx_smt, _, _) => {
+            LvalStep::Index(idx_smt, ..) => {
                 if let SymVal::Array { data, elem_ty, origins, .. } = &node {
                     check_array_mutation_aliasing(env, target_frame, root, &prefix, elem_ty, origins, line)?;
                     node = data.select(idx_smt);
@@ -2598,7 +2657,7 @@ fn eval_call_callee(
     let mut pending_args = Vec::with_capacity(arg_exprs.len());
     for (idx, a) in arg_exprs.iter().enumerate() {
         if callee.params.get(idx).is_some_and(|p| p.is_mut) {
-            let (root, steps) = peel_lval(a, env, old_env, ctx, path_cond, record_overflow)?;
+            let (root, steps) = peel_lval(a, 0, env, old_env, ctx, path_cond, record_overflow)?;
             let stamp = env.binding_stamp(&root);
             pending_args.push(PendingArg::Mut { root, steps, line: a.line, stamp, bounds_guard: path_cond.clone() });
         } else {
@@ -2866,6 +2925,17 @@ fn eval_const_int(expr: &Expr) -> Option<i128> {
     }
 }
 
+fn proof_op_of_binop(op: BinOp) -> Option<ProofOp> {
+    match op {
+        BinOp::Add => Some(ProofOp::Add),
+        BinOp::Sub => Some(ProofOp::Sub),
+        BinOp::Mul => Some(ProofOp::Mul),
+        BinOp::Div => Some(ProofOp::Div),
+        BinOp::Mod => Some(ProofOp::Mod),
+        _ => None,
+    }
+}
+
 fn eval_binary(
     op: BinOp,
     lv: SymVal,
@@ -2873,8 +2943,9 @@ fn eval_binary(
     expr: &Expr,
     ctx: &mut ProveCtx,
     path_cond: &str,
-    _in_spec: bool,
+    in_spec: bool,
     record_overflow: bool,
+    site_stmt_ptr: usize,
 ) -> Result<SymVal, String> {
     let kind = lv.int_kind();
     match op {
@@ -2959,22 +3030,39 @@ fn eval_binary(
                     smt_int(lo),
                     smt_int(hi)
                 );
-                ctx.push_obligation(
+                let site = if !in_spec {
+                    proof_op_of_binop(op).and_then(|pop| {
+                        ctx.make_site(site_stmt_ptr, expr.id, expr.line, pop, kind.bit_width() as u8, kind.is_signed())
+                    })
+                } else {
+                    None
+                };
+                ctx.push_site_obligation(
                     format!("{} overflow check at line {}: {}", kind.label(), expr.line, expr.fmt_clean()),
                     check,
+                    site,
                 );
             }
             if record_overflow && matches!(op, BinOp::Div | BinOp::Mod) {
+                let site = if !in_spec {
+                    proof_op_of_binop(op).and_then(|pop| {
+                        ctx.make_site(site_stmt_ptr, expr.id, expr.line, pop, kind.bit_width() as u8, kind.is_signed())
+                    })
+                } else {
+                    None
+                };
                 let check = format!("(=> {path_cond} (not (= {rs} 0)))");
-                ctx.push_obligation(
+                ctx.push_site_obligation(
                     format!("division by zero check at line {}: {}", expr.line, expr.fmt_clean()),
                     check,
+                    site.clone(),
                 );
                 let (lo, _) = kind.bounds();
                 if lo < 0 {
-                    ctx.push_obligation(
+                    ctx.push_site_obligation(
                         format!("{} overflow check at line {}: {}", kind.label(), expr.line, expr.fmt_clean()),
                         format!("(=> {path_cond} (not (and (= {ls} {}) (= {rs} (- 1)))))", smt_int(lo)),
+                        site,
                     );
                 }
             }
@@ -3084,7 +3172,12 @@ fn eval_expr(
                 ctx.check_captured_unmutated(mark, &b, "index")?;
             }
             let is = iv.as_scalar()?.to_string();
-            read_index(b, &is, expr.line, &expr.fmt_clean(), ctx, path_cond, record_overflow)
+            let site = if !in_spec && record_overflow {
+                ctx.make_site(0, expr.id, expr.line, ProofOp::SliceGet, 64, true)
+            } else {
+                None
+            };
+            read_index(b, &is, expr.line, &expr.fmt_clean(), ctx, path_cond, record_overflow, site)
         }
         ExprKind::ListLit(items, _) => {
             let list_ty = ctx.type_info.expr_type(expr.id).clone();
@@ -3232,7 +3325,7 @@ fn eval_expr(
                 eval_expr(r, env, old_env, ctx, path_cond, in_spec, record_overflow)?
             };
             ctx.check_captured_unmutated(mark, &lv, "binary RHS")?;
-            eval_binary(*op, lv, rv, expr, ctx, path_cond, in_spec, record_overflow)
+            eval_binary(*op, lv, rv, expr, ctx, path_cond, in_spec, record_overflow, 0)
         }
         ExprKind::StructLit(name, _, fields) => {
             let vals = eval_captured_exprs(fields.iter().map(|(_, value)| value), env, old_env, ctx, path_cond, in_spec, record_overflow, "later struct field")?;
@@ -3336,7 +3429,7 @@ fn eval_expr(
                 }
             }
             if method == "push" {
-                let (root, steps) = peel_lval(base, env, old_env, ctx, path_cond, record_overflow)?;
+                let (root, steps) = peel_lval(base, 0, env, old_env, ctx, path_cond, record_overflow)?;
                 let b = read_resolved_lval(&root, &steps, env, ctx, path_cond, record_overflow)?;
                 if let SymVal::Array { data, len, elem_ty, origins } = b {
                     let stamp = env.binding_stamp(&root);
@@ -3781,22 +3874,23 @@ fn eval_block(
                 }
             }
             StmtKind::FieldAssign(base, field, val) => {
-                let (root, mut steps) = peel_lval(base, env, None, ctx, path_cond, record_overflow)?;
+                let (root, mut steps) = peel_lval(base, 0, env, None, ctx, path_cond, record_overflow)?;
                 steps.push(LvalStep::Field(field.clone()));
                 let v = eval_assignment_rhs(&root, &steps, val, env, ctx, path_cond, record_overflow)?;
                 write_resolved_lval(&root, &steps, stmt.line, v, env, ctx, path_cond, record_overflow, true)?;
             }
             StmtKind::IndexAssign(base, idx, val) => {
                 let target = Expr {
-                    id: 0,
+                    id: stmt.line,
                     kind: ExprKind::Index(Box::new(base.clone()), Box::new(idx.clone())),
                     line: stmt.line,
                 };
-                let (root, steps) = peel_lval(&target, env, None, ctx, path_cond, record_overflow)?;
+                let (root, steps) = peel_lval(&target, std::ptr::from_ref(stmt) as usize, env, None, ctx, path_cond, record_overflow)?;
                 let v = eval_assignment_rhs(&root, &steps, val, env, ctx, path_cond, record_overflow)?;
                 write_resolved_lval(&root, &steps, stmt.line, v, env, ctx, path_cond, record_overflow, true)?;
             }
             StmtKind::CompoundAssign(target, op, rhs) => {
+                let stmt_ptr = std::ptr::from_ref(stmt) as usize;
                 let lhs_expr = match target {
                     CompoundTarget::Var(name) => Expr { id: 0, kind: ExprKind::Var(name.clone()), line: stmt.line },
                     CompoundTarget::Field(base, field) => Expr {
@@ -3805,12 +3899,12 @@ fn eval_block(
                         line: stmt.line,
                     },
                     CompoundTarget::Index(base, idx) => Expr {
-                        id: 0,
+                        id: idx.id,
                         kind: ExprKind::Index(Box::new(base.clone()), Box::new(idx.clone())),
                         line: stmt.line,
                     },
                 };
-                let (root, steps) = peel_lval(&lhs_expr, env, None, ctx, path_cond, record_overflow)?;
+                let (root, steps) = peel_lval(&lhs_expr, stmt_ptr, env, None, ctx, path_cond, record_overflow)?;
                 let lv = read_resolved_lval(&root, &steps, env, ctx, path_cond, record_overflow)?;
                 let mark = ctx.array_mutations.len();
                 let rv = eval_assignment_rhs(&root, &steps, rhs, env, ctx, path_cond, record_overflow)?;
@@ -3820,7 +3914,7 @@ fn eval_block(
                     kind: ExprKind::Binary(*op, Box::new(lhs_expr), Box::new(rhs.clone())),
                     line: stmt.line,
                 };
-                let v = eval_binary(*op, lv, rv, &bin, ctx, path_cond, false, record_overflow)?;
+                let v = eval_binary(*op, lv, rv, &bin, ctx, path_cond, false, record_overflow, stmt_ptr)?;
                 write_resolved_lval(&root, &steps, stmt.line, v, env, ctx, path_cond, record_overflow, true)?;
             }
             StmtKind::Break | StmtKind::Continue => {
@@ -4789,6 +4883,14 @@ fn append_proofs(entries: impl Iterator<Item = (u64, usize)>) {
 }
 
 pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> Vec<ProofResult> {
+    prove_program_inner(prog, type_info, use_cache, false).0
+}
+
+pub fn prove_program_with_facts(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> (Vec<ProofResult>, ProofFacts) {
+    prove_program_inner(prog, type_info, use_cache, true)
+}
+
+fn prove_program_inner(prog: &Program, type_info: &TypeInfo, use_cache: bool, collect_facts: bool) -> (Vec<ProofResult>, ProofFacts) {
     let structs: HashMap<&str, &StructDef> = prog.structs.iter().map(|s| (s.name.as_str(), s)).collect();
     let enums: HashMap<&str, &EnumDef> = prog.enums.iter().map(|e| (e.name.as_str(), e)).collect();
     let mut all_funcs: Vec<(String, &FuncDef)> = prog.funcs.iter().map(|f| (f.name.clone(), f)).collect();
@@ -4826,12 +4928,16 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             enums: &enums,
             funcs: &funcs,
             type_info,
+            current_func: fname.clone(),
             current_ret_ty: f.ret.clone(),
             decls: Vec::new(),
             bounds: Vec::new(),
             watched: Vec::new(),
             current_watches: Vec::new(),
             obligation_watches: HashMap::new(),
+            obligation_sites: HashMap::new(),
+            stmt_site_occ: HashMap::new(),
+            site_occ_counter: HashMap::new(),
             obligations: Vec::new(),
             returns: Vec::new(),
             fresh_id: 0,
@@ -5033,7 +5139,8 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             callers.entry(callee).or_default().push(results.len());
         }
         let proof_hash = fnv1a_hash(&[&ctx.decls, &ctx.bounds, &req_asserts], &ctx.obligations);
-        let cached = use_cache && !ctx.obligations.is_empty() && cache.get(&proof_hash) == Some(&ctx.obligations.len());
+        let skip_cache_for_sites = collect_facts && !ctx.obligation_sites.is_empty();
+        let cached = !skip_cache_for_sites && use_cache && !ctx.obligations.is_empty() && cache.get(&proof_hash) == Some(&ctx.obligations.len());
         if ctx.obligations.is_empty() || cached {
             results.push(ProofResult {
                 func: fname.clone(),
@@ -5047,6 +5154,11 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             continue;
         }
 
+        let sites: Vec<ProofSite> = if collect_facts {
+            ctx.obligation_sites.into_values().collect()
+        } else {
+            Vec::new()
+        };
         pending.push(PendingProof {
             index: results.len(),
             sess: checkout_session(),
@@ -5057,6 +5169,7 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             obligation_watches: ctx.obligation_watches,
             obligations: ctx.obligations,
             hash: proof_hash,
+            sites,
         });
         results.push(ProofResult {
             func: fname.clone(),
@@ -5069,11 +5182,14 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
         });
     }
 
-    let pending_meta: Vec<(usize, u64)> = pending.iter().map(|item| (item.index, item.hash)).collect();
+    let pending_meta: Vec<(usize, u64, Vec<ProofSite>)> = pending
+        .iter_mut()
+        .map(|item| (item.index, item.hash, std::mem::take(&mut item.sites)))
+        .collect();
     run_pending_jobs(&mut results, pending);
     let mut new_proofs: Vec<(usize, u64)> = Vec::new();
     if use_cache {
-        for (index, hash) in &pending_meta {
+        for (index, hash, _) in &pending_meta {
             if results[*index].passed && !new_proofs.iter().any(|(seen, _)| seen == index) {
                 new_proofs.push((*index, *hash));
             }
@@ -5096,7 +5212,17 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
     if !new_proofs.is_empty() {
         append_proofs(new_proofs.into_iter().map(|(index, hash)| (hash, results[index].obligations)));
     }
-    results
+    let mut facts = ProofFacts::empty();
+    if collect_facts {
+        for (index, _, sites) in pending_meta {
+            if results[index].passed && !results[index].cached && results[index].obligations > 0 {
+                for site in sites {
+                    facts.insert(site);
+                }
+            }
+        }
+    }
+    (results, facts)
 }
 
 struct PendingProof {
@@ -5109,6 +5235,7 @@ struct PendingProof {
     obligation_watches: HashMap<usize, Vec<WatchTarget>>,
     obligations: Vec<(String, String)>,
     hash: u64,
+    sites: Vec<ProofSite>,
 }
 
 fn prove_jobs(work: usize) -> usize {

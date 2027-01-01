@@ -1387,8 +1387,8 @@ fn emit_raw_expr(
                 format!("({ss}).data[{offset}]")
             } else if matches!(sty, CType::Table(_)) {
                 format!("mg_table_get_{m}({ss}, (int64_t)({is}), {file}, INT64_C({line}))")
-            } else if *check == Check::Proven && !ctx.growing.contains(&ecty) {
-                ctx.retain(&ecty, &format!("({ss}).data[({is})]"))
+            } else if *check == Check::Proven {
+                ctx.retain(&ecty, &format!("({}).data[({is})]", ctx.view(&ecty, &ss)))
             } else {
                 format!("mg_slice_get_{m}({ss}, (int64_t)({is}), {file}, INT64_C({line}))")
             };
@@ -4156,8 +4156,8 @@ fn emit_stmts(
                 let line = if idx.line > 0 { idx.line } else { slice.line };
                 let stmt = if matches!(sty, CType::Table(_)) {
                     format!("mg_table_set_{m}({ss}, (int64_t)({is}), {vs}, {file}, INT64_C({line}));")
-                } else if *check == Check::Proven && !ctx.growing.contains(&vty) && !ctx.needs_rc(&vty) {
-                    format!("({ss}).data[({is})] = ({vs});")
+                } else if *check == Check::Proven && !ctx.needs_rc(&vty) {
+                    format!("({}).data[({is})] = ({vs});", ctx.view(&vty, &ss))
                 } else {
                     format!("mg_slice_store_{m}({ss}, (int64_t)({is}), {vs}, {file}, INT64_C({line}));")
                 };

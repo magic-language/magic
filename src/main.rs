@@ -1218,7 +1218,14 @@ fn main() {
         }
     }
 
-    let proofs = prove::prove_program(&concrete_prog, &type_info, use_cache);
+    let need_proof_facts = cmd == "build"
+        && flags.iter().any(|f| f == "--release")
+        && !flags.iter().any(|f| f == "--wasm");
+    let (proofs, proof_facts) = if need_proof_facts {
+        prove::prove_program_with_facts(&concrete_prog, &type_info, use_cache)
+    } else {
+        (prove::prove_program(&concrete_prog, &type_info, use_cache), mir::ProofFacts::empty())
+    };
     let any_failed = proofs.iter().any(|p| !p.passed);
     let proved_funcs: HashSet<String> = proofs
         .iter()
@@ -1839,8 +1846,14 @@ fn main() {
             }
         };
         let gear = if is_release { "llvm-release" } else { "llvm-dev" };
+        let release_mir = if is_release && !proof_facts.is_empty() {
+            Some(mir::lower_program_with_facts(&concrete_prog, &type_info, &proof_facts))
+        } else {
+            None
+        };
+        let build_mir = release_mir.as_ref().unwrap_or(&mir_prog);
         if is_lib {
-            match release_c::build_c_lib(&mir_prog, &proved_funcs, explicit_out.as_deref(), is_release, &link_cfg) {
+            match release_c::build_c_lib(build_mir, &proved_funcs, explicit_out.as_deref(), is_release, &link_cfg) {
                 Ok(info) => {
                     if let Some(ref out) = explicit_out {
                         println!(
@@ -1869,7 +1882,7 @@ fn main() {
             }
             return;
         }
-        match release_c::build_c(&mir_prog, &proved_funcs, &out_path, is_release, &link_cfg) {
+        match release_c::build_c(build_mir, &proved_funcs, &out_path, is_release, &link_cfg) {
             Ok(info) => {
                 println!(
                     "built {out_path} (gear={gear}, entry=`{}`, fns={}, proved_fns={}, binary={} bytes, emit={:.2} ms, clang={:.2} ms)",

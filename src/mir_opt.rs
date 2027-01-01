@@ -612,8 +612,8 @@ fn subst_expr(
             }
             None => MirExprKind::Local(*id),
         },
-        MirExprKind::BinOp { op, lhs, rhs, .. } => MirExprKind::BinOp {
-            check: Check::Runtime,
+        MirExprKind::BinOp { op, lhs, rhs, check } => MirExprKind::BinOp {
+            check: *check,
             op: *op,
             lhs: Box::new(subst_expr(lhs, map, caller_locals, structs)),
             rhs: Box::new(subst_expr(rhs, map, caller_locals, structs)),
@@ -651,8 +651,8 @@ fn subst_expr(
         MirExprKind::SliceLen { slice } => MirExprKind::SliceLen {
             slice: Box::new(subst_expr(slice, map, caller_locals, structs)),
         },
-        MirExprKind::SliceGet { slice, idx, .. } => MirExprKind::SliceGet {
-            check: Check::Runtime,
+        MirExprKind::SliceGet { slice, idx, check } => MirExprKind::SliceGet {
+            check: *check,
             slice: Box::new(subst_expr(slice, map, caller_locals, structs)),
             idx: Box::new(subst_expr(idx, map, caller_locals, structs)),
         },
@@ -814,9 +814,9 @@ fn subst_and_lower_returns(
                     val: subst_expr(val, map, caller_locals, structs),
                 });
             }
-            MirStmt::SliceSet { slice, idx, val, .. } => {
+            MirStmt::SliceSet { slice, idx, val, check } => {
                 out.push(MirStmt::SliceSet {
-                    check: Check::Runtime,
+                    check: *check,
                     slice: subst_expr(slice, map, caller_locals, structs),
                     idx: subst_expr(idx, map, caller_locals, structs),
                     val: subst_expr(val, map, caller_locals, structs),
@@ -1243,14 +1243,14 @@ fn inline_in_stmts(
                 }
                 out.push(MirStmt::PlaceSet { place, val });
             }
-            MirStmt::SliceSet { mut slice, mut idx, mut val, .. } => {
+            MirStmt::SliceSet { mut slice, mut idx, mut val, check } => {
                 let mut pre = Vec::new();
                 hoist_operands([&mut slice, &mut idx, &mut val], caller, inlineable_names, &mut pre);
                 if !pre.is_empty() {
                     let expanded = inline_in_stmts(pre, caller, callee_ids, callees, inlineable_names, structs, budget, changed);
                     out.extend(expanded);
                 }
-                out.push(MirStmt::SliceSet { check: Check::Runtime, slice, idx, val });
+                out.push(MirStmt::SliceSet { check, slice, idx, val });
             }
             MirStmt::If { mut cond, then_body, else_body } => {
                 let mut pre = Vec::new();
@@ -1841,11 +1841,11 @@ fn rewrite_sroa_stmts(
                     _ => MirStmt::PlaceSet { place, val },
                 });
             }
-            MirStmt::SliceSet { mut slice, mut idx, mut val, .. } => {
+            MirStmt::SliceSet { mut slice, mut idx, mut val, check } => {
                 rewrite_sroa_expr(&mut slice, promoted);
                 rewrite_sroa_expr(&mut idx, promoted);
                 rewrite_sroa_expr(&mut val, promoted);
-                out.push(MirStmt::SliceSet { check: Check::Runtime, slice, idx, val });
+                out.push(MirStmt::SliceSet { check, slice, idx, val });
             }
             MirStmt::If { mut cond, then_body, else_body } => {
                 rewrite_sroa_expr(&mut cond, promoted);
@@ -2818,11 +2818,11 @@ fn simplify_stmts(stmts: Vec<MirStmt>, env: &HashMap<usize, MirExpr>, changed: &
                 simplify_expr(&mut val, env, changed);
                 out.push(MirStmt::PlaceSet { place, val });
             }
-            MirStmt::SliceSet { mut slice, mut idx, mut val, .. } => {
+            MirStmt::SliceSet { mut slice, mut idx, mut val, check } => {
                 simplify_expr(&mut slice, env, changed);
                 simplify_expr(&mut idx, env, changed);
                 simplify_expr(&mut val, env, changed);
-                out.push(MirStmt::SliceSet { check: Check::Runtime, slice, idx, val });
+                out.push(MirStmt::SliceSet { check, slice, idx, val });
             }
             MirStmt::If { mut cond, then_body, else_body } => {
                 simplify_expr(&mut cond, env, changed);
