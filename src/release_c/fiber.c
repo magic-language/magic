@@ -7,7 +7,25 @@ extern void __sanitizer_finish_switch_fiber(void *fake_stack_save, const void **
 #define MG_NO_ASAN
 #endif
 
+#if defined(__SANITIZE_THREAD__) || (defined(__has_feature) && __has_feature(thread_sanitizer))
+#define MG_FIBER_TSAN 1
+#define MG_NO_TSAN __attribute__((no_sanitize("thread")))
+extern void *__tsan_get_current_fiber(void);
+extern void *__tsan_create_fiber(unsigned flags);
+extern void __tsan_destroy_fiber(void *fiber);
+extern void __tsan_switch_to_fiber(void *fiber, unsigned flags);
+#else
+#define MG_NO_TSAN
+#endif
+
 #include <poll.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#define MG_FIBER_KQUEUE 1
+#include <sys/event.h>
+#endif
 
 #define MG_UNUSED __attribute__((unused))
 #define MG_FIBER_AVAILABLE 1
@@ -72,6 +90,9 @@ typedef struct mg_waitq {
 
 struct mg_fiber {
     void *sp;
+#if defined(MG_FIBER_NATIVE) && defined(MG_FIBER_TSAN)
+    void *tsan_fiber;
+#endif
     char *stack;
     size_t stack_size;
     char *map;
@@ -118,7 +139,6 @@ typedef struct mg_fdwait mg_fdwait;
 #define MG_DEQUE_STEAL_BATCH 64u
 #define MG_GLOBAL_POLL_STRIDE 61
 #define MG_LOCAL_SOFT_CAP 184u
-#define MG_STEAL_SPINS 24
 
 typedef struct mg_wsdeque {
     _Alignas(64) size_t top;
@@ -129,14 +149,25 @@ typedef struct mg_wsdeque {
 typedef struct mg_worker {
     _Alignas(64) mg_wsdeque deque;
     _Alignas(64) mg_fiber *runnext;
-    int sleeping;
     long long last_active;
     char pad[64 - ((int)sizeof(int) + (int)sizeof(long long)) % 64];
+    mg_runq inbox;
+    int incoming;
+    pthread_t thread;
 } mg_worker;
 
 #if defined(MG_FIBER_NATIVE)
+static void mg_pool_wake_any_locked(void);
+static void mg_netpoll_init(void);
+static void mg_netpoll_notify(int wid);
+static void mg_netpoll_poll(int wid, int64_t waitns);
+static int mg_netpoll_stopping;
+
 typedef struct mg_sched {
     void *sp;
+#if defined(MG_FIBER_TSAN)
+    void *tsan_fiber;
+#endif
     void *fake_stack;
     const void *stack_bottom;
     size_t stack_size;
@@ -151,7 +182,6 @@ typedef struct mg_sched {
 static struct {
     mg_runq q;
     pthread_mutex_t mu;
-    pthread_cond_t *conds;
     mg_worker *workers;
     uint64_t wmask[4];
     int n;
@@ -159,13 +189,8 @@ static struct {
     mg_fiber **timers;
     size_t timer_len;
     size_t timer_cap;
-    size_t expired_n;
-    mg_fiber *expired_head;
-    mg_fiber *expired_tail;
-    uint64_t expired_seq;
     int pending_wakes;
     int qlen;
-    uint64_t rng;
     int woken;
 } mg_pool;
 #endif
@@ -499,13 +524,8 @@ static void mg_timer_insert_locked(mg_fiber *f) {
     f->timer_pid = f->park_id;
     mg_timer_heap_sift_up(i);
     if (mg_pool.timers[0] == f && mg_pool.n > 0) {
-        (void)pthread_cond_signal(&mg_pool.conds[f->owner_worker]);
+        mg_pool_wake_any_locked();
     }
-}
-
-static void mg_timer_clear_locked(mg_fiber *f) {
-    if (f->timer_idx >= 0) mg_timer_unlink_locked(f);
-    f->wake_at = INT64_MAX;
 }
 
 static void mg_runq_push(mg_runq *q, mg_fiber *f) {
@@ -539,18 +559,6 @@ static mg_fiber *mg_runq_pop(mg_runq *q) {
 #endif
 
 #if defined(MG_FIBER_NATIVE)
-
-static inline void mg_spin_pause(void) {
-#if defined(__x86_64__) || defined(__i386__)
-    __builtin_ia32_pause();
-#elif defined(__aarch64__)
-    __asm__ __volatile__("yield" ::: "memory");
-#endif
-}
-
-static inline void mg_cpu_relax(void) {
-    for (int i = 0; i < 64; ++i) mg_spin_pause();
-}
 
 static inline int mg_deque_len(const mg_wsdeque *d) {
     size_t t = __atomic_load_n(&d->top, __ATOMIC_ACQUIRE);
@@ -623,16 +631,9 @@ static inline void mg_wmask_clear(int wid) {
     if (wid >= 0 && wid < 256) __atomic_and_fetch(&mg_pool.wmask[wid >> 6], ~(1ULL << (wid & 63)), __ATOMIC_SEQ_CST);
 }
 
-static inline bool mg_wmask_any(void) {
-    for (int i = 0; i < 4; ++i) {
-        if (__atomic_load_n(&mg_pool.wmask[i], __ATOMIC_RELAXED) != 0u) return true;
-    }
-    return false;
-}
-
 static void mg_pool_wake_locked(int wid) {
     if (wid >= 0 && wid < mg_pool.n && wid < 256 && (mg_pool.wmask[wid >> 6] & (1ULL << (wid & 63))) != 0u) {
-        (void)pthread_cond_signal(&mg_pool.conds[wid]);
+        mg_netpoll_notify(wid);
     }
 }
 
@@ -641,7 +642,7 @@ static void mg_pool_wake_any_locked(void) {
         uint64_t m = mg_pool.wmask[i];
         if (m != 0u) {
             int wid = (i << 6) + __builtin_ctzll(m);
-            if (wid < mg_pool.n) (void)pthread_cond_signal(&mg_pool.conds[wid]);
+            if (wid < mg_pool.n) mg_netpoll_notify(wid);
             return;
         }
     }
@@ -675,22 +676,6 @@ static inline void mg_runnext_put(mg_worker *w, mg_fiber *f) {
     if (__builtin_expect(prev != NULL, 0)) mg_local_push(w, prev);
 }
 
-static void mg_global_push(mg_fiber *f) {
-    f->state = MG_F_RUNNABLE;
-    mg_sched *s = mg_tls_cur_sched();
-    if (s && mg_pool.workers && s->wid >= 0 && s->wid < mg_pool.n) {
-        mg_worker *w = &mg_pool.workers[s->wid];
-        f->owner_worker = s->wid;
-        mg_runnext_put(w, f);
-        if (mg_wmask_any() && mg_deque_stealable(&w->deque)) {
-            pthread_mutex_lock(&mg_pool.mu);
-            mg_pool_wake_any_locked();
-            pthread_mutex_unlock(&mg_pool.mu);
-        }
-        return;
-    }
-    mg_pool_overflow_push(f);
-}
 
 #else
 
@@ -701,17 +686,24 @@ static void mg_pool_enqueue_locked(mg_fiber *f) {
 
 #endif
 
-static void mg_global_push_any(mg_fiber *f) {
-#if defined(MG_FIBER_NATIVE)
-    mg_global_push(f);
-#else
-    MG_POOL_LOCK();
-    mg_pool_enqueue_locked(f);
-    MG_POOL_UNLOCK();
-#endif
+static int mg_pool_thread_count(void);
+
+MG_API int64_t mg_sched_worker_count(void) {
+    return mg_pool_thread_count();
 }
 
-static void mg_fiber_queue(mg_fiber *f) { mg_global_push_any(f); }
+#if defined(MG_FIBER_NATIVE)
+static void mg_fiber_queue(mg_fiber *f) {
+    pthread_mutex_lock(&mg_pool.mu);
+    int wid = mg_pool.next_worker;
+    mg_pool.next_worker = (wid + 1) % mg_pool.n;
+    f->owner_worker = wid;
+    mg_runq_push(&mg_pool.workers[wid].inbox, f);
+    __atomic_store_n(&mg_pool.workers[wid].incoming, 1, __ATOMIC_RELEASE);
+    mg_pool_wake_locked(wid);
+    pthread_mutex_unlock(&mg_pool.mu);
+}
+#endif
 
 static void mg_fiber_wake_locked(mg_fiber *f) {
 #if defined(MG_FIBER_NATIVE)
@@ -746,36 +738,6 @@ static void mg_pool_expire_locked(void) {
     }
 }
 
-static inline mg_fiber *mg_pool_expired_pop_locked(void) {
-    mg_fiber *f = mg_pool.expired_head;
-    if (!f) return NULL;
-    mg_pool.expired_head = f->q_next;
-    if (!mg_pool.expired_head) mg_pool.expired_tail = NULL;
-    f->q_next = NULL;
-    if (mg_pool.expired_n > 0) mg_pool.expired_n--;
-    return f;
-}
-
-static inline void mg_pool_expired_push_locked(mg_fiber *f) {
-    f->q_next = NULL;
-    if (mg_pool.expired_tail) mg_pool.expired_tail->q_next = f;
-    else mg_pool.expired_head = f;
-    mg_pool.expired_tail = f;
-    mg_pool.expired_n++;
-}
-
-static inline int mg_cur_wid(void) {
-    mg_sched *s = mg_tls_cur_sched();
-    return s ? s->wid : -1;
-}
-
-static inline int mg_is_owner(mg_worker *w) {
-    mg_sched *s = mg_tls_cur_sched();
-    return s && mg_pool.workers && w == &mg_pool.workers[s->wid];
-}
-
-
-
 static mg_fiber *mg_global_pop_batch(mg_worker *w) {
     mg_fiber *f = NULL;
     pthread_mutex_lock(&mg_pool.mu);
@@ -801,28 +763,10 @@ static mg_fiber *mg_global_pop_batch(mg_worker *w) {
     return f;
 }
 
-static mg_fiber *mg_global_pop(void) {
-    return mg_global_pop_batch(NULL);
-}
-
 static inline mg_fiber *mg_worker_pop(mg_worker *w) {
     mg_fiber *f = mg_worker_next_slot(w);
     if (f) return f;
     return mg_deque_pop(&w->deque);
-}
-
-static int mg_worker_collect_expired(mg_worker *w) {
-    int got = 0;
-    pthread_mutex_lock(&mg_pool.mu);
-    mg_pool_expire_locked();
-    for (;;) {
-        mg_fiber *f = mg_pool_expired_pop_locked();
-        if (!f) break;
-        if (mg_deque_push(&w->deque, f)) got++;
-        else mg_pool_global_push_locked(f);
-    }
-    pthread_mutex_unlock(&mg_pool.mu);
-    return got;
 }
 
 static mg_fiber *mg_worker_steal(int wid, uint64_t *seed) {
@@ -847,107 +791,49 @@ static mg_fiber *mg_worker_steal(int wid, uint64_t *seed) {
 
 static mg_fiber *mg_worker_poll(int wid, mg_sched *s) {
     mg_worker *w = &mg_pool.workers[wid];
-    mg_fiber *f;
-    uint32_t poll = s->poll;
-    if (__builtin_expect(poll != 0u && (poll % (uint32_t)MG_GLOBAL_POLL_STRIDE) == 0u, 0)) {
-        f = mg_global_pop();
+    uint64_t seed = (uint64_t)wid * 2654435761ull + (uint64_t)s->poll;
+    seed = (seed ^ (seed >> 33)) * 0xff51afd7ed558ccdull;
+    if ((s->poll % MG_GLOBAL_POLL_STRIDE) == 0u) {
+        mg_netpoll_poll(wid, 0);
+        mg_fiber *f = mg_global_pop_batch(NULL);
         if (f) return f;
     }
-    f = mg_worker_pop(w);
-    if (f) return f;
-    if (__atomic_load_n(&mg_pool.qlen, __ATOMIC_ACQUIRE) > 0) {
-        f = mg_global_pop_batch(w);
+    while (!__atomic_load_n(&mg_netpoll_stopping, __ATOMIC_ACQUIRE)) {
+        mg_fiber *f = mg_worker_pop(w);
         if (f) return f;
-    }
-    uint64_t seed = __atomic_load_n(&mg_pool.rng, __ATOMIC_RELAXED) + (uint64_t)wid * 2654435761ull + (uint64_t)poll;
-    seed ^= seed >> 33;
-    seed *= 0xff51afd7ed558ccdull;
-    for (int spin = 0; spin < MG_STEAL_SPINS; ++spin) {
-        f = mg_worker_steal(wid, &seed);
-        if (f) {
-            __atomic_store_n(&mg_pool.rng, seed, __ATOMIC_RELAXED);
-            return f;
-        }
-        f = mg_worker_pop(w);
-        if (f) {
-            __atomic_store_n(&mg_pool.rng, seed, __ATOMIC_RELAXED);
-            return f;
-        }
-        if (__atomic_load_n(&mg_pool.qlen, __ATOMIC_ACQUIRE) > 0) {
-            f = mg_global_pop();
-            if (f) {
-                __atomic_store_n(&mg_pool.rng, seed, __ATOMIC_RELAXED);
-                return f;
-            }
-        }
-        if (mg_worker_collect_expired(w) > 0) {
-            f = mg_worker_pop(w);
-            if (f) {
-                __atomic_store_n(&mg_pool.rng, seed, __ATOMIC_RELAXED);
-                return f;
-            }
-        }
-        if ((spin & 7) == 7) mg_cpu_relax();
-    }
-    __atomic_store_n(&mg_pool.rng, seed, __ATOMIC_RELAXED);
-    for (;;) {
-        pthread_mutex_lock(&mg_pool.mu);
-        mg_pool_expire_locked();
-        for (;;) {
-            mg_fiber *g = mg_pool_expired_pop_locked();
-            if (!g) break;
-            if (!mg_deque_push(&w->deque, g)) mg_pool_global_push_locked(g);
-        }
-        if (mg_pool.q.len) {
-            f = mg_runq_pop(&mg_pool.q);
-            __atomic_sub_fetch(&mg_pool.qlen, 1, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&w->incoming, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_lock(&mg_pool.mu);
+            f = w->inbox.len ? mg_runq_pop(&w->inbox) : NULL;
+            __atomic_store_n(&w->incoming, w->inbox.len != 0, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&mg_pool.mu);
-            return f;
+            if (f) return f;
         }
-        int64_t waitns = -1;
-        if (mg_pool.timer_len > 0u) {
-            int64_t delta = mg_pool.timers[0]->wake_at - mg_mono_now_ns();
-            if (delta <= 0) {
-                pthread_mutex_unlock(&mg_pool.mu);
-                goto recheck;
-            }
-            waitns = delta;
-        }
-        __atomic_store_n(&w->sleeping, 1, __ATOMIC_SEQ_CST);
-        bool any_work = (__atomic_load_n(&w->runnext, __ATOMIC_ACQUIRE) != NULL) || (mg_pool.q.len > 0u);
-        if (!any_work) {
-            for (int k = 0; k < mg_pool.n; ++k) {
-                if (mg_deque_stealable(&mg_pool.workers[k].deque)) {
-                    any_work = true;
-                    break;
-                }
-            }
-        }
-        if (any_work) {
-            __atomic_store_n(&w->sleeping, 0, __ATOMIC_RELAXED);
-            pthread_mutex_unlock(&mg_pool.mu);
-            goto recheck;
-        }
-        mg_wmask_set(wid);
-        if (waitns >= 0) {
-            struct timespec ts = mg_ns_to_ts(mg_clock_ns() + waitns);
-            (void)pthread_cond_timedwait(&mg_pool.conds[wid], &mg_pool.mu, &ts);
-        } else {
-            (void)pthread_cond_wait(&mg_pool.conds[wid], &mg_pool.mu);
-        }
-        mg_wmask_clear(wid);
-        __atomic_store_n(&w->sleeping, 0, __ATOMIC_RELAXED);
-        pthread_mutex_unlock(&mg_pool.mu);
-    recheck:
-        f = mg_worker_pop(w);
-        if (f) return f;
         if (__atomic_load_n(&mg_pool.qlen, __ATOMIC_ACQUIRE) > 0) {
             f = mg_global_pop_batch(w);
             if (f) return f;
         }
         f = mg_worker_steal(wid, &seed);
         if (f) return f;
+
+        pthread_mutex_lock(&mg_pool.mu);
+        mg_pool_expire_locked();
+        if (mg_pool.q.len || w->inbox.len) {
+            pthread_mutex_unlock(&mg_pool.mu);
+            continue;
+        }
+        int64_t waitns = -1;
+        if (mg_pool.timer_len) {
+            waitns = mg_pool.timers[0]->wake_at - mg_mono_now_ns();
+            if (waitns < 0) waitns = 0;
+        }
+        mg_wmask_set(wid);
+        pthread_mutex_unlock(&mg_pool.mu);
+        mg_netpoll_poll(wid, waitns);
+        pthread_mutex_lock(&mg_pool.mu);
+        mg_wmask_clear(wid);
+        pthread_mutex_unlock(&mg_pool.mu);
     }
+    return NULL;
 }
 
 static void mg_pool_settle_park(mg_sched *s, mg_fiber *f) {
@@ -995,11 +881,15 @@ static void *mg_worker_main(void *raw) {
     mg_sched sched;
     memset(&sched, 0, sizeof(sched));
     sched.wid = wid;
+#if defined(MG_FIBER_TSAN)
+    sched.tsan_fiber = __tsan_get_current_fiber();
+#endif
     mg_sched_stack_bounds(&sched);
     for (;;) {
         mg_fiber *f = mg_worker_poll(wid, &sched);
+        if (!f) break;
         sched.poll++;
-        if (!f) continue;
+        f->owner_worker = wid;
         mg_sched_switch_in(&sched, f);
         if (f->exiting) mg_fiber_reap(f);
         else mg_pool_settle_park(&sched, f);
@@ -1014,7 +904,7 @@ MG_API uint64_t mg_rt_fibers_done = 0;
 
 #if defined(MG_FIBER_NATIVE)
 
-static MG_NO_ASAN MG_NOINLINE void mg_sched_switch_in(mg_sched *s, mg_fiber *f) {
+static MG_NO_ASAN MG_NO_TSAN MG_NOINLINE void mg_sched_switch_in(mg_sched *s, mg_fiber *f) {
     s->arena_buf = mg_arena_buf;
     s->arena_pos = mg_arena_pos;
     s->arena_growth = mg_growth;
@@ -1026,6 +916,9 @@ static MG_NO_ASAN MG_NOINLINE void mg_sched_switch_in(mg_sched *s, mg_fiber *f) 
     mg_cur_sched = s;
 #if defined(MG_FIBER_ASAN)
     __sanitizer_start_switch_fiber(&s->fake_stack, f->stack, f->stack_size);
+#endif
+#if defined(MG_FIBER_TSAN)
+    __tsan_switch_to_fiber(f->tsan_fiber, 0u);
 #endif
     mg_ctx_switch(&s->sp, f->sp);
 #if defined(MG_FIBER_ASAN)
@@ -1042,11 +935,14 @@ static MG_NO_ASAN MG_NOINLINE void mg_sched_switch_in(mg_sched *s, mg_fiber *f) 
     s->cur = NULL;
 }
 
-static MG_NO_ASAN MG_NOINLINE void mg_fiber_park(void) {
+static MG_NO_ASAN MG_NO_TSAN MG_NOINLINE void mg_fiber_park(void) {
     mg_fiber *f = mg_tls_cur_fiber();
     mg_sched *s = mg_tls_cur_sched();
 #if defined(MG_FIBER_ASAN)
     __sanitizer_start_switch_fiber(&f->fake_stack, s->stack_bottom, s->stack_size);
+#endif
+#if defined(MG_FIBER_TSAN)
+    __tsan_switch_to_fiber(s->tsan_fiber, 0u);
 #endif
     mg_ctx_switch(&f->sp, s->sp);
 #if defined(MG_FIBER_ASAN)
@@ -1054,13 +950,16 @@ static MG_NO_ASAN MG_NOINLINE void mg_fiber_park(void) {
 #endif
 }
 
-static MG_NO_ASAN MG_NOINLINE void mg_fiber_finish(void) {
+static MG_NO_ASAN MG_NO_TSAN MG_NOINLINE void mg_fiber_finish(void) {
     mg_fiber *f = mg_tls_cur_fiber();
     mg_sched *s = mg_tls_cur_sched();
     f->exiting = 1;
 #if defined(MG_FIBER_ASAN)
     f->fake_stack = NULL;
     __sanitizer_start_switch_fiber(NULL, s->stack_bottom, s->stack_size);
+#endif
+#if defined(MG_FIBER_TSAN)
+    __tsan_switch_to_fiber(s->tsan_fiber, 0u);
 #endif
     mg_ctx_switch(&f->sp, s->sp);
     for (;;) {
@@ -1091,6 +990,9 @@ static void mg_sched_stack_bounds(mg_sched *s) {
 }
 
 static void mg_fiber_reap(mg_fiber *f) {
+#if defined(MG_FIBER_TSAN)
+    __tsan_destroy_fiber(f->tsan_fiber);
+#endif
     __atomic_fetch_add(&mg_rt_fibers_done, UINT64_C(1), __ATOMIC_RELAXED);
 #if defined(MG_TELEMETRY_ENABLED)
     mg_rt_fiber_done();
@@ -1186,9 +1088,17 @@ static int mg_pool_thread_count(void) {
         long v = strtol(env, NULL, 10);
         if (v >= 1 && v <= 256) return (int)v;
     }
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    long n = 0;
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        n = (long)CPU_COUNT(&set);
+    }
+#endif
+    if (n < 1) n = sysconf(_SC_NPROCESSORS_ONLN);
     if (n < 1) n = 1;
-    if (n > 8) n = 8;
+    if (n > 256) n = 256;
     return (int)n;
 }
 
@@ -1196,30 +1106,16 @@ static int mg_pool_thread_count(void) {
 static void mg_pool_init(void) {
     int n = mg_pool_thread_count();
     mg_pool.workers = (mg_worker *)calloc((size_t)n + 1u, sizeof(mg_worker));
-    mg_pool.conds = (pthread_cond_t *)calloc((size_t)n, sizeof(pthread_cond_t));
-    if (__builtin_expect(!mg_pool.workers || !mg_pool.conds, 0)) mg_panic("out of memory");
+    if (!mg_pool.workers) mg_panic("out of memory");
     mg_pool.n = n;
     mg_pool.next_worker = 0;
     for (int i = 0; i < 4; ++i) mg_pool.wmask[i] = 0u;
     pthread_mutex_init(&mg_pool.mu, NULL);
-    __atomic_store_n(&mg_pool.rng, 0x9e3779b97f4a7c15ull, __ATOMIC_RELAXED);
+    mg_netpoll_init();
     for (int i = 0; i < n; ++i) {
-        mg_cond_init(&mg_pool.conds[i]);
-        mg_worker *w = &mg_pool.workers[i];
-        __atomic_store_n(&w->deque.top, 0u, __ATOMIC_RELAXED);
-        __atomic_store_n(&w->deque.bottom, 0u, __ATOMIC_RELAXED);
-        __atomic_store_n(&w->runnext, NULL, __ATOMIC_RELAXED);
-        __atomic_store_n(&w->sleeping, 0, __ATOMIC_RELAXED);
-    }
-    for (int i = 0; i < n; ++i) {
-        pthread_t tid;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        if (pthread_create(&tid, &attr, mg_worker_main, (void *)(intptr_t)i) != 0) {
+        if (pthread_create(&mg_pool.workers[i].thread, NULL, mg_worker_main, (void *)(intptr_t)i) != 0) {
             mg_panic("cannot spawn thread");
         }
-        pthread_attr_destroy(&attr);
     }
 }
 #else
@@ -1367,267 +1263,397 @@ MG_API void mg_fiber_sleep_ms(int64_t ms) {
 static inline void mg_sleep_ms(int64_t ms) { mg_fiber_sleep_ms(ms); }
 #endif
 
-#if defined(MG_FIBER_NATIVE)
-
-static pthread_once_t mg_netpoll_once = PTHREAD_ONCE_INIT;
-
+#if defined(MG_FIBER_NATIVE) || defined(MG_FIBER_KQUEUE)
+enum { MG_NETPOLL_READ = 1, MG_NETPOLL_WRITE = 2 };
 
 typedef struct mg_fdwait {
-    int fd;
-    uint32_t events;
-    int delivered;
     mg_waitq wq;
     struct mg_fdwait *next;
+    struct mg_fdwait **prev;
+    int fd;
+    size_t timer;
+    int64_t deadline;
+    bool delivered;
 } mg_fdwait;
 
-static struct {
+typedef struct mg_fdslot {
+    mg_fdwait *wait[2];
+    uint32_t generation;
+    unsigned registered;
+} mg_fdslot;
+
+typedef struct mg_netpoll_shard {
     pthread_mutex_t mu;
-    int epfd;
+    int queue;
+#if defined(MG_FIBER_NATIVE)
     int wakefd;
-    pthread_t tid;
-    int started;
-    int stop;
-    mg_fdwait **fd_slots;
-    size_t fd_cap;
-} mg_netpoll = { PTHREAD_MUTEX_INITIALIZER, -1, -1, 0, 0, 0, NULL, 0u };
+#else
+    pthread_t thread;
+#endif
+    mg_fdslot *slots;
+    size_t cap;
+    mg_fdwait **timers;
+    size_t timer_len;
+    size_t timer_cap;
+} mg_netpoll_shard;
 
-static void mg_netpoll_lock(void) { pthread_mutex_lock(&mg_netpoll.mu); }
-static void mg_netpoll_unlock(void) { pthread_mutex_unlock(&mg_netpoll.mu); }
+static mg_netpoll_shard *mg_netpoll_shards;
+static unsigned mg_netpoll_count;
+#if defined(MG_FIBER_KQUEUE)
+static pthread_once_t mg_netpoll_once = PTHREAD_ONCE_INIT;
+static int mg_netpoll_stopping;
+#endif
 
-static void mg_netpoll_ensure_slot_locked(int fd) {
-    if (fd < 0) return;
-    size_t need = (size_t)fd + 1u;
-    if (need <= mg_netpoll.fd_cap) return;
-    size_t ncap = mg_netpoll.fd_cap ? mg_netpoll.fd_cap : 64u;
-    while (ncap < need) ncap *= 2u;
-    mg_fdwait **next = (mg_fdwait **)realloc(mg_netpoll.fd_slots, ncap * sizeof(mg_fdwait *));
-    if (__builtin_expect(!next, 0)) mg_panic("out of memory");
-    memset(next + mg_netpoll.fd_cap, 0, (ncap - mg_netpoll.fd_cap) * sizeof(mg_fdwait *));
-    mg_netpoll.fd_slots = next;
-    mg_netpoll.fd_cap = ncap;
+static mg_netpoll_shard *mg_netpoll_owner(mg_netpoll_shard *shards, int fd) {
+    unsigned n = mg_netpoll_count;
+    return &shards[((unsigned)fd / n + (unsigned)fd % n) % n];
 }
 
-static void mg_netpoll_arm_locked(int fd) {
-    if (!mg_netpoll.started || fd < 0 || (size_t)fd >= mg_netpoll.fd_cap) return;
-    uint32_t mask = 0u;
-    for (mg_fdwait *it = mg_netpoll.fd_slots[fd]; it; it = it->next) {
-        if (!it->delivered) mask |= it->events;
-    }
-    if (mask == 0u) return;
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.events = mask | (uint32_t)EPOLLONESHOT;
-    ev.data.fd = fd;
-    if (epoll_ctl(mg_netpoll.epfd, EPOLL_CTL_MOD, fd, &ev) != 0 && errno == ENOENT) {
-        (void)epoll_ctl(mg_netpoll.epfd, EPOLL_CTL_ADD, fd, &ev);
-    }
+static mg_fdslot *mg_netpoll_slot(mg_netpoll_shard *sh, int fd) {
+    size_t index = (unsigned)fd / mg_netpoll_count;
+    return index < sh->cap ? &sh->slots[index] : NULL;
 }
 
-static void mg_netpoll_deliver(int fd, uint32_t events) {
-    mg_netpoll_lock();
-    if (fd < 0 || (size_t)fd >= mg_netpoll.fd_cap) {
-        mg_netpoll_unlock();
-        return;
-    }
-    if (events & (uint32_t)(EPOLLERR | EPOLLHUP)) {
-        (void)epoll_ctl(mg_netpoll.epfd, EPOLL_CTL_DEL, fd, NULL);
-    }
-    int woke_any = 0;
-    int remain = 0;
-    pthread_mutex_lock(&mg_pool.mu);
-    for (mg_fdwait *it = mg_netpoll.fd_slots[fd]; it; it = it->next) {
-        if (it->delivered) continue;
-        if ((events & it->events) || (events & (uint32_t)(EPOLLERR | EPOLLHUP | EPOLLRDHUP))) {
-            it->delivered = 1;
-            woke_any = 1;
-            while (it->wq.head) {
-                mg_fiber *f = it->wq.head;
-                mg_waitq_remove_locked(&it->wq, f);
-                mg_timer_clear_locked(f);
-                f->park_id++;
-                f->timed_out = 0;
-                mg_fiber_wake_locked(f);
+static mg_fdslot *mg_netpoll_grow(mg_netpoll_shard *sh, int fd) {
+    size_t index = (unsigned)fd / mg_netpoll_count;
+    if (index >= sh->cap) {
+        size_t cap = sh->cap ? sh->cap : 64u;
+        while (cap <= index) cap *= 2u;
+        mg_fdslot *slots = (mg_fdslot *)realloc(sh->slots, cap * sizeof(*slots));
+        if (!slots) mg_panic("out of memory");
+        memset(slots + sh->cap, 0, (cap - sh->cap) * sizeof(*slots));
+        for (size_t i = 0; i < sh->cap; ++i) {
+            for (int dir = 0; dir < 2; ++dir) {
+                if (slots[i].wait[dir]) slots[i].wait[dir]->prev = &slots[i].wait[dir];
             }
+        }
+        sh->slots = slots;
+        sh->cap = cap;
+    }
+    return &sh->slots[index];
+}
+
+static bool mg_netpoll_arm(mg_netpoll_shard *sh, int fd, mg_fdslot *slot) {
+    if (++slot->generation == 0) ++slot->generation;
+    unsigned mask = (slot->wait[0] ? MG_NETPOLL_READ : 0u) | (slot->wait[1] ? MG_NETPOLL_WRITE : 0u);
+    uint64_t key = ((uint64_t)slot->generation << 32) | (uint32_t)fd;
+#if defined(MG_FIBER_NATIVE)
+    if (!mask) {
+        if (slot->registered) (void)epoll_ctl(sh->queue, EPOLL_CTL_DEL, fd, NULL);
+        slot->registered = 0;
+        return true;
+    }
+    struct epoll_event ev = {
+        .events = EPOLLONESHOT | ((mask & MG_NETPOLL_READ) ? EPOLLIN | EPOLLRDHUP : 0u)
+            | ((mask & MG_NETPOLL_WRITE) ? EPOLLOUT : 0u),
+        .data.u64 = key,
+    };
+    if (epoll_ctl(sh->queue, slot->registered ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, fd, &ev) != 0) return false;
+    slot->registered = mask;
+    return true;
+#else
+    bool ok = true;
+    for (unsigned dir = 0; dir < 2; ++dir) {
+        unsigned bit = 1u << dir;
+        if (!((slot->registered | mask) & bit)) continue;
+        struct kevent ev;
+        EV_SET(&ev, (uintptr_t)fd, dir ? EVFILT_WRITE : EVFILT_READ,
+            (mask & bit) ? EV_ADD | EV_ENABLE | EV_DISPATCH : EV_DELETE, 0, 0, (void *)(uintptr_t)key);
+        if (kevent(sh->queue, &ev, 1, NULL, 0, NULL) == 0 || (!(mask & bit) && errno == ENOENT)) {
+            slot->registered = (slot->registered & ~bit) | (mask & bit);
         } else {
-            remain = 1;
+            ok = false;
         }
     }
-    pthread_mutex_unlock(&mg_pool.mu);
-    if (remain && !(events & (uint32_t)(EPOLLERR | EPOLLHUP))) {
-        mg_netpoll_arm_locked(fd);
-    }
-    (void)woke_any;
-    mg_netpoll_unlock();
+    return ok;
+#endif
 }
 
-static MG_UNUSED void *mg_netpoll_main(void *raw) {
-    (void)raw;
-    struct epoll_event evs[64];
-    for (;;) {
-        int n = epoll_wait(mg_netpoll.epfd, evs, 64, -1);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        for (int i = 0; i < n; ++i) {
-            int fd = evs[i].data.fd;
-            if (fd == mg_netpoll.wakefd) {
-                uint64_t tmp = 0u;
-                ssize_t r = read(mg_netpoll.wakefd, &tmp, sizeof(tmp));
-                (void)r;
-                continue;
-            }
-            mg_netpoll_deliver(fd, evs[i].events);
-        }
-        mg_netpoll_lock();
-        int stopping = mg_netpoll.stop;
-        mg_netpoll_unlock();
-        if (stopping) break;
+static void mg_netpoll_timer_sift(mg_netpoll_shard *sh, size_t n) {
+    mg_fdwait **heap = sh->timers;
+    mg_fdwait *w = heap[n];
+    while (n > 1u && w->deadline < heap[n / 2u]->deadline) {
+        heap[n] = heap[n / 2u];
+        heap[n]->timer = n;
+        n /= 2u;
     }
+    while (n <= sh->timer_len / 2u) {
+        size_t child = n * 2u;
+        if (child < sh->timer_len && heap[child + 1u]->deadline < heap[child]->deadline) ++child;
+        if (w->deadline <= heap[child]->deadline) break;
+        heap[n] = heap[child];
+        heap[n]->timer = n;
+        n = child;
+    }
+    heap[n] = w;
+    w->timer = n;
+}
+
+static void mg_netpoll_timer_push(mg_netpoll_shard *sh, mg_fdwait *w) {
+    if (sh->timer_len + 1u >= sh->timer_cap) {
+        size_t cap = sh->timer_cap ? sh->timer_cap * 2u : 16u;
+        mg_fdwait **heap = (mg_fdwait **)realloc(sh->timers, cap * sizeof(*heap));
+        if (!heap) mg_panic("out of memory");
+        sh->timers = heap;
+        sh->timer_cap = cap;
+    }
+    sh->timers[++sh->timer_len] = w;
+    mg_netpoll_timer_sift(sh, sh->timer_len);
+}
+
+static void mg_netpoll_take(mg_netpoll_shard *sh, mg_fdwait *w, mg_fdwait **ready, bool delivered) {
+    if (w->next) w->next->prev = w->prev;
+    *w->prev = w->next;
+    if (w->timer) {
+        size_t n = w->timer;
+        mg_fdwait *last = sh->timers[sh->timer_len--];
+        if (n <= sh->timer_len) {
+            sh->timers[n] = last;
+            mg_netpoll_timer_sift(sh, n);
+        }
+    }
+    w->delivered = delivered;
+    w->next = *ready;
+    *ready = w;
+}
+
+static void mg_netpoll_collect(mg_netpoll_shard *sh, mg_fdslot *slot, unsigned mask, mg_fdwait **ready, bool delivered) {
+    for (unsigned dir = 0; dir < 2; ++dir) {
+        if (!(mask & (1u << dir))) continue;
+        while (slot->wait[dir]) mg_netpoll_take(sh, slot->wait[dir], ready, delivered);
+    }
+}
+
+static void mg_netpoll_update(mg_netpoll_shard *sh, int fd, mg_fdslot *slot, mg_fdwait **ready) {
+    if (mg_netpoll_arm(sh, fd, slot)) return;
+    mg_netpoll_collect(sh, slot, MG_NETPOLL_READ | MG_NETPOLL_WRITE, ready, false);
+    (void)mg_netpoll_arm(sh, fd, slot);
+}
+
+static void mg_netpoll_wake(mg_fdwait *ready, int wid) {
+#if !defined(MG_FIBER_NATIVE)
+    (void)wid;
+#endif
+    if (!ready) return;
+    MG_POOL_LOCK();
+    do {
+        mg_fdwait *w = ready;
+        ready = w->next;
+        mg_fiber *f = w->wq.head;
+        mg_waitq_remove_locked(&w->wq, f);
+        f->park_id++;
+#if defined(MG_FIBER_NATIVE)
+        if (wid >= 0 && f->state == MG_F_PARKED) {
+            f->state = MG_F_RUNNABLE;
+            if (!mg_deque_push(&mg_pool.workers[wid].deque, f)) mg_pool_global_push_locked(f);
+            continue;
+        }
+#endif
+        mg_fiber_wake_locked(f);
+    } while (ready);
+    MG_POOL_UNLOCK();
+}
+
+static void mg_netpoll_notify(int wid) {
+    mg_netpoll_shard *sh = &mg_netpoll_shards[wid];
+#if defined(MG_FIBER_NATIVE)
+    uint64_t one = 1u;
+    ssize_t n;
+    do { n = write(sh->wakefd, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
+#else
+    struct kevent ev;
+    EV_SET(&ev, 1u, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    (void)kevent(sh->queue, &ev, 1, NULL, 0, NULL);
+#endif
+}
+
+static void mg_netpoll_poll(int wid, int64_t waitns) {
+    mg_netpoll_shard *sh = &mg_netpoll_shards[wid];
+    pthread_mutex_lock(&sh->mu);
+    if (sh->timer_len) {
+        int64_t left = sh->timers[1]->deadline - mg_mono_now_ns();
+        if (left < 0) left = 0;
+        if (waitns < 0 || left < waitns) waitns = left;
+    }
+    pthread_mutex_unlock(&sh->mu);
+
+#if defined(MG_FIBER_NATIVE)
+    struct epoll_event events[64];
+    int wait = waitns < 0 ? -1 : waitns >= INT64_C(60000000000) ? 60000 : (int)((waitns + 999999) / 1000000);
+    int count = epoll_wait(sh->queue, events, 64, wait);
+#else
+    struct kevent events[64];
+    struct timespec wait;
+    if (waitns >= 0) wait = mg_ns_to_ts(waitns);
+    int count = kevent(sh->queue, NULL, 0, events, 64, waitns < 0 ? NULL : &wait);
+#endif
+    mg_fdwait *ready = NULL;
+    pthread_mutex_lock(&sh->mu);
+    for (int i = 0; i < count; ++i) {
+#if defined(MG_FIBER_NATIVE)
+        uint64_t key = events[i].data.u64;
+        if (!key) {
+            uint64_t count;
+            ssize_t r = read(sh->wakefd, &count, sizeof(count));
+            (void)r;
+            continue;
+        }
+        uint32_t flags = events[i].events;
+        unsigned mask = ((flags & (EPOLLIN | EPOLLRDHUP)) ? MG_NETPOLL_READ : 0u)
+            | ((flags & EPOLLOUT) ? MG_NETPOLL_WRITE : 0u);
+        if (flags & (EPOLLERR | EPOLLHUP)) mask = MG_NETPOLL_READ | MG_NETPOLL_WRITE;
+#else
+        if (events[i].filter == EVFILT_USER) continue;
+        uint64_t key = (uintptr_t)events[i].udata;
+        unsigned mask = events[i].filter == EVFILT_READ ? MG_NETPOLL_READ : MG_NETPOLL_WRITE;
+#endif
+        int fd = (int)(uint32_t)key;
+        mg_fdslot *slot = mg_netpoll_slot(sh, fd);
+        if (!slot || (uint32_t)(key >> 32) != slot->generation) continue;
+        mg_netpoll_collect(sh, slot, mask, &ready, true);
+        if (slot->wait[0] || slot->wait[1]) mg_netpoll_update(sh, fd, slot, &ready);
+    }
+    if (sh->timer_len) {
+        int64_t now = mg_mono_now_ns();
+        while (sh->timer_len && sh->timers[1]->deadline <= now) {
+            mg_fdwait *w = sh->timers[1];
+            int fd = w->fd;
+            mg_netpoll_take(sh, w, &ready, false);
+            mg_netpoll_update(sh, fd, mg_netpoll_slot(sh, fd), &ready);
+        }
+    }
+    pthread_mutex_unlock(&sh->mu);
+    mg_netpoll_wake(ready, wid);
+}
+
+#if defined(MG_FIBER_KQUEUE)
+static void *mg_netpoll_main(void *raw) {
+    int wid = (int)(intptr_t)raw;
+    while (!__atomic_load_n(&mg_netpoll_stopping, __ATOMIC_ACQUIRE)) mg_netpoll_poll(wid, -1);
     return NULL;
+}
+#endif
+
+static void mg_netpoll_stop(void) {
+    __atomic_store_n(&mg_netpoll_stopping, 1, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < mg_netpoll_count; ++i) mg_netpoll_notify((int)i);
+    for (unsigned i = 0; i < mg_netpoll_count; ++i) {
+        mg_netpoll_shard *sh = &mg_netpoll_shards[i];
+#if defined(MG_FIBER_NATIVE)
+        (void)pthread_join(mg_pool.workers[i].thread, NULL);
+        close(sh->wakefd);
+#else
+        (void)pthread_join(sh->thread, NULL);
+#endif
+        close(sh->queue);
+        free(sh->slots);
+        free(sh->timers);
+        pthread_mutex_destroy(&sh->mu);
+    }
 }
 
 static void mg_netpoll_init(void) {
-    int epfd = epoll_create1(EPOLL_CLOEXEC);
-    if (epfd < 0) return;
-    int wakefd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (wakefd < 0) {
-        close(epfd);
-        return;
-    }
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.events = (uint32_t)(EPOLLIN | EPOLLERR | EPOLLHUP);
-    ev.data.fd = wakefd;
-    if (epoll_ctl(epfd, EPOLL_CTL_ADD, wakefd, &ev) != 0) {
-        close(wakefd);
-        close(epfd);
-        return;
-    }
-    mg_netpoll.epfd = epfd;
-    mg_netpoll.wakefd = wakefd;
-    mg_netpoll.stop = 0;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&mg_netpoll.tid, &attr, mg_netpoll_main, NULL) != 0) {
-        pthread_attr_destroy(&attr);
-        close(wakefd);
-        close(epfd);
-        mg_netpoll.epfd = -1;
-        mg_netpoll.wakefd = -1;
-        return;
-    }
-    pthread_attr_destroy(&attr);
-    mg_netpoll.started = 1;
-}
-
-#endif
-
-static void mg_netpoll_stop_atexit(void) MG_UNUSED;
-
-static void mg_netpoll_stop_atexit(void) {
 #if defined(MG_FIBER_NATIVE)
-    mg_netpoll_lock();
-    if (mg_netpoll.started) {
-        mg_netpoll.stop = 1;
-        if (mg_netpoll.wakefd >= 0) {
-            uint64_t one = 1u;
-            ssize_t n = write(mg_netpoll.wakefd, &one, sizeof(one));
-            (void)n;
+    unsigned count = (unsigned)mg_pool.n;
+#else
+    unsigned count = (unsigned)mg_pool_thread_count();
+#endif
+    mg_netpoll_shard *shards = (mg_netpoll_shard *)calloc(count, sizeof(*shards));
+    if (!shards) mg_panic("out of memory");
+    for (unsigned i = 0; i < count; ++i) {
+        mg_netpoll_shard *sh = &shards[i];
+        pthread_mutex_init(&sh->mu, NULL);
+#if defined(MG_FIBER_NATIVE)
+        sh->queue = epoll_create1(EPOLL_CLOEXEC);
+        sh->wakefd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        struct epoll_event ev = { .events = EPOLLIN, .data.u64 = 0 };
+        if (sh->queue < 0 || sh->wakefd < 0 || epoll_ctl(sh->queue, EPOLL_CTL_ADD, sh->wakefd, &ev) < 0) {
+            mg_panic("cannot start network poller");
+        }
+#else
+        sh->queue = kqueue();
+        struct kevent ev;
+        EV_SET(&ev, 1u, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+        if (sh->queue < 0 || fcntl(sh->queue, F_SETFD, FD_CLOEXEC) < 0
+            || kevent(sh->queue, &ev, 1, NULL, 0, NULL) < 0) mg_panic("cannot start network poller");
+#endif
+    }
+    mg_netpoll_count = count;
+    __atomic_store_n(&mg_netpoll_shards, shards, __ATOMIC_RELEASE);
+#if defined(MG_FIBER_KQUEUE)
+    for (unsigned i = 0; i < count; ++i) {
+        if (pthread_create(&shards[i].thread, NULL, mg_netpoll_main, (void *)(intptr_t)i) != 0) {
+            mg_panic("cannot start network poller");
         }
     }
-    mg_netpoll_unlock();
 #endif
+    atexit(mg_netpoll_stop);
 }
+#endif
 
-static void mg_netpoll_start(void) MG_UNUSED;
 static void mg_netpoll_forget_fd(int fd) MG_UNUSED;
-static bool mg_await_fd(int fd, int want_write, int64_t timeout_ms) MG_UNUSED;
-
-static void mg_netpoll_start(void) {
-#if defined(MG_FIBER_NATIVE)
-    pthread_once(&mg_netpoll_once, mg_netpoll_init);
-#endif
-}
-
 static void mg_netpoll_forget_fd(int fd) {
-#if defined(MG_FIBER_NATIVE)
-    if (fd < 0) return;
-    mg_netpoll_lock();
-    if (mg_netpoll.started && mg_netpoll.epfd >= 0) {
-        (void)epoll_ctl(mg_netpoll.epfd, EPOLL_CTL_DEL, fd, NULL);
-    }
-    if ((size_t)fd < mg_netpoll.fd_cap) {
-        pthread_mutex_lock(&mg_pool.mu);
-        for (mg_fdwait *it = mg_netpoll.fd_slots[fd]; it; it = it->next) {
-            if (it->delivered) continue;
-            it->delivered = 1;
-            while (it->wq.head) {
-                mg_fiber *f = it->wq.head;
-                mg_waitq_remove_locked(&it->wq, f);
-                mg_timer_clear_locked(f);
-                f->park_id++;
-                f->timed_out = 0;
-                mg_fiber_wake_locked(f);
-            }
+#if defined(MG_FIBER_NATIVE) || defined(MG_FIBER_KQUEUE)
+    mg_netpoll_shard *shards = __atomic_load_n(&mg_netpoll_shards, __ATOMIC_ACQUIRE);
+    if (fd >= 0 && shards && !__atomic_load_n(&mg_netpoll_stopping, __ATOMIC_ACQUIRE)) {
+        mg_netpoll_shard *sh = mg_netpoll_owner(shards, fd);
+        mg_fdwait *ready = NULL;
+        pthread_mutex_lock(&sh->mu);
+        mg_fdslot *slot = mg_netpoll_slot(sh, fd);
+        if (slot && slot->registered) {
+            mg_netpoll_collect(sh, slot, MG_NETPOLL_READ | MG_NETPOLL_WRITE, &ready, false);
+            (void)mg_netpoll_arm(sh, fd, slot);
         }
-        pthread_mutex_unlock(&mg_pool.mu);
+        pthread_mutex_unlock(&sh->mu);
+        mg_netpoll_wake(ready, -1);
     }
-    mg_netpoll_unlock();
 #else
     (void)fd;
 #endif
 }
 
+static bool mg_await_fd(int fd, int want_write, int64_t timeout_ms) MG_UNUSED;
 static bool mg_await_fd(int fd, int want_write, int64_t timeout_ms) {
     if (fd < 0) return false;
-#if defined(MG_FIBER_NATIVE)
-    if (mg_in_fiber()) {
-        mg_netpoll_start();
-        if (mg_netpoll.started) {
-            mg_fdwait w;
-            memset(&w, 0, sizeof(w));
-            w.fd = fd;
-            w.events = (uint32_t)(want_write ? EPOLLOUT : EPOLLIN)
-                | (uint32_t)(EPOLLRDHUP | EPOLLERR | EPOLLHUP);
-            int64_t deadline_ns = INT64_MAX;
-            if (timeout_ms >= 0) {
-                int64_t now = mg_mono_now_ns();
-                int64_t add = timeout_ms > (INT64_MAX / INT64_C(1000000))
-                    ? (INT64_MAX - now)
-                    : timeout_ms * INT64_C(1000000);
-                deadline_ns = (add > INT64_MAX - now) ? INT64_MAX : (now + add);
-            }
-            mg_waiter_enqueue_ns(&w.wq, deadline_ns);
-            mg_netpoll_lock();
-            mg_netpoll_ensure_slot_locked(fd);
-            w.next = mg_netpoll.fd_slots[fd];
-            mg_netpoll.fd_slots[fd] = &w;
-            mg_netpoll_arm_locked(fd);
-            mg_netpoll_unlock();
-            (void)mg_waiter_suspend();
-            int delivered = 0;
-            mg_netpoll_lock();
-            if ((size_t)fd < mg_netpoll.fd_cap) {
-                for (mg_fdwait **ps = &mg_netpoll.fd_slots[fd]; *ps; ps = &(*ps)->next) {
-                    if (*ps == &w) { *ps = w.next; break; }
-                }
-            }
-            pthread_mutex_lock(&mg_pool.mu);
-            delivered = w.delivered;
-            while (w.wq.head) mg_waitq_remove_locked(&w.wq, w.wq.head);
-            pthread_mutex_unlock(&mg_pool.mu);
-            if (!delivered && (size_t)fd < mg_netpoll.fd_cap && mg_netpoll.fd_slots[fd]) {
-                mg_netpoll_arm_locked(fd);
-            }
-            mg_netpoll_unlock();
-            return delivered != 0;
-        }
-    }
-#else
-    (void)want_write;
+#if defined(MG_FIBER_NATIVE) || defined(MG_FIBER_KQUEUE)
+    if (mg_in_fiber() && timeout_ms != 0) {
+#if defined(MG_FIBER_KQUEUE)
+        pthread_once(&mg_netpoll_once, mg_netpoll_init);
 #endif
+        mg_netpoll_shard *sh = mg_netpoll_owner(mg_netpoll_shards, fd);
+        mg_fdwait w = { .fd = fd, .deadline = INT64_MAX };
+        if (timeout_ms > 0) {
+            int64_t now = mg_mono_now_ns();
+            if (timeout_ms <= (INT64_MAX - now) / INT64_C(1000000)) w.deadline = now + timeout_ms * INT64_C(1000000);
+        }
+        mg_waiter_enqueue(&w.wq, -1);
+        mg_fdwait *ready = NULL;
+        pthread_mutex_lock(&sh->mu);
+        mg_fdslot *slot = mg_netpoll_grow(sh, fd);
+        int dir = want_write != 0;
+        w.next = slot->wait[dir];
+        w.prev = &slot->wait[dir];
+        if (w.next) w.next->prev = &w.next;
+        slot->wait[dir] = &w;
+        if (w.deadline != INT64_MAX) mg_netpoll_timer_push(sh, &w);
+        bool first = w.timer == 1u;
+        mg_netpoll_update(sh, fd, slot, &ready);
+        pthread_mutex_unlock(&sh->mu);
+        int wid = (int)(sh - mg_netpoll_shards);
+#if defined(MG_FIBER_NATIVE)
+        if (first && wid != mg_tls_cur_sched()->wid) mg_netpoll_notify(wid);
+#else
+        if (first) mg_netpoll_notify(wid);
+#endif
+        mg_netpoll_wake(ready, -1);
+        (void)mg_waiter_suspend();
+        return w.delivered;
+    }
+#endif
+    if (timeout_ms == 0) {
+        struct pollfd pfd = { .fd = fd, .events = (short)(want_write ? POLLOUT : POLLIN) };
+        return poll(&pfd, 1, 0) > 0;
+    }
     int64_t deadline_ns = INT64_MAX;
     if (timeout_ms >= 0) {
         int64_t now = mg_mono_now_ns();
@@ -1694,6 +1720,9 @@ MG_API mg_fiber *mg_fiber_spawn(void *(*entry)(void *), void *arg, const char *f
     frame[0] = ((uint64_t)0x037Fu << 32) | (uint64_t)0x1F80u;
     frame[7] = (uint64_t)(uintptr_t)&mg_fiber_trampoline;
     f->sp = (void *)frame;
+#if defined(MG_FIBER_TSAN)
+    f->tsan_fiber = __tsan_create_fiber(0);
+#endif
     mg_fiber_queue(f);
 #else
     if (pthread_create(&f->tid, NULL, mg_fiber_thread_main, f) != 0) mg_panic("cannot spawn thread");

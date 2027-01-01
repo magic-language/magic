@@ -607,6 +607,235 @@ pub(super) fn expr_reads_local(e: &MirExpr, target: usize) -> bool {
     }
 }
 
+fn plain_scalar(ty: &Type) -> bool {
+    ty.is_numeric() || *ty == Type::Bool
+}
+
+pub(super) fn is_borrowable_place(expr: &MirExpr) -> bool {
+    match &expr.kind {
+        MirExprKind::Local(_) => true,
+        MirExprKind::FieldGet { base, .. } => is_borrowable_place(base),
+        MirExprKind::SliceGet { slice, idx, .. } => {
+            matches!(slice.ty, Type::List(_) | Type::Array(..))
+                && is_borrowable_place(slice)
+                && readonly_index(idx)
+        }
+        _ => false,
+    }
+}
+
+fn readonly_index(expr: &MirExpr) -> bool {
+    match &expr.kind {
+        MirExprKind::Local(_) | MirExprKind::ConstInt(_) => true,
+        MirExprKind::BinOp { lhs, rhs, .. } => readonly_index(lhs) && readonly_index(rhs),
+        MirExprKind::UnaryOp { expr, .. } | MirExprKind::Cast { expr, .. } => readonly_index(expr),
+        _ => false,
+    }
+}
+
+pub(super) fn borrowed_struct_functions<'a>(
+    funcs: &HashMap<&'a str, &MirFunc>,
+    eligible: &HashSet<&str>,
+    managed_structs: &HashSet<String>,
+) -> HashSet<&'a str> {
+    let mut readers: HashSet<_> = funcs.iter().filter_map(|(&name, f)| {
+        let borrowable = |ty: &Type| matches!(ty, Type::Struct(s) if managed_structs.contains(s));
+        (eligible.contains(name) && f.extern_c.is_none() && plain_scalar(&f.ret)
+            && f.params.iter().any(|p| borrowable(&p.ty))
+            && f.params.iter().all(|p| !p.is_mut && (plain_scalar(&p.ty) || borrowable(&p.ty))))
+            .then_some(name)
+    }).collect();
+    loop {
+        let rejected: Vec<_> = readers.iter().copied()
+            .filter(|name| !scalar_reader_block(&funcs[name].body, funcs[name], &readers))
+            .collect();
+        if rejected.is_empty() {
+            return readers;
+        }
+        for name in rejected {
+            readers.remove(name);
+        }
+    }
+}
+
+fn scalar_reader_block(stmts: &[MirStmt], f: &MirFunc, readers: &HashSet<&str>) -> bool {
+    let read = |expr| scalar_reader_expr(expr, readers);
+    let block = |stmts| scalar_reader_block(stmts, f, readers);
+    stmts.iter().all(|stmt| match stmt {
+        MirStmt::Assign { dst, expr, .. } => plain_scalar(&f.locals[*dst].ty) && read(expr),
+        MirStmt::If { cond, then_body, else_body } => read(cond) && block(then_body) && block(else_body),
+        MirStmt::While { cond, step, body } => read(cond) && block(step) && block(body),
+        MirStmt::Return { val: Some(expr), .. } | MirStmt::Assert { cond: expr, .. } => read(expr),
+        MirStmt::Break { .. } | MirStmt::Continue { .. } => true,
+        _ => false,
+    })
+}
+
+fn scalar_reader_expr(expr: &MirExpr, readers: &HashSet<&str>) -> bool {
+    if !plain_scalar(&expr.ty) {
+        return false;
+    }
+    let read = |expr| scalar_reader_expr(expr, readers);
+    match &expr.kind {
+        MirExprKind::ConstInt(_) | MirExprKind::ConstFloat(_) | MirExprKind::ConstBool(_)
+        | MirExprKind::Zero | MirExprKind::Local(_) => true,
+        MirExprKind::BinOp { lhs, rhs, .. } => read(lhs) && read(rhs),
+        MirExprKind::UnaryOp { expr, .. } | MirExprKind::Cast { expr, .. } => read(expr),
+        MirExprKind::SliceLen { slice } => matches!(slice.ty, Type::List(_) | Type::Array(..))
+            && is_borrowable_place(slice),
+        MirExprKind::FieldGet { .. } | MirExprKind::SliceGet { .. } => is_borrowable_place(expr),
+        MirExprKind::Call { func, args } => readers.contains(func.as_str()) && args.iter().all(|arg| {
+            arg.mut_place.is_none()
+                && if matches!(arg.expr.ty, Type::Struct(_)) {
+                    is_borrowable_place(&arg.expr)
+                } else {
+                    read(&arg.expr)
+                }
+        }),
+        MirExprKind::If { cond, then_expr, else_expr } => read(cond) && read(then_expr) && read(else_expr),
+        _ => false,
+    }
+}
+
+pub(super) fn is_scalar_atom(expr: &MirExpr) -> bool {
+    plain_scalar(&expr.ty) && matches!(expr.kind, MirExprKind::Local(_) | MirExprKind::ConstBool(_)
+        | MirExprKind::ConstInt(_) | MirExprKind::ConstFloat(_))
+}
+
+pub(super) struct SliceReservation {
+    pub local: usize,
+    pub elem: CType,
+    pub len: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Moves {
+    pub reads: HashMap<*const MirExpr, bool>,
+    pub no_cleanup: HashSet<usize>,
+    pub reserve_before: HashMap<*const MirStmt, Vec<SliceReservation>>,
+    pub reserved_lists: HashMap<*const MirExpr, usize>,
+}
+
+pub(super) fn collect_moves(stmts: &[MirStmt], f: &MirFunc, ctx: &CEmitCtx, out: &mut Moves) {
+    let mut owned = HashMap::new();
+    for (i, stmt) in stmts.iter().enumerate() {
+        let transfer = |local| -> Option<bool> {
+            let start = *owned.get(&local)?;
+            let between = &stmts[start..i];
+            if between.iter().chain(&stmts[i + 1..]).any(|s| stmt_uses_local(s, local)) {
+                return None;
+            }
+            let needs_reset = !between.iter().all(|s| {
+                matches!(s, MirStmt::Assign { expr, .. } if !expr_has_try(expr))
+            });
+            Some(needs_reset)
+        };
+        match stmt {
+            MirStmt::Assign { dst, is_decl: true, expr } => {
+                find_moves(expr, &|local| {
+                    (local != *dst).then(|| transfer(local)).flatten()
+                        .map(|needs_reset| needs_reset || expr_has_try(expr))
+                }, out);
+                if ctx.needs_rc(&CType::from_mir(&f.locals[*dst].ty)) {
+                    owned.insert(*dst, i + 1);
+                }
+            }
+            MirStmt::Return { val: Some(expr), .. } => {
+                find_moves(expr, &|local| {
+                    transfer(local).map(|needs_reset| needs_reset || expr_has_try(expr))
+                }, out);
+            }
+            MirStmt::If { then_body, else_body, .. } => {
+                collect_moves(then_body, f, ctx, out);
+                collect_moves(else_body, f, ctx, out);
+            }
+            MirStmt::While { body, .. } | MirStmt::ArenaScope { body }
+            | MirStmt::LockScope { body, .. } => collect_moves(body, f, ctx, out),
+            MirStmt::Match { arms, .. } => {
+                for arm in arms {
+                    collect_moves(&arm.body, f, ctx, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    if ctx.small_slices {
+        reserve_owned_lists(stmts, ctx, out);
+    }
+}
+
+fn reserve_owned_lists(stmts: &[MirStmt], ctx: &CEmitCtx, out: &mut Moves) {
+    let mut producers = HashMap::new();
+    for (pos, stmt) in stmts.iter().enumerate() {
+        let MirStmt::Assign { dst, is_decl: true, expr } = stmt else { continue };
+        match &expr.kind {
+            MirExprKind::Call { .. } if out.no_cleanup.contains(dst) => {
+                producers.insert(*dst, pos);
+            }
+            MirExprKind::Local(src) if out.reads.get(&(expr as *const MirExpr)) == Some(&false) => {
+                if let Some(&start) = producers.get(src) {
+                    producers.insert(*dst, start);
+                }
+            }
+            MirExprKind::ListLit(items) => {
+                let Type::List(ty) = &expr.ty else { continue };
+                let elem = CType::from_mir(ty);
+                if elem == CType::U8 || ctx.growing.contains(&elem) || !ctx.needs_rc(&elem) {
+                    continue;
+                }
+                let mut first = pos;
+                for item in items {
+                    if let MirExprKind::Local(id) = item.kind
+                        && out.reads.get(&(item as *const MirExpr)) == Some(&false)
+                        && let Some(&start) = producers.get(&id)
+                    {
+                        first = first.min(start);
+                    } else {
+                        first = pos;
+                        break;
+                    }
+                }
+                if first < pos && stmts[first..pos].iter().all(|stmt| {
+                    matches!(stmt, MirStmt::Assign { is_decl: true, expr, .. } if !expr_has_try(expr))
+                }) {
+                    out.reserve_before.entry(&stmts[first]).or_default().push(
+                        SliceReservation { local: *dst, elem, len: items.len() },
+                    );
+                    out.reserved_lists.insert(expr, *dst);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn find_moves(expr: &MirExpr, transfer: &dyn Fn(usize) -> Option<bool>, out: &mut Moves) {
+    match &expr.kind {
+        MirExprKind::Local(id) => {
+            if let Some(needs_reset) = transfer(*id) {
+                out.reads.insert(expr, needs_reset);
+                if !needs_reset {
+                    out.no_cleanup.insert(*id);
+                }
+            }
+        }
+        MirExprKind::Construct { fields, .. } | MirExprKind::ListLit(fields)
+            if !matches!(expr.ty, Type::Array(..)) =>
+        {
+            for (i, field) in fields.iter().enumerate() {
+                find_moves(field, &|local| {
+                    if fields[..i].iter().chain(&fields[i + 1..]).any(|other| expr_reads_local(other, local)) {
+                        None
+                    } else {
+                        transfer(local)
+                    }
+                }, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn is_pure_place(e: &MirExpr) -> bool {
     match &e.kind {
         MirExprKind::Local(_) => true,
@@ -643,22 +872,16 @@ pub(super) fn collect_self_append<'a>(dst: usize, expr: &'a MirExpr) -> Option<V
     }
 }
 
-pub(super) fn emit_pure_place_lval(e: &MirExpr, f: &MirFunc) -> String {
+pub(super) fn emit_pure_place_lval(e: &MirExpr, f: &MirFunc, ctx: &CEmitCtx) -> String {
     match &e.kind {
-        MirExprKind::Local(id) => {
-            if is_mut_param_local(f, *id) {
-                format!("(*mg_l_{id})")
-            } else {
-                format!("mg_l_{id}")
-            }
-        }
+        MirExprKind::Local(id) => ctx.local_value(f, *id),
         MirExprKind::FieldGet { base, field_name, .. } => {
             if let MirExprKind::Local(id) = base.kind {
-                if is_mut_param_local(f, id) {
+                if is_mut_param_local(f, id) || ctx.borrows_struct(f, id) {
                     return format!("mg_l_{id}->mg_f_{field_name}");
                 }
             }
-            format!("({}).mg_f_{field_name}", emit_pure_place_lval(base, f))
+            format!("({}).mg_f_{field_name}", emit_pure_place_lval(base, f, ctx))
         }
         _ => unreachable!(),
     }
@@ -1973,23 +2196,30 @@ pub(super) fn emit_rc_helpers(
             }
             CType::Slice(inner) => {
                 let im = inner.mangle();
-                let _ = writeln!(c, "static __attribute__((noinline, cold)) void mg_free_{m}(mg_slhdr_{im} *h) {{");
+                let _ = writeln!(c, "static void mg_free_{m}(mg_slhdr_{im} *h) {{");
                 if ctx.needs_rc(inner) {
-                    let _ = writeln!(c, "    for (int64_t i = 0; i < h->len; ++i) mg_release_{im}(h->data[i]);");
+                    let _ = writeln!(c, "    const int64_t len = h->len; for (int64_t i = 0; i < len; ++i) mg_release_{im}(h->data[i]);");
                 }
                 if **inner == CType::U8 {
                     c.push_str("    if (h->data != (uint8_t *)(h + 1)) free(h->data);\n");
                 }
-                let _ = writeln!(c, "    free(h);");
+                let _ = writeln!(c, "    mg_slhdr_{im}_free(h);");
                 let _ = writeln!(c, "}}");
                 let _ = writeln!(
                     c,
                     "static inline {decl} mg_retain_{m}({decl} v) {{ if (v.owner) MG_RC_INC(v.owner); return v; }}"
                 );
-                let _ = writeln!(
-                    c,
-                    "static inline void mg_release_{m}({decl} v) {{ if (v.owner && __builtin_expect(MG_RC_DEC_IS_ZERO(v.owner), 0)) mg_free_{m}(v.owner); }}"
-                );
+                if ctx.single_threaded_release {
+                    let _ = writeln!(
+                        c,
+                        "static inline void mg_release_{m}({decl} v) {{ if (v.owner) {{ if (v.owner->rc == 1) mg_free_{m}(v.owner); else --v.owner->rc; }} }}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        c,
+                        "static inline void mg_release_{m}({decl} v) {{ if (v.owner && __builtin_expect(MG_RC_DEC_IS_ZERO(v.owner), 0)) mg_free_{m}(v.owner); }}"
+                    );
+                }
             }
             CType::Map(k, v) => {
                 let km = k.mangle();

@@ -441,7 +441,7 @@ pub(crate) fn is_builtin_call(name: &str) -> bool {
             | "rand_bytes" | "rand_u64" | "exec_run" | "exec_run_ex" | "exec_run_ctx" | "exec_spawn" | "exec_kill" | "proc_exec_kill" | "exec_wait"
             | "tcp_listen" | "tcp_local_port" | "tcp_accept" | "tcp_connect" | "tcp_read" | "tcp_close" | "tcp_write" | "tcp_set_timeout"
             | "http_respond" | "http_respond_bytes" | "http_respond_full" | "http_req_upgrade"
-            | "http_listen" | "http_local_port" | "http_accept" | "http_accept_timeout" | "http_close"
+            | "http_listen" | "http_local_port" | "http_shards" | "http_accept" | "http_accept_timeout" | "http_close"
             | "http_next" | "http_listen_config" | "http_shutdown" | "http_dispatch_request"
             | "ctx_background" | "ctx_with_cancel" | "ctx_with_timeout" | "ctx_cancel" | "ctx_is_done" | "ctx_err"
             | "ctx_remaining_ms" | "sleep_ctx" | "chan_recv_ctx" | "chan_send_ctx"
@@ -7972,7 +7972,7 @@ fn check_expr_inner(
                         | "ctx_remaining_ms" | "sleep_ctx" | "chan_recv_ctx" | "chan_send_ctx"
                         | "http_request_ctx" | "http_request_ctx_bytes" | "tcp_connect_ctx" | "tcp_read_ctx" | "http_req_context"
                         | "http_next" | "http_listen_config" | "http_shutdown" | "http_dispatch_request"
-                        | "http_accept" | "http_accept_timeout" | "http_close" | "http_stream_start" | "http_stream_start_keep_alive" | "http_stream_write" | "http_stream_write_bytes" | "http_stream_end" | "http_stream_finish"
+                        | "http_accept" | "http_accept_timeout" | "http_shards" | "http_close" | "http_stream_start" | "http_stream_start_keep_alive" | "http_stream_write" | "http_stream_write_bytes" | "http_stream_end" | "http_stream_finish"
                         | "http_get" | "http_post" | "http_request" | "http_request_timeout"
                         | "http_client_open" | "http_client_open_bytes" | "http_client_read" | "http_client_close"
                         | "http_req_body_bytes" | "http_req_body" | "http_req_method" | "http_req_path" | "http_req_query"
@@ -9081,11 +9081,29 @@ fn check_expr_inner(
                     let ok = if name == "http_shutdown" { Type::Bool } else { Type::I64 };
                     return (Type::Result(Box::new(ok), Box::new(Type::Str)), 0);
                 }
+                "http_shards" => {
+                    if !ctx.in_spec && !has_cap(ctx.needs, "net", info) {
+                        err(diags, "missing_capability", expr.line, ctx.func, "http_shards requires needs { net }");
+                    }
+                    if ctx.current_file != Some("std/http.mg") {
+                        err(diags, "private_function", expr.line, ctx.func, "http_shards is internal to std/http");
+                    }
+                    if args.len() != 1 {
+                        err(diags, "arity_mismatch", expr.line, ctx.func, "http_shards expects one argument");
+                    } else {
+                        let (srv, _) = check_expr(&args[0].expr, Some(&Type::I64), env, ctx, diags, info);
+                        if !srv.matches(&Type::I64) {
+                            err(diags, "type_mismatch", expr.line, ctx.func, "http_shards server expects i64");
+                        }
+                    }
+                    return (Type::I64, 0);
+                }
                 "http_accept_timeout" => {
                     if !ctx.in_spec && !has_cap(ctx.needs, "net", info) {
                         err(diags, "missing_capability", expr.line, ctx.func, "`http_accept_timeout` requires `needs { net }` on enclosing function");
                     }
-                    if args.len() != 2 {
+                    let sharded = args.len() == 3 && ctx.current_file == Some("std/http.mg");
+                    if args.len() != 2 && !sharded {
                         err(diags, "arity_mismatch", expr.line, ctx.func, "`http_accept_timeout(srv, timeout_ms)` expects 2 arguments");
                     } else {
                         let (t0, _) = check_expr(&args[0].expr, Some(&Type::I64), env, ctx, diags, info);
@@ -9095,6 +9113,12 @@ fn check_expr_inner(
                         let (t1, _) = check_expr(&args[1].expr, Some(&Type::I64), env, ctx, diags, info);
                         if !t1.matches(&Type::I64) {
                             err(diags, "type_mismatch", args[1].expr.line, ctx.func, format!("`http_accept_timeout` timeout_ms expects i64, got {}", t1.display()));
+                        }
+                        if sharded {
+                            let (shard, _) = check_expr(&args[2].expr, Some(&Type::I64), env, ctx, diags, info);
+                            if !shard.matches(&Type::I64) {
+                                err(diags, "type_mismatch", expr.line, ctx.func, "http_accept_timeout shard expects i64");
+                            }
                         }
                     }
                     return (Type::Result(Box::new(Type::Option(Box::new(Type::I64))), Box::new(Type::Str)), 0);

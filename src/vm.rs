@@ -13,12 +13,12 @@ use crate::check::Command;
 use std::ffi::OsString;
 
 use text::Text;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::ast::*;
@@ -26,6 +26,7 @@ use crate::mir::*;
 use crate::sched::{self, Channel, Context, GreenTask, Scheduler, ScopeState, TaskFrame, VmMutex};
 
 const MAX_CALL_DEPTH: usize = 512;
+const MAX_SCALAR_STACK_SLOTS: usize = 128 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SplitMix64 {
@@ -623,6 +624,7 @@ pub struct RuntimeCtx {
     pub timeout_ms: u64,
     deadline_ticks: u32,
     pub call_depth: usize,
+    scalar_frames: Vec<i64>,
 }
 
 fn deep_clone_val(val: &Val, rt: &mut RuntimeCtx, depth: usize) -> Result<Val, RuntimeTrap> {
@@ -754,6 +756,7 @@ impl RuntimeCtx {
             timeout_ms: 0,
             deadline_ticks: 0,
             call_depth: 0,
+            scalar_frames: Vec::new(),
         }
     }
 
@@ -1226,6 +1229,661 @@ pub struct Chunk {
     pub code: Vec<Op>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarKind {
+    Int,
+    Bool,
+}
+
+impl ScalarKind {
+    fn from_type(ty: &Type) -> Option<Self> {
+        match ty {
+            Type::I64 => Some(Self::Int),
+            Type::Bool => Some(Self::Bool),
+            _ => None,
+        }
+    }
+
+    fn unpack(self, val: &Val) -> Option<i64> {
+        match (self, val) {
+            (Self::Int, Val::Int(n)) => Some(*n),
+            (Self::Bool, Val::Bool(b)) => Some(i64::from(*b)),
+            _ => None,
+        }
+    }
+
+    fn pack(self, n: i64) -> Val {
+        match self {
+            Self::Int => Val::Int(n),
+            Self::Bool => Val::Bool(n != 0),
+        }
+    }
+}
+
+struct ScalarChunk {
+    signature: ScalarSignature,
+    fast: OnceLock<Option<FastFunc>>,
+}
+
+struct ScalarSignature {
+    params: Box<[ScalarKind]>,
+    ret: ScalarKind,
+}
+
+impl ScalarSignature {
+    fn from_func(func: &MirFunc) -> Option<Self> {
+        let ret = ScalarKind::from_type(&func.ret)?;
+        let params = func
+            .params
+            .iter()
+            .enumerate()
+            .map(|(slot, param)| {
+                if param.is_mut || param.local != slot {
+                    return None;
+                }
+                ScalarKind::from_type(&param.ty)
+            })
+            .collect::<Option<_>>()?;
+        Some(Self { params, ret })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FastOperand {
+    Slot(usize),
+    Immediate(i64),
+}
+
+impl FastOperand {
+    #[inline]
+    fn read(self, frame: &[i64]) -> i64 {
+        match self {
+            Self::Slot(slot) => frame[slot],
+            Self::Immediate(n) => n,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FastBinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl FastBinaryOp {
+    fn from_op(op: &Op) -> Option<Self> {
+        Some(match op {
+            Op::Add => Self::Add,
+            Op::Sub => Self::Sub,
+            Op::Mul => Self::Mul,
+            Op::Div => Self::Div,
+            Op::Mod => Self::Mod,
+            Op::Eq => Self::Eq,
+            Op::Ne => Self::Ne,
+            Op::Lt => Self::Lt,
+            Op::Le => Self::Le,
+            Op::Gt => Self::Gt,
+            Op::Ge => Self::Ge,
+            _ => return None,
+        })
+    }
+
+    fn result(self, left: ScalarKind, right: ScalarKind) -> Option<ScalarKind> {
+        use ScalarKind::{Bool, Int};
+
+        match (self, left, right) {
+            (Self::Eq | Self::Ne, a, b) if a == b => Some(Bool),
+            (Self::Lt | Self::Le | Self::Gt | Self::Ge, Int, Int) => Some(Bool),
+            (Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Mod, Int, Int) => Some(Int),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn eval(self, a: i64, b: i64) -> Result<i64, &'static str> {
+        match self {
+            Self::Add => a.checked_add(b).ok_or("integer overflow in `+`"),
+            Self::Sub => a.checked_sub(b).ok_or("integer underflow in `-`"),
+            Self::Mul => a.checked_mul(b).ok_or("integer overflow in `*`"),
+            Self::Div => a.checked_div(b).ok_or("division by zero or overflow"),
+            Self::Mod => a.checked_rem(b).ok_or("modulo by zero or overflow"),
+            Self::Eq => Ok(i64::from(a == b)),
+            Self::Ne => Ok(i64::from(a != b)),
+            Self::Lt => Ok(i64::from(a < b)),
+            Self::Le => Ok(i64::from(a <= b)),
+            Self::Gt => Ok(i64::from(a > b)),
+            Self::Ge => Ok(i64::from(a >= b)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FastExpr {
+    Value(FastOperand),
+    Binary(FastBinaryOp, FastOperand, FastOperand),
+    Neg(FastOperand),
+    Not(FastOperand),
+}
+
+impl FastExpr {
+    #[inline]
+    fn eval(self, frame: &[i64]) -> Result<i64, &'static str> {
+        match self {
+            Self::Value(value) => Ok(value.read(frame)),
+            Self::Binary(op, a, b) => op.eval(a.read(frame), b.read(frame)),
+            Self::Neg(value) => value.read(frame).checked_neg().ok_or("integer overflow in unary `-`"),
+            Self::Not(value) => Ok(i64::from(value.read(frame) == 0)),
+        }
+    }
+}
+
+enum FastOp {
+    Eval(usize, FastExpr),
+    Jump(usize),
+    Branch(FastExpr, usize),
+    GuardReturn(FastExpr, FastOperand, usize),
+    CountedLoop(Box<FastLoop>),
+    CallOne(Option<usize>, FastExpr, usize),
+    CallOneAdjusted(Option<usize>, FastAdjustment, usize),
+    Call(Option<usize>, Box<[FastOperand]>, usize),
+    Return(FastExpr),
+}
+
+struct FastAdjustment {
+    slot: usize,
+    amount: i64,
+    subtract: bool,
+}
+
+impl FastAdjustment {
+    fn from_expr(expr: FastExpr) -> Option<Self> {
+        let FastExpr::Binary(op, FastOperand::Slot(slot), FastOperand::Immediate(amount)) = expr else {
+            return None;
+        };
+        let subtract = match op {
+            FastBinaryOp::Add => false,
+            FastBinaryOp::Sub => true,
+            _ => return None,
+        };
+        Some(Self { slot, amount, subtract })
+    }
+
+    #[inline]
+    fn eval(&self, frame: &[i64]) -> Result<i64, &'static str> {
+        if self.subtract {
+            frame[self.slot].checked_sub(self.amount).ok_or("integer underflow in `-`")
+        } else {
+            frame[self.slot].checked_add(self.amount).ok_or("integer overflow in `+`")
+        }
+    }
+}
+
+struct FastLoop {
+    counter: usize,
+    limit: FastOperand,
+    compare: FastBinaryOp,
+    update: (usize, FastExpr),
+    step_op: FastBinaryOp,
+    step: i64,
+    exit: usize,
+}
+
+impl FastLoop {
+    fn from_blocks(header: &[FastOp], body: &[FastOp], start: usize, locals: usize) -> Option<Self> {
+        use FastOperand::{Immediate, Slot};
+
+        let [FastOp::Branch(FastExpr::Binary(compare, Slot(counter), limit), exit)] = header else {
+            return None;
+        };
+        let [FastOp::Eval(dst, update), FastOp::Eval(next, FastExpr::Binary(step_op, Slot(source), Immediate(step))), FastOp::Jump(back)] = body else {
+            return None;
+        };
+        if *back != start
+            || *next != *counter
+            || *source != *counter
+            || *counter >= locals
+            || *dst >= locals
+            || *dst == *counter
+            || matches!(limit, Slot(slot) if slot == dst || slot == counter || *slot >= locals)
+            || !matches!(compare, FastBinaryOp::Lt | FastBinaryOp::Le | FastBinaryOp::Gt | FastBinaryOp::Ge)
+            || !matches!(step_op, FastBinaryOp::Add | FastBinaryOp::Sub)
+        {
+            return None;
+        }
+        Some(Self {
+            counter: *counter,
+            limit: *limit,
+            compare: *compare,
+            update: (*dst, *update),
+            step_op: *step_op,
+            step: *step,
+            exit: *exit,
+        })
+    }
+
+    fn run(&self, frame: &mut [i64]) -> Result<(), &'static str> {
+        let limit = self.limit.read(frame);
+        let mut counter = frame[self.counter];
+        while self.compare.eval(counter, limit)? != 0 {
+            frame[self.update.0] = self.update.1.eval(frame)?;
+            counter = self.step_op.eval(counter, self.step)?;
+            frame[self.counter] = counter;
+        }
+        Ok(())
+    }
+}
+
+struct FastFunc {
+    code: Vec<FastOp>,
+    slots: usize,
+    max_frame_slots: OnceLock<Option<usize>>,
+}
+
+#[derive(Clone, Copy)]
+struct FastValue {
+    kind: ScalarKind,
+    operand: FastOperand,
+}
+
+struct FastState {
+    locals: Vec<Option<ScalarKind>>,
+    stack: Vec<ScalarKind>,
+}
+
+struct FastBlock {
+    ops: Vec<FastOp>,
+    locals: Vec<Option<ScalarKind>>,
+    stack: Vec<FastValue>,
+    slots: usize,
+}
+
+impl FastBlock {
+    fn new(state: &FastState) -> Self {
+        let locals = state.locals.clone();
+        let stack = state
+            .stack
+            .iter()
+            .enumerate()
+            .map(|(i, &kind)| FastValue {
+                kind,
+                operand: FastOperand::Slot(locals.len() + i),
+            })
+            .collect();
+        Self { ops: Vec::new(), slots: locals.len() + state.stack.len(), locals, stack }
+    }
+
+    fn next_slot(&self) -> usize {
+        self.locals.len() + self.stack.len()
+    }
+
+    fn push(&mut self, kind: ScalarKind, operand: FastOperand) {
+        self.stack.push(FastValue { kind, operand });
+    }
+
+    fn push_slot(&mut self, kind: ScalarKind, slot: usize) {
+        self.slots = self.slots.max(slot + 1);
+        self.push(kind, FastOperand::Slot(slot));
+    }
+
+    fn push_expr(&mut self, kind: ScalarKind, expr: FastExpr) {
+        let dst = self.next_slot();
+        self.ops.push(FastOp::Eval(dst, expr));
+        self.push_slot(kind, dst);
+    }
+
+    fn take_expr(&mut self, operand: FastOperand) -> FastExpr {
+        let dst = self.next_slot();
+        if matches!(operand, FastOperand::Slot(src) if src == dst)
+            && let Some(FastOp::Eval(last, expr)) = self.ops.last()
+            && *last == dst
+        {
+            let expr = *expr;
+            self.ops.pop();
+            return expr;
+        }
+        FastExpr::Value(operand)
+    }
+
+    fn spill(&mut self, overwritten: Option<usize>) {
+        for (i, value) in self.stack.iter_mut().enumerate() {
+            let dst = self.locals.len() + i;
+            let copy = match (overwritten, value.operand) {
+                (Some(local), FastOperand::Slot(src)) => src == local,
+                (None, FastOperand::Slot(src)) => src != dst,
+                (None, FastOperand::Immediate(_)) => true,
+                (Some(_), FastOperand::Immediate(_)) => false,
+            };
+            if copy {
+                self.ops.push(FastOp::Eval(dst, FastExpr::Value(value.operand)));
+                value.operand = FastOperand::Slot(dst);
+                self.slots = self.slots.max(dst + 1);
+            }
+        }
+    }
+
+    fn lower(
+        &mut self,
+        m: &BytecodeModule,
+        fi: usize,
+        sig: &ScalarSignature,
+        loads: &[u8],
+        code: &[Op],
+    ) -> Option<()> {
+        use ScalarKind::{Bool, Int};
+
+        for op in code {
+            match op {
+                Op::PushInt(n) => self.push(Int, FastOperand::Immediate(*n)),
+                Op::PushTypedInt(n, NumKind::I64) => self.push(Int, FastOperand::Immediate(*n as i64)),
+                Op::PushBool(b) => self.push(Bool, FastOperand::Immediate(i64::from(*b))),
+                Op::Load(slot) => self.push((*self.locals.get(*slot)?)?, FastOperand::Slot(*slot)),
+                Op::Store(slot) => {
+                    let value = self.stack.pop()?;
+                    let expr = self.take_expr(value.operand);
+                    self.spill(Some(*slot));
+                    let dst = self.next_slot();
+                    let source = match expr {
+                        FastExpr::Value(FastOperand::Slot(src)) if src == dst => Some(src),
+                        FastExpr::Value(FastOperand::Slot(src))
+                            if loads.get(src) == Some(&1)
+                                && self.stack.iter().all(|value| !matches!(value.operand, FastOperand::Slot(slot) if slot == src)) => Some(src),
+                        _ => None,
+                    };
+                    if let Some(FastOp::Eval(out, _) | FastOp::CallOne(_, _, out) | FastOp::CallOneAdjusted(_, _, out) | FastOp::Call(_, _, out)) = self.ops.last_mut()
+                        && source == Some(*out)
+                    {
+                        *out = *slot;
+                    } else {
+                        self.ops.push(FastOp::Eval(*slot, expr));
+                    }
+                    *self.locals.get_mut(*slot)? = Some(value.kind);
+                }
+                Op::Dup => {
+                    let value = *self.stack.last()?;
+                    self.push_expr(value.kind, FastExpr::Value(value.operand));
+                }
+                Op::Pop => { self.stack.pop()?; }
+                Op::Neg | Op::Not => {
+                    let value = self.stack.pop()?;
+                    let expr = match (op, value.kind) {
+                        (Op::Neg, Int) => FastExpr::Neg(value.operand),
+                        (Op::Not, Bool) => FastExpr::Not(value.operand),
+                        _ => return None,
+                    };
+                    self.push_expr(value.kind, expr);
+                }
+                Op::Call(callee, argc) => {
+                    let sig = &m.scalar_chunk(*callee)?.signature;
+                    let (rest, args) = self.stack.split_at_checked(self.stack.len().checked_sub(*argc)?)?;
+                    if !args.iter().map(|arg| arg.kind).eq(sig.params.iter().copied()) {
+                        return None;
+                    }
+                    let dst = self.locals.len() + rest.len();
+                    let callee = (*callee != fi).then_some(*callee);
+                    if let [arg] = args {
+                        let operand = arg.operand;
+                        self.stack.pop();
+                        let expr = self.take_expr(operand);
+                        self.ops.push(if let Some(adjustment) = FastAdjustment::from_expr(expr) {
+                            FastOp::CallOneAdjusted(callee, adjustment, dst)
+                        } else {
+                            FastOp::CallOne(callee, expr, dst)
+                        });
+                    } else {
+                        let args = args.iter().map(|arg| arg.operand).collect();
+                        self.stack.truncate(rest.len());
+                        self.ops.push(FastOp::Call(callee, args, dst));
+                    }
+                    self.push_slot(sig.ret, dst);
+                }
+                Op::Jump(target) => {
+                    self.spill(None);
+                    self.ops.push(FastOp::Jump(*target));
+                }
+                Op::JumpIfFalse(target) => {
+                    let cond = self.stack.pop()?;
+                    if cond.kind != Bool {
+                        return None;
+                    }
+                    let expr = self.take_expr(cond.operand);
+                    self.spill(None);
+                    self.ops.push(FastOp::Branch(expr, *target));
+                }
+                Op::Ret => {
+                    let value = self.stack.pop()?;
+                    if value.kind != sig.ret {
+                        return None;
+                    }
+                    let expr = self.take_expr(value.operand);
+                    self.ops.push(FastOp::Return(expr));
+                }
+                op => {
+                    let op = FastBinaryOp::from_op(op)?;
+                    let b = self.stack.pop()?;
+                    let a = self.stack.pop()?;
+                    self.push_expr(op.result(a.kind, b.kind)?, FastExpr::Binary(op, a.operand, b.operand));
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+impl FastFunc {
+    fn lower(m: &BytecodeModule, fi: usize) -> Option<Self> {
+        let chunk = &m.chunks[fi];
+        let sig = &m.scalar_chunk(fi)?.signature;
+        let len = chunk.code.len();
+        let mut starts = vec![0, len];
+        let mut loads = vec![0u8; chunk.locals];
+        for (ip, op) in chunk.code.iter().enumerate() {
+            match *op {
+                Op::Jump(target) | Op::JumpIfFalse(target) => {
+                    if target > len {
+                        return None;
+                    }
+                    starts.extend([ip + 1, target]);
+                }
+                Op::Ret => starts.push(ip + 1),
+                Op::Load(slot) => {
+                    let count = loads.get_mut(slot)?;
+                    *count = count.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+        starts.sort_unstable();
+        starts.dedup();
+        let mut blocks: Vec<_> = (0..starts.len()).map(|_| None).collect();
+        let mut states: Vec<_> = (0..starts.len()).map(|_| None).collect();
+        let mut locals = vec![None; chunk.locals];
+        for (local, &kind) in locals.iter_mut().zip(&sig.params) {
+            *local = Some(kind);
+        }
+        states[0] = Some(FastState { locals, stack: Vec::new() });
+        let mut pending = vec![0];
+        let mut slots = chunk.locals;
+
+        while let Some(index) = pending.pop() {
+            let start = starts[index];
+            let end = *starts.get(index + 1)?;
+            let mut block = FastBlock::new(states[index].as_ref()?);
+            block.lower(m, fi, sig, &loads, &chunk.code[start..end])?;
+
+            let targets = match chunk.code[end - 1] {
+                Op::Jump(target) => [Some(target), None],
+                Op::JumpIfFalse(target) => [Some(target), Some(end)],
+                Op::Ret => [None, None],
+                _ => {
+                    block.spill(None);
+                    [Some(end), None]
+                }
+            };
+            for target in targets.into_iter().flatten() {
+                let target = starts.binary_search(&target).ok()?;
+                let stack = block.stack.iter().map(|value| value.kind);
+                if let Some(state) = &mut states[target] {
+                    if !stack.eq(state.stack.iter().copied()) {
+                        return None;
+                    }
+                    let mut changed = false;
+                    for (before, &incoming) in state.locals.iter_mut().zip(&block.locals) {
+                        if before.is_some() && *before != incoming {
+                            *before = None;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        pending.push(target);
+                    }
+                } else {
+                    states[target] = Some(FastState {
+                        locals: block.locals.clone(),
+                        stack: stack.collect(),
+                    });
+                    pending.push(target);
+                }
+            }
+            slots = slots.max(block.slots);
+            blocks[index] = Some(block.ops);
+        }
+
+        for index in 0..blocks.len() - 1 {
+            let (Some(header), Some(body)) = (&blocks[index], &blocks[index + 1]) else {
+                continue;
+            };
+            if let ([FastOp::Branch(cond, target)], [FastOp::Return(FastExpr::Value(value))]) =
+                (header.as_slice(), body.as_slice())
+            {
+                blocks[index] = Some(vec![FastOp::GuardReturn(*cond, *value, *target)]);
+            } else if let Some(counted) = FastLoop::from_blocks(header, body, starts[index], chunk.locals) {
+                blocks[index] = Some(vec![FastOp::CountedLoop(Box::new(counted))]);
+            }
+        }
+
+        let mut offset = 0;
+        let offsets: Vec<_> = blocks.iter().map(|block| {
+            let here = offset;
+            offset += block.as_ref().map_or(0, Vec::len);
+            here
+        }).collect();
+        let mut code = Vec::with_capacity(offset);
+        for mut op in blocks.into_iter().flatten().flatten() {
+            let target = match &mut op {
+                FastOp::Jump(target) | FastOp::Branch(_, target) | FastOp::GuardReturn(_, _, target) => Some(target),
+                FastOp::CountedLoop(counted) => Some(&mut counted.exit),
+                _ => None,
+            };
+            if let Some(target) = target {
+                *target = offsets[starts.binary_search(target).ok()?];
+            }
+            code.push(op);
+        }
+        Some(Self { code, slots, max_frame_slots: OnceLock::new() })
+    }
+
+    fn get(m: &BytecodeModule, fi: usize) -> Option<&Self> {
+        m.scalar_chunk(fi)?.fast.get_or_init(|| Self::lower(m, fi)).as_ref()
+    }
+
+    fn max_frame_slots(&self, m: &BytecodeModule, fi: usize) -> Option<usize> {
+        *self.max_frame_slots.get_or_init(|| {
+            let mut slots = self.slots;
+            let mut visited = HashSet::from([fi]);
+            let mut pending = vec![self];
+            while let Some(func) = pending.pop() {
+                slots = slots.max(func.slots);
+                for op in &func.code {
+                    if let FastOp::CallOne(Some(callee), _, _)
+                        | FastOp::CallOneAdjusted(Some(callee), _, _)
+                        | FastOp::Call(Some(callee), _, _) = op
+                        && visited.insert(*callee)
+                    {
+                        pending.push(Self::get(m, *callee)?);
+                    }
+                }
+            }
+            Some(slots)
+        })
+    }
+
+    #[inline]
+    fn callee<'a>(&'a self, m: &'a BytecodeModule, fi: Option<usize>) -> &'a Self {
+        match fi {
+            Some(fi) => m.scalar_chunk(fi).and_then(|chunk| chunk.fast.get()).and_then(Option::as_ref).expect("verified scalar callee"),
+            None => self,
+        }
+    }
+
+    fn run(&self, m: &BytecodeModule, depth: usize, frames: &mut [i64]) -> Result<i64, &'static str> {
+        let (frame, children) = frames.split_at_mut(self.slots);
+        let mut ip = 0;
+        loop {
+            match &self.code[ip] {
+                FastOp::Eval(dst, expr) => frame[*dst] = expr.eval(frame)?,
+                FastOp::Jump(target) => {
+                    ip = *target;
+                    continue;
+                }
+                FastOp::Branch(cond, target) => {
+                    if cond.eval(frame)? == 0 {
+                        ip = *target;
+                        continue;
+                    }
+                }
+                FastOp::GuardReturn(cond, value, target) => {
+                    if cond.eval(frame)? != 0 {
+                        return Ok(value.read(frame));
+                    }
+                    ip = *target;
+                    continue;
+                }
+                FastOp::CountedLoop(counted) => {
+                    counted.run(frame)?;
+                    ip = counted.exit;
+                    continue;
+                }
+                FastOp::CallOne(callee, arg, dst) => {
+                    let arg = arg.eval(frame)?;
+                    if depth == 1 {
+                        return Err("VM call depth exceeded");
+                    }
+                    children[0] = arg;
+                    frame[*dst] = self.callee(m, *callee).run(m, depth - 1, children)?;
+                }
+                FastOp::CallOneAdjusted(callee, adjustment, dst) => {
+                    let arg = adjustment.eval(frame)?;
+                    if depth == 1 {
+                        return Err("VM call depth exceeded");
+                    }
+                    children[0] = arg;
+                    frame[*dst] = self.callee(m, *callee).run(m, depth - 1, children)?;
+                }
+                FastOp::Call(callee, args, dst) => {
+                    if depth == 1 {
+                        return Err("VM call depth exceeded");
+                    }
+                    for (slot, arg) in children.iter_mut().zip(args) {
+                        *slot = arg.read(frame);
+                    }
+                    frame[*dst] = self.callee(m, *callee).run(m, depth - 1, children)?;
+                }
+                FastOp::Return(expr) => return expr.eval(frame),
+            }
+            ip += 1;
+        }
+    }
+}
+
 pub struct CompiledTest {
     pub name: String,
     pub chunk_idx: usize,
@@ -1253,6 +1911,7 @@ pub struct VmJsonField {
 
 pub struct BytecodeModule {
     program_stdio: bool,
+    scalar_chunks: Vec<Option<ScalarChunk>>,
     pub chunks: Vec<Chunk>,
     pub func_index: HashMap<String, usize>,
     pub tests: Vec<CompiledTest>,
@@ -1260,6 +1919,12 @@ pub struct BytecodeModule {
     pub enum_variants: Vec<Vec<String>>,
     pub json_structs: HashMap<String, Vec<VmJsonField>>,
     pub json_enums: HashMap<String, (usize, Vec<String>)>,
+}
+
+impl BytecodeModule {
+    fn scalar_chunk(&self, fi: usize) -> Option<&ScalarChunk> {
+        self.scalar_chunks.get(fi)?.as_ref()
+    }
 }
 
 pub enum StepOutcome {
@@ -1329,6 +1994,7 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
         .map(|(i, f)| (f.name.clone(), i))
         .collect();
     let mut chunks = Vec::new();
+    let mut scalar_chunks = Vec::with_capacity(mir.funcs.len());
     let mut extra_chunks = Vec::new();
     let base_count = mir.funcs.len() + mir.tests.len() + mir.fuzzes.len();
 
@@ -1358,6 +2024,10 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
             mut_params,
             code: c.code,
         });
+        scalar_chunks.push(ScalarSignature::from_func(f).map(|signature| ScalarChunk {
+            signature,
+            fast: OnceLock::new(),
+        }));
     }
 
     let mut tests = Vec::new();
@@ -1432,6 +2102,7 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
 
     BytecodeModule {
         program_stdio: false,
+        scalar_chunks,
         chunks,
         func_index,
         tests,
@@ -2220,7 +2891,16 @@ impl<'a> MirCompiler<'a> {
                     "http_listen" => self.code.push(Op::HttpListen),
                     "http_local_port" => self.code.push(Op::HttpLocalPort),
                     "http_accept" => self.code.push(Op::HttpAccept),
-                    "http_accept_timeout" => self.code.push(Op::HttpAcceptTimeout),
+                    "http_shards" => {
+                        self.code.push(Op::Pop);
+                        self.code.push(Op::PushInt(1));
+                    }
+                    "http_accept_timeout" => {
+                        if args.len() == 3 {
+                            self.code.push(Op::Pop);
+                        }
+                        self.code.push(Op::HttpAcceptTimeout);
+                    }
                     "http_next" => self.code.push(Op::HttpNext),
                     "http_listen_config" => self.code.push(Op::HttpListenConfig),
                     "http_shutdown" => self.code.push(Op::HttpShutdown),
@@ -5654,6 +6334,32 @@ pub fn exec_func_ctx(m: &Arc<BytecodeModule>, fi: usize, args: &[Val], allow_io:
     exec_func_ctx_muts(m, fi, args, allow_io, rt).0
 }
 
+fn try_exec_scalar(m: &BytecodeModule, fi: usize, args: &[Val], rt: &mut RuntimeCtx) -> Option<Val> {
+    let sig = &m.scalar_chunk(fi)?.signature;
+    if !sig.params.iter().zip(args).all(|(kind, arg)| kind.unpack(arg).is_some()) {
+        return None;
+    }
+    let func = FastFunc::get(m, fi)?;
+    let depth = MAX_CALL_DEPTH - rt.call_depth;
+    let slots = func.max_frame_slots(m, fi)?.checked_mul(depth)?;
+    if slots > MAX_SCALAR_STACK_SLOTS {
+        return None;
+    }
+    if rt.scalar_frames.len() < slots {
+        rt.scalar_frames.resize(slots, 0);
+    }
+    for ((slot, kind), arg) in rt.scalar_frames.iter_mut().zip(&sig.params).zip(args) {
+        *slot = kind.unpack(arg)?;
+    }
+    Some(match func.run(m, depth, &mut rt.scalar_frames[..slots]) {
+        Ok(value) => sig.ret.pack(value),
+        Err(error) => {
+            rt.trap = Some(RuntimeTrap::error(error));
+            Val::Void
+        }
+    })
+}
+
 fn exec_func_ctx_muts(
     m: &Arc<BytecodeModule>,
     fi: usize,
@@ -5675,6 +6381,15 @@ fn exec_func_ctx_muts(
             RuntimeTrap::RuntimeError("VM call depth exceeded".into())
         });
         return (Val::Void, Vec::new());
+    }
+    if rt.fuel_limit.is_none()
+        && rt.arena.cap_limit.is_none()
+        && rt.sched.is_none()
+        && rt.deadline.is_none()
+        && rt.trap.is_none()
+        && let Some(result) = try_exec_scalar(m, fi, args, rt)
+    {
+        return (result, Vec::new());
     }
     rt.call_depth += 1;
     let lock_mark = rt.active_locks.len();
@@ -6115,6 +6830,197 @@ pub fn step_task(
                         } else {
                             return StepOutcome::Yield(task);
                         }
+                    }
+                }
+            }
+            Op::SleepMs if rt.fake_clock_ms.is_none() => {
+                let Some(top) = frame.stack.last() else {
+                    rt.trap = Some(RuntimeTrap::error("expected sleep duration"));
+                    return StepOutcome::Done(task.scope);
+                };
+                let ms = match top.as_i64() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        rt.trap = Some(err);
+                        return StepOutcome::Done(task.scope);
+                    }
+                };
+                if ms <= 0 {
+                    frame.stack.pop();
+                    task.recv_deadline = None;
+                    frame.stack.push(Val::Void);
+                    frame.ip += 1;
+                } else {
+                    let now = Instant::now();
+                    if let Some(rt_dl) = rt.deadline {
+                        if now >= rt_dl {
+                            rt.trap = Some(RuntimeTrap::Timeout(rt.timeout_ms));
+                            return StepOutcome::Done(task.scope);
+                        }
+                    }
+                    let deadline = *task
+                        .recv_deadline
+                        .get_or_insert_with(|| now + std::time::Duration::from_millis(ms as u64));
+                    if now >= deadline {
+                        frame.stack.pop();
+                        task.recv_deadline = None;
+                        frame.stack.push(Val::Void);
+                        frame.ip += 1;
+                    } else if rt.sched.as_ref().is_some_and(|s| s.has_queued()) {
+                        return StepOutcome::Yield(task);
+                    } else {
+                        let mut rem = deadline.saturating_duration_since(now);
+                        if let Some(rt_dl) = rt.deadline {
+                            rem = rem.min(rt_dl.saturating_duration_since(now));
+                        }
+                        std::thread::sleep(rem.min(std::time::Duration::from_millis(5)));
+                        if let Some(rt_dl) = rt.deadline {
+                            if Instant::now() >= rt_dl {
+                                rt.trap = Some(RuntimeTrap::Timeout(rt.timeout_ms));
+                                return StepOutcome::Done(task.scope);
+                            }
+                        }
+                        if Instant::now() >= deadline {
+                            frame.stack.pop();
+                            task.recv_deadline = None;
+                            frame.stack.push(Val::Void);
+                            frame.ip += 1;
+                        } else {
+                            return StepOutcome::Yield(task);
+                        }
+                    }
+                }
+            }
+            Op::SleepCtx => {
+                let slen = frame.stack.len();
+                if slen < 2 {
+                    rt.trap = Some(RuntimeTrap::error("expected context and sleep duration"));
+                    return StepOutcome::Done(task.scope);
+                }
+                let ms = match frame.stack[slen - 1].as_i64() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        rt.trap = Some(err);
+                        return StepOutcome::Done(task.scope);
+                    }
+                };
+                let Val::Context(ctx) = frame.stack[slen - 2].clone() else {
+                    rt.trap = Some(RuntimeTrap::error("expected context"));
+                    return StepOutcome::Done(task.scope);
+                };
+                if let Some(err) = ctx.error() {
+                    frame.stack.pop();
+                    frame.stack.pop();
+                    task.recv_deadline = None;
+                    frame.stack.push(context_result(Err(err)));
+                    frame.ip += 1;
+                } else if ms <= 0 {
+                    frame.stack.pop();
+                    frame.stack.pop();
+                    task.recv_deadline = None;
+                    frame.stack.push(context_result(Ok(Val::Bool(true))));
+                    frame.ip += 1;
+                } else {
+                    let deadline = *task
+                        .recv_deadline
+                        .get_or_insert_with(|| Instant::now() + std::time::Duration::from_millis(ms as u64));
+                    let now = Instant::now();
+                    if now >= deadline {
+                        frame.stack.pop();
+                        frame.stack.pop();
+                        task.recv_deadline = None;
+                        frame.stack.push(context_result(Ok(Val::Bool(true))));
+                        frame.ip += 1;
+                    } else if rt.sched.as_ref().is_some_and(|s| s.has_queued()) {
+                        return StepOutcome::Yield(task);
+                    } else {
+                        let rem = deadline.saturating_duration_since(now);
+                        ctx.wait_briefly(rem.min(std::time::Duration::from_millis(5)));
+                        if let Some(err) = ctx.error() {
+                            frame.stack.pop();
+                            frame.stack.pop();
+                            task.recv_deadline = None;
+                            frame.stack.push(context_result(Err(err)));
+                            frame.ip += 1;
+                        } else if Instant::now() >= deadline {
+                            frame.stack.pop();
+                            frame.stack.pop();
+                            task.recv_deadline = None;
+                            frame.stack.push(context_result(Ok(Val::Bool(true))));
+                            frame.ip += 1;
+                        } else {
+                            return StepOutcome::Yield(task);
+                        }
+                    }
+                }
+            }
+            Op::ChanCtx(send) => {
+                let need = if *send { 3 } else { 2 };
+                let slen = frame.stack.len();
+                if slen < need {
+                    rt.trap = Some(RuntimeTrap::error("expected context channel arguments"));
+                    return StepOutcome::Done(task.scope);
+                }
+                let ch_idx = if *send { slen - 2 } else { slen - 1 };
+                let ctx_idx = ch_idx - 1;
+                let Val::Chan(ref ch) = frame.stack[ch_idx] else {
+                    rt.trap = Some(RuntimeTrap::error("expected channel"));
+                    return StepOutcome::Done(task.scope);
+                };
+                let ch = Arc::clone(ch);
+                let Val::Context(ctx) = frame.stack[ctx_idx].clone() else {
+                    rt.trap = Some(RuntimeTrap::error("expected context"));
+                    return StepOutcome::Done(task.scope);
+                };
+                let Some(sched) = rt.sched.clone() else {
+                    rt.trap = Some(RuntimeTrap::error("missing task scheduler"));
+                    return StepOutcome::Done(task.scope);
+                };
+                let done = if let Some(ref transfer) = task.chan_transfer {
+                    ch.poll_transfer_ctx(&ctx, transfer)
+                } else if let Some(err) = ctx.error() {
+                    Some(Err(err))
+                } else {
+                    let value = if *send {
+                        match deep_clone_val(&frame.stack[slen - 1], rt, 0) {
+                            Ok(v) => Some(v),
+                            Err(err) => {
+                                rt.trap = Some(err);
+                                return StepOutcome::Done(task.scope);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    match ch.start_transfer_ctx(ctx.clone(), value, &sched) {
+                        Ok(res) => Some(res),
+                        Err(transfer) => {
+                            task.chan_transfer = Some(transfer);
+                            None
+                        }
+                    }
+                };
+                if let Some(result) = done {
+                    task.chan_transfer = None;
+                    for _ in 0..need {
+                        frame.stack.pop();
+                    }
+                    frame.stack.push(context_result(result));
+                    frame.ip += 1;
+                } else if sched.has_queued() {
+                    return StepOutcome::Yield(task);
+                } else {
+                    ch.wait_ctx_briefly(std::time::Duration::from_millis(2));
+                    let polled = task.chan_transfer.as_ref().and_then(|t| ch.poll_transfer_ctx(&ctx, t));
+                    if let Some(result) = polled {
+                        task.chan_transfer = None;
+                        for _ in 0..need {
+                            frame.stack.pop();
+                        }
+                        frame.stack.push(context_result(result));
+                        frame.ip += 1;
+                    } else {
+                        return StepOutcome::Yield(task);
                     }
                 }
             }

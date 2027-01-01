@@ -730,7 +730,7 @@ impl<'a> Codegen<'a> {
             | "rand_bytes" | "rand_u64" | "exec_run" | "exec_run_ex" | "exec_run_ctx" | "exec_spawn" | "exec_kill" | "proc_exec_kill" | "exec_wait"
             | "tcp_listen" | "tcp_local_port" | "tcp_accept" | "tcp_connect" | "tcp_read" | "tcp_read_bytes"
             | "tcp_write" | "tcp_write_bytes" | "tcp_set_timeout" | "tcp_close"
-            | "http_listen" | "http_local_port" | "http_accept" | "http_accept_timeout" | "http_close"
+            | "http_listen" | "http_local_port" | "http_shards" | "http_accept" | "http_accept_timeout" | "http_close"
             | "http_dispatch_request" | "http_next" | "http_listen_config" | "http_shutdown" | "http_stream_start_keep_alive"
             | "ctx_background" | "ctx_with_cancel" | "ctx_with_timeout" | "ctx_cancel" | "ctx_is_done" | "ctx_err"
             | "ctx_remaining_ms" | "sleep_ctx" | "chan_recv_ctx" | "chan_send_ctx"

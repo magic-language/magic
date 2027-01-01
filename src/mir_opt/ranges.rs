@@ -130,16 +130,23 @@ fn infer(e: &mut MirExpr, facts: &Facts) -> Option<Range> {
                         && !b.is_some_and(|r| r.lo >= 0 || r.hi < -1);
                     *check = if overflow { Check::NonZero } else { Check::Proven };
                 }
-                if let (Some(a), Some(b)) = (a, b) {
-                    if a.lo >= 0 && b.lo > 0 {
-                        return match op {
-                            BinOp::Div => Some(Range { lo: a.lo / b.hi, hi: a.hi / b.lo }),
-                            BinOp::Mod => Some(Range { lo: 0, hi: a.hi.min(b.hi - 1) }),
-                            _ => None,
-                        };
-                    }
+                let a = a.unwrap_or(width);
+                let b = b?;
+                if *op == BinOp::Mod && e.ty == Type::I64
+                    && let MirExprKind::ConstInt(divisor) = rhs.kind
+                    && divisor > 1 && ((divisor as u128) + 1).is_power_of_two()
+                    && a.hi >= divisor && a.hi < divisor * (divisor + 1)
+                {
+                    *check = Check::FoldedRemainder;
                 }
-                return None;
+                return match op {
+                    BinOp::Mod if b.lo > 0 => Some(Range {
+                        lo: a.lo.min(0).max(1 - b.hi),
+                        hi: a.hi.max(0).min(b.hi - 1),
+                    }),
+                    BinOp::Div if a.lo >= 0 && b.lo > 0 => Some(Range { lo: a.lo / b.hi, hi: a.hi / b.lo }),
+                    _ => None,
+                };
             }
             let result = a?.binary(*op, b?)?;
             if result.lo >= width.lo && result.hi <= width.hi {
@@ -216,7 +223,9 @@ fn trap_free_range(e: &MirExpr, facts: &Facts) -> Option<Range> {
             }
             Some(Range { lo: 0, hi: full.hi })
         }
-        MirExprKind::BinOp { op, lhs, rhs, check: Check::Proven } if lhs.ty == e.ty && rhs.ty == e.ty => {
+        MirExprKind::BinOp { op, lhs, rhs, check: Check::Proven | Check::FoldedRemainder }
+            if lhs.ty == e.ty && rhs.ty == e.ty =>
+        {
             let a = trap_free_range(lhs, facts)?;
             let b = trap_free_range(rhs, facts)?;
             match op {
@@ -261,6 +270,29 @@ fn induction(
     let lo = entry.ranges.get(&id)?.lo;
     let hi = scalar(rhs, invariant)?.hi - 1;
     (lo <= hi).then_some((id, Range { lo, hi }))
+}
+
+fn pure_integer_expr(expr: &MirExpr) -> bool {
+    if !expr.ty.is_int() && expr.ty != Type::Bool {
+        return false;
+    }
+    match &expr.kind {
+        MirExprKind::Local(_) | MirExprKind::ConstInt(_) | MirExprKind::ConstBool(_) => true,
+        MirExprKind::BinOp { lhs, rhs, .. } => pure_integer_expr(lhs) && pure_integer_expr(rhs),
+        MirExprKind::UnaryOp { expr, .. } | MirExprKind::Cast { expr, .. } => pure_integer_expr(expr),
+        _ => false,
+    }
+}
+
+fn checked_arithmetic(expr: &MirExpr) -> usize {
+    match &expr.kind {
+        MirExprKind::BinOp { op, lhs, rhs, check } => {
+            usize::from(matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod)
+                && !matches!(check, Check::Proven | Check::FoldedRemainder)) + checked_arithmetic(lhs) + checked_arithmetic(rhs)
+        }
+        MirExprKind::UnaryOp { expr, .. } | MirExprKind::Cast { expr, .. } => checked_arithmetic(expr),
+        _ => 0,
+    }
 }
 
 struct Analysis<'a> {
@@ -511,6 +543,53 @@ impl Analysis<'_> {
         }
     }
 
+    fn peel_bounded_recurrence(
+        &self,
+        cond: &MirExpr,
+        body: &[MirStmt],
+        step: &[MirStmt],
+        inner: &Facts,
+    ) -> Option<MirStmt> {
+        if !pure_integer_expr(cond) || !body.iter().chain(step).all(|stmt| {
+            matches!(stmt, MirStmt::Assign { dst, expr, .. }
+                if !self.locals[*dst].is_mut_param && pure_integer_expr(expr))
+        }) {
+            return None;
+        }
+        let mut bounded = inner.clone();
+        let mut has_recurrence = false;
+        for (i, stmt) in body.iter().enumerate() {
+            let MirStmt::Assign { dst, is_decl: false, expr } = stmt else { continue };
+            if self.locals[*dst].ty != expr.ty
+                || !matches!(expr.kind, MirExprKind::BinOp { op: BinOp::Mod, .. })
+                || body[..i].iter().chain(&body[i + 1..]).chain(step).any(|stmt| {
+                    matches!(stmt, MirStmt::Assign { dst: other, .. } if other == dst)
+                })
+            {
+                continue;
+            }
+            let mut candidate = expr.clone();
+            let Some(range) = infer(&mut candidate, &Facts::default()) else { continue };
+            bounded.ranges.insert(*dst, range);
+            has_recurrence = true;
+        }
+        if !has_recurrence {
+            return None;
+        }
+        let check_count = |stmts: &[MirStmt]| stmts.iter().map(|stmt| match stmt {
+            MirStmt::Assign { expr, .. } => checked_arithmetic(expr),
+            _ => 0,
+        }).sum::<usize>();
+        let mut rest = body.to_vec();
+        self.block(&mut rest, &mut bounded);
+        if check_count(&rest) >= check_count(body) {
+            return None;
+        }
+        let mut first: Vec<_> = body.iter().chain(step).cloned().collect();
+        first.push(MirStmt::While { cond: cond.clone(), step: step.to_vec(), body: rest });
+        Some(MirStmt::If { cond: cond.clone(), then_body: first, else_body: Vec::new() })
+    }
+
     fn block(&self, body: &mut Vec<MirStmt>, facts: &mut Facts) {
         let mut out = Vec::with_capacity(body.len());
         for mut stmt in std::mem::take(body) {
@@ -559,7 +638,11 @@ impl Analysis<'_> {
                         }
                         self.refine(cond, true, &mut inner);
                     }
-                    self.block(body, &mut inner);
+                    let mut ordinary = inner.clone();
+                    self.block(body, &mut ordinary);
+                    if let Some(peeled) = self.peel_bounded_recurrence(cond, body, step, &inner) {
+                        stmt = peeled;
+                    }
                 }
                 MirStmt::If { cond, then_body, else_body } => {
                     expression(cond, facts);

@@ -188,6 +188,7 @@ pub enum Check {
     Runtime,
     NonZero,
     Proven,
+    FoldedRemainder,
 }
 
 #[derive(Debug, Clone)]

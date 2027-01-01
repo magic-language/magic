@@ -12,6 +12,8 @@
 #include <sys/uio.h>
 #if defined(__linux__)
 #include <sys/epoll.h>
+#else
+#include <sys/event.h>
 #endif
 
 #define MG_NET_IO_TIMEOUT_SEC 5
@@ -57,6 +59,16 @@ static bool mg_net_await(int fd, int want_write, int64_t timeout_ms) {
     return pr > 0;
 #endif
 }
+
+#if defined(MG_FIBER_NATIVE)
+static MG_NOINLINE int mg_net_io_errno(void) {
+    int value = errno;
+    __asm__ __volatile__("" : "+r"(value) :: "memory");
+    return value;
+}
+#else
+static inline int mg_net_io_errno(void) { return errno; }
+#endif
 
 static inline void mg_net_nb_on(int fd) {
 #if defined(MG_NET_FIBER)
@@ -323,44 +335,69 @@ typedef struct mg_net_hdr {
 } mg_net_hdr;
 
 typedef struct mg_http_conn mg_http_conn;
+typedef struct mg_http_srv mg_http_srv;
+typedef struct mg_http_owner mg_http_owner;
 
-typedef struct mg_http_idle {
+typedef struct mg_http_peer {
     mg_http_conn *parsing;
+    struct mg_http_peer *idle_next;
+    struct mg_http_peer *idle_prev;
+    struct mg_http_peer *ready_next;
+    struct mg_http_peer **ready_prev;
     int fd;
     char *pending;
     size_t pending_len;
     size_t pending_cap;
     int64_t expires;
-    int64_t parse_deadline;
+    size_t timer;
+    uint32_t generation;
     bool watched;
-} mg_http_idle;
+} mg_http_peer;
 
-typedef struct mg_http_srv {
+typedef struct mg_http_shard {
+    mg_http_owner *owner;
     int fd;
     int wake[2];
-#if defined(__linux__)
     int ready;
-#endif
+    unsigned index;
+    uint32_t generation;
+    bool listener_ready;
+    int64_t wake_until;
+    unsigned ready_budget;
+    size_t fd_cap;
+    mg_http_peer **fds;
+    mg_http_peer *idle_head;
+    mg_http_peer *idle_tail;
+    mg_http_peer *ready_head;
+    mg_http_peer **ready_tail;
+    mg_http_peer **timers;
+    size_t timer_len;
+    size_t timer_cap;
+    mg_http_conn *current;
+} mg_http_shard;
+
+struct mg_http_srv {
+    int ready;
+    int64_t port;
+    int64_t handle;
+    unsigned count;
     bool closed;
     bool draining;
-    bool wake_pending;
-    size_t waiters;
     size_t refs;
-    size_t admitted;
-    size_t idle_count;
-    size_t idle_cap;
+    uint64_t admitted;
     size_t body_limit;
     int64_t read_ms;
     int64_t write_ms;
     int64_t idle_ms;
     uint64_t connection_limit;
-    mg_http_idle *idle;
-    mg_http_conn *current;
-} mg_http_srv;
+    mg_http_shard shards[];
+};
 
 struct mg_http_conn {
     int fd;
     mg_http_srv *server;
+    mg_http_shard *shard;
+    mg_http_peer *peer;
     mg_http_conn *next;
     mg_http_conn **prev;
     int64_t handle;
@@ -370,7 +407,6 @@ struct mg_http_conn {
     bool writing;
     bool keep_alive;
     bool response_reusable;
-    bool watched;
     bool http11;
     char *pending;
     size_t pending_len;
@@ -428,9 +464,30 @@ typedef struct mg_net_pool {
     uint32_t tag;
 } mg_net_pool;
 
+typedef struct mg_http_server_slot {
+    int64_t handle;
+    mg_http_srv *server;
+} mg_http_server_slot;
+
+struct mg_http_owner {
+    _Alignas(64) pthread_mutex_t mu;
+    mg_net_pool connections;
+    mg_http_server_slot *servers;
+    size_t server_cap;
+};
+
+static pthread_once_t mg_http_owners_once = PTHREAD_ONCE_INIT;
+static mg_http_owner mg_http_owners[256];
+
+static void mg_http_owners_init(void) {
+    for (unsigned i = 0; i < 256; ++i) {
+        pthread_mutex_init(&mg_http_owners[i].mu, NULL);
+        mg_http_owners[i].connections.tag = 3u;
+    }
+}
+
 static pthread_mutex_t mg_net_mu = PTHREAD_MUTEX_INITIALIZER;
 static mg_net_pool mg_http_srvs = { .tag = 2u };
-static mg_net_pool mg_http_conns = { .tag = 3u };
 static mg_net_pool mg_tcp_sockets = { .tag = 1u };
 static mg_net_pool mg_http_streams;
 static mg_net_pool mg_keepalive;
@@ -1000,7 +1057,7 @@ static const char *mg_net_tcp_receive(mg_context *ctx, mg_tcp_socket *socket, vo
             size_t buffered = socket->pending_len ? mg_tcp_read_pending(socket, buf, want) : 0;
             n = buffered ? (ssize_t)buffered : recv(socket->fd, buf, want, 0);
         }
-        int io_error = errno;
+        int io_error = n < 0 ? mg_net_io_errno() : 0;
         if (ctx) mg_context_unlock();
         if (error) return error;
         if (left <= 0) return "timeout";
@@ -1083,134 +1140,222 @@ MG_API int64_t mg_net_tcp_write_text(int64_t conn, mg_str text) {
     return written;
 }
 
+static bool mg_http_watch(int ready, int fd, uint64_t key, bool once, bool watched) {
+#if defined(__linux__)
+    struct epoll_event event = { .events = EPOLLIN | (once ? EPOLLONESHOT : 0u), .data.u64 = key };
+    return epoll_ctl(ready, watched ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, fd, &event) == 0;
+#else
+    (void)watched;
+    struct kevent event;
+    EV_SET(&event, (uintptr_t)fd, EVFILT_READ, EV_ADD | (once ? EV_ONESHOT : 0), 0, 0, (void *)(uintptr_t)key);
+    return kevent(ready, &event, 1, NULL, 0, NULL) == 0;
+#endif
+}
+
+static void mg_http_unwatch(int ready, int fd) {
+#if defined(__linux__)
+    (void)epoll_ctl(ready, EPOLL_CTL_DEL, fd, NULL);
+#else
+    struct kevent event;
+    EV_SET(&event, (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    (void)kevent(ready, &event, 1, NULL, 0, NULL);
+#endif
+}
+
+static int mg_http_poller(void) {
+#if defined(__linux__)
+    return epoll_create1(EPOLL_CLOEXEC);
+#else
+    int fd = kqueue();
+    if (fd >= 0) mg_net_set_cloexec(fd);
+    return fd;
+#endif
+}
+
+static bool mg_http_pipe(int wake[2]) {
+#if defined(__linux__)
+    return pipe2(wake, O_NONBLOCK | O_CLOEXEC) == 0;
+#else
+    if (pipe(wake) != 0) return false;
+    mg_net_set_cloexec(wake[0]);
+    mg_net_set_cloexec(wake[1]);
+    return mg_net_set_nonblock(wake[0], true) && mg_net_set_nonblock(wake[1], true);
+#endif
+}
+
+static int mg_http_listener(int family, int protocol, const struct sockaddr *addr, socklen_t len, bool reuse_port) {
+    int fd = mg_net_socket_cloexec(family, SOCK_STREAM, protocol);
+    if (fd < 0) return -1;
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if ((reuse_port && setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) != 0)
+        || bind(fd, addr, len) != 0 || listen(fd, 4096) != 0 || !mg_net_set_nonblock(fd, true)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void mg_http_srv_release(mg_http_srv *srv) {
+    if (__atomic_sub_fetch(&srv->refs, 1u, __ATOMIC_ACQ_REL)) return;
+    mg_net_close_fd(srv->ready);
+    for (unsigned i = 0; i < srv->count; ++i) {
+        mg_http_shard *sh = &srv->shards[i];
+        mg_net_close_fd(sh->ready);
+        if (sh->fd >= 0) close(sh->fd);
+        if (sh->wake[0] >= 0) close(sh->wake[0]);
+        if (sh->wake[1] >= 0) close(sh->wake[1]);
+        free(sh->fds);
+        free(sh->timers);
+    }
+    free(srv);
+}
+
+static mg_http_srv *mg_http_srv_acquire(int64_t handle) {
+    mg_net_lock();
+    mg_http_srv *srv = (mg_http_srv *)mg_pool_get(&mg_http_srvs, handle);
+    if (srv) __atomic_add_fetch(&srv->refs, 1u, __ATOMIC_RELAXED);
+    mg_net_unlock();
+    return srv;
+}
+
+static mg_http_srv *mg_http_shard_acquire(int64_t handle, unsigned shard) {
+    size_t idx = mg_pool_low(handle);
+    if ((uint64_t)handle >> 61 != 2u || !idx || shard >= 256u) return NULL;
+    pthread_once(&mg_http_owners_once, mg_http_owners_init);
+    mg_http_owner *owner = &mg_http_owners[shard];
+    pthread_mutex_lock(&owner->mu);
+    mg_http_srv *srv = NULL;
+    if (idx < owner->server_cap && owner->servers[idx].handle == handle) {
+        srv = owner->servers[idx].server;
+        __atomic_add_fetch(&srv->refs, 1u, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&owner->mu);
+    return srv;
+}
+
+static void mg_http_publish(mg_http_srv *srv) {
+    size_t idx = mg_pool_low(srv->handle);
+    for (unsigned i = 0; i < srv->count; ++i) {
+        mg_http_owner *owner = srv->shards[i].owner;
+        pthread_mutex_lock(&owner->mu);
+        if (idx >= owner->server_cap) {
+            size_t cap = owner->server_cap ? owner->server_cap : 16u;
+            while (cap <= idx) cap *= 2u;
+            mg_http_server_slot *slots = (mg_http_server_slot *)realloc(owner->servers, cap * sizeof(*slots));
+            if (!slots) mg_panic("out of memory");
+            memset(slots + owner->server_cap, 0, (cap - owner->server_cap) * sizeof(*slots));
+            owner->servers = slots;
+            owner->server_cap = cap;
+        }
+        if (!__atomic_load_n(&srv->closed, __ATOMIC_ACQUIRE)) {
+            owner->servers[idx] = (mg_http_server_slot){ .handle = srv->handle, .server = srv };
+        }
+        pthread_mutex_unlock(&owner->mu);
+    }
+}
+
+MG_API int64_t mg_net_http_shards(int64_t srv_id) {
+    mg_http_srv *srv = mg_http_srv_acquire(srv_id);
+    if (!srv) return 1;
+    int64_t count = srv->count;
+    mg_http_srv_release(srv);
+    return count;
+}
+
+static bool mg_http_draining(mg_http_srv *srv) {
+    return __atomic_load_n(&srv->draining, __ATOMIC_ACQUIRE);
+}
+
 MG_API const char *mg_net_http_listen_config(mg_str addr, int64_t body, int64_t read_ms, int64_t write_ms, int64_t idle_ms, int64_t max_connections, int64_t *out) {
     if (body < 0 || read_ms <= 0 || write_ms <= 0 || idle_ms <= 0 || max_connections <= 0) return "invalid server config";
     char *host = NULL, *port = NULL;
-    if (!mg_net_parse_host_port(mg_str_ptr(&addr), (size_t)mg_str_len(addr), &host, &port)) {
-        return "cannot bind address";
-    }
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_PASSIVE;
+    if (!mg_net_parse_host_port(mg_str_ptr(&addr), (size_t)mg_str_len(addr), &host, &port)) return "cannot bind address";
+    struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_flags = AI_PASSIVE };
     struct addrinfo *res = NULL;
     int gai = mg_net_resolve(host, port, &hints, &res);
     free(host);
     free(port);
     if (gai != 0 || !res) return "cannot bind address";
-    int fd = -1;
-    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-        int s = mg_net_socket_cloexec(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (s < 0) continue;
-        int one = 1;
-        (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        if (bind(s, ai->ai_addr, ai->ai_addrlen) == 0 && listen(s, 4096) == 0) {
-            fd = s;
-            break;
-        }
-        mg_net_close_fd(s);
-    }
-    freeaddrinfo(res);
-    if (fd < 0) return "cannot bind address";
-    if (!mg_net_set_nonblock(fd, true)) {
-        mg_net_close_fd(fd);
-        return "cannot configure server socket";
-    }
-    int wake[2];
-#if defined(__linux__)
-    if (pipe2(wake, O_NONBLOCK | O_CLOEXEC) != 0) {
-#else
-    if (pipe(wake) != 0) {
+
+    unsigned count = 1;
+#if defined(MG_NET_FIBER)
+    count = (unsigned)mg_sched_worker_count();
 #endif
-        mg_net_close_fd(fd);
-        return "cannot create server wake pipe";
-    }
-#if !defined(__linux__)
-    mg_net_set_cloexec(wake[0]);
-    mg_net_set_cloexec(wake[1]);
-    if (!mg_net_set_nonblock(wake[0], true) || !mg_net_set_nonblock(wake[1], true)) {
-        mg_net_close_fd(fd);
-        mg_net_close_fd(wake[0]);
-        mg_net_close_fd(wake[1]);
-        return "cannot configure server wake pipe";
-    }
-#endif
-    mg_http_srv *srv = (mg_http_srv *)calloc(1u, sizeof(mg_http_srv));
-    if (__builtin_expect(!srv, 0)) {
-        mg_net_close_fd(fd);
-        mg_net_close_fd(wake[0]);
-        mg_net_close_fd(wake[1]);
-        mg_panic("out of memory");
-    }
-    srv->fd = fd;
+    mg_http_srv *srv = (mg_http_srv *)calloc(1u, sizeof(*srv) + count * sizeof(mg_http_shard));
+    if (!srv) mg_panic("out of memory");
+    pthread_once(&mg_http_owners_once, mg_http_owners_init);
+    srv->count = count;
     srv->refs = 1;
+    srv->ready = -1;
     srv->body_limit = (uint64_t)body > SIZE_MAX ? SIZE_MAX : (size_t)body;
     srv->read_ms = read_ms;
     srv->write_ms = write_ms;
     srv->idle_ms = idle_ms;
     srv->connection_limit = (uint64_t)max_connections;
-#if defined(__linux__)
-    srv->ready = epoll_create1(EPOLL_CLOEXEC);
-    if (srv->ready < 0 ||
-        epoll_ctl(srv->ready, EPOLL_CTL_ADD, fd, &(struct epoll_event){ .events = EPOLLIN, .data.fd = fd }) < 0 ||
-        epoll_ctl(srv->ready, EPOLL_CTL_ADD, wake[0], &(struct epoll_event){ .events = EPOLLIN, .data.fd = wake[0] }) < 0) {
-        mg_net_close_fd(fd);
-        mg_net_close_fd(wake[0]);
-        mg_net_close_fd(wake[1]);
-        mg_net_close_fd(srv->ready);
-        free(srv);
-        return "cannot configure server readiness";
+    for (unsigned i = 0; i < count; ++i) {
+        mg_http_shard *sh = &srv->shards[i];
+        sh->owner = &mg_http_owners[i];
+        sh->index = i;
+        sh->fd = sh->ready = sh->wake[0] = sh->wake[1] = -1;
+        sh->ready_tail = &sh->ready_head;
     }
+
+    struct sockaddr_storage bound;
+    socklen_t bound_len = sizeof(bound);
+    int protocol = 0;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        srv->shards[0].fd = mg_http_listener(ai->ai_family, ai->ai_protocol, ai->ai_addr, ai->ai_addrlen, count > 1u);
+        if (srv->shards[0].fd >= 0) {
+            protocol = ai->ai_protocol;
+            break;
+        }
+    }
+    freeaddrinfo(res);
+    const char *error = "cannot bind address";
+    if (srv->shards[0].fd < 0 || getsockname(srv->shards[0].fd, (struct sockaddr *)&bound, &bound_len) != 0) goto fail;
+    srv->port = bound.ss_family == AF_INET ? ntohs(((struct sockaddr_in *)&bound)->sin_port)
+        : ntohs(((struct sockaddr_in6 *)&bound)->sin6_port);
+#if defined(__linux__)
+    if (count > 1u && (srv->ready = mg_http_poller()) < 0) goto fail;
 #endif
-    srv->wake[0] = wake[0];
-    srv->wake[1] = wake[1];
-    mg_http_srv *rejected = NULL;
-    int64_t id = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        mg_http_shard *sh = &srv->shards[i];
+        if (i) sh->fd = mg_http_listener(bound.ss_family, protocol, (struct sockaddr *)&bound, bound_len, true);
+        if (sh->fd < 0) goto fail;
+        error = "cannot configure server readiness";
+        sh->ready = mg_http_poller();
+        if (sh->ready < 0 || !mg_http_pipe(sh->wake)
+            || !mg_http_watch(sh->ready, sh->fd, 1u, false, false)
+            || !mg_http_watch(sh->ready, sh->wake[0], 0u, false, false)
+            || (srv->ready >= 0 && !mg_http_watch(srv->ready, sh->ready, i, false, false))) goto fail;
+    }
     mg_net_lock();
-    if (!mg_pool_put(&mg_http_srvs, srv, &id)) rejected = srv;
+    bool registered = !mg_net_shutting_down && mg_pool_put(&mg_http_srvs, srv, &srv->handle);
+    if (registered) __atomic_add_fetch(&srv->refs, 1u, __ATOMIC_RELAXED);
     mg_net_unlock();
-    if (rejected) {
-        mg_net_close_fd(fd);
-        mg_net_close_fd(wake[0]);
-        mg_net_close_fd(wake[1]);
-#if defined(__linux__)
-        mg_net_close_fd(rejected->ready);
-#endif
-        free(rejected);
-        return "cannot bind address";
+    if (registered) {
+        mg_http_publish(srv);
+        *out = srv->handle;
+        mg_http_srv_release(srv);
+        return NULL;
     }
-    *out = id;
-    return NULL;
+    error = "cannot bind address";
+fail:
+    mg_http_srv_release(srv);
+    return error;
 }
 
 MG_API const char *mg_net_http_listen(mg_str addr, int64_t *out) {
     return mg_net_http_listen_config(addr, MG_NET_MAX_BODY_BYTES, 10000, 5000, 30000, 1024, out);
 }
 
-static mg_http_conn *mg_net_find_conn_locked(int64_t id) {
-    return (mg_http_conn *)mg_pool_get(&mg_http_conns, id);
-}
-
 MG_API const char *mg_net_http_local_port(int64_t srv_id, int64_t *out) {
-    struct sockaddr_storage ss;
-    socklen_t slen = sizeof(ss);
-    mg_net_lock();
-    const mg_http_srv *srv = (const mg_http_srv *)mg_pool_get(&mg_http_srvs, srv_id);
-    bool found = srv != NULL;
-    int rc = found ? getsockname(srv->fd, (struct sockaddr *)&ss, &slen) : -1;
-    mg_net_unlock();
-    if (!found) return "invalid server handle";
-    if (rc != 0) return "cannot read local address";
-    if (ss.ss_family == AF_INET) {
-        *out = (int64_t)ntohs(((struct sockaddr_in *)&ss)->sin_port);
-        return NULL;
-    }
-    if (ss.ss_family == AF_INET6) {
-        *out = (int64_t)ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
-        return NULL;
-    }
-    return "cannot read local address";
+    mg_http_srv *srv = mg_http_srv_acquire(srv_id);
+    if (!srv) return "invalid server handle";
+    *out = srv->port;
+    mg_http_srv_release(srv);
+    return NULL;
 }
 
 static ssize_t mg_http_read_available(int fd, void *buf, size_t len, unsigned *reads) {
@@ -1580,94 +1725,143 @@ static const char *mg_net_http_parse_conn_handle(mg_http_conn *c, bool ignore_em
     return mg_http_parse_body(c, waiting, &reads);
 }
 
-static void mg_http_srv_wake(mg_http_srv *srv) {
-    if (!srv->waiters || srv->wake_pending) return;
-    ssize_t n;
-    do { n = write(srv->wake[1], "x", 1); } while (n < 0 && errno == EINTR);
-    srv->wake_pending = n > 0;
+static int64_t mg_http_local_handle(int64_t id) {
+    return (id & ~INT64_C(0xffffffff)) | (mg_pool_low(id) >> 8);
 }
 
-static void mg_http_srv_release(mg_http_srv *srv) {
-    if (--srv->refs) return;
-    mg_net_close_fd(srv->fd);
-    mg_net_close_fd(srv->wake[0]);
-    mg_net_close_fd(srv->wake[1]);
-#if defined(__linux__)
-    mg_net_close_fd(srv->ready);
-#endif
-    free(srv->idle);
-    free(srv);
+static mg_http_owner *mg_http_handle_owner(int64_t id) {
+    if ((uint64_t)id >> 61 != 3u || mg_pool_low(id) < 256u) return NULL;
+    pthread_once(&mg_http_owners_once, mg_http_owners_init);
+    return &mg_http_owners[mg_pool_low(id) & 255u];
 }
 
-static mg_http_idle mg_http_idle_take(mg_http_srv *srv, size_t index) {
-    mg_http_idle idle = srv->idle[index];
-    --srv->idle_count;
-    memmove(&srv->idle[index], &srv->idle[index + 1], (srv->idle_count - index) * sizeof(idle));
-    return idle;
+static mg_http_conn *mg_http_handle_get(mg_http_owner *owner, int64_t id) {
+    return (mg_http_conn *)mg_pool_get(&owner->connections, mg_http_local_handle(id));
 }
 
-static void mg_http_finish_locked(mg_http_conn *c, bool reuse);
-
-static void mg_http_idle_close(mg_http_srv *srv, mg_http_idle idle) {
-    if (idle.parsing) {
-        mg_http_finish_locked(idle.parsing, false);
-        return;
-    }
-    mg_net_close_fd(idle.fd);
-    --srv->admitted;
-    free(idle.pending);
-}
-
-static void mg_http_idle_reap(mg_http_srv *srv, int64_t now) {
-    while (srv->idle_count && !srv->idle[0].parsing && srv->idle[0].expires <= now) {
-        mg_http_idle_close(srv, mg_http_idle_take(srv, 0));
-    }
-}
-
-static bool mg_http_idle_register(mg_http_srv *srv, mg_http_idle socket) {
-    if (srv->idle_count == srv->idle_cap) {
-        size_t cap = srv->idle_cap ? srv->idle_cap * 2u : 16u;
-        if (cap < srv->idle_cap || cap > SIZE_MAX / sizeof(*srv->idle)) return false;
-        mg_http_idle *idle = (mg_http_idle *)realloc(srv->idle, cap * sizeof(*idle));
-        if (!idle) return false;
-        srv->idle = idle;
-        srv->idle_cap = cap;
-    }
-#if defined(__linux__)
-    int operation = socket.watched ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
-    if (epoll_ctl(srv->ready, operation, socket.fd, &(struct epoll_event){ .events = EPOLLIN | EPOLLONESHOT, .data.fd = socket.fd }) != 0) return false;
-#endif
-    socket.watched = true;
-    size_t i = srv->idle_count++;
-    while (i && socket.expires < srv->idle[i - 1u].expires) {
-        srv->idle[i] = srv->idle[i - 1u];
-        --i;
-    }
-    srv->idle[i] = socket;
-    if (i == 0 || socket.pending_len) mg_http_srv_wake(srv);
+static bool mg_http_handle_put(mg_http_conn *c) {
+    mg_net_pool *pool = &c->shard->owner->connections;
+    int64_t id;
+    if ((pool->len == 0xffffffu && !pool->free_head) || !mg_pool_put(pool, c, &id)) return false;
+    c->handle = (id & ~INT64_C(0xffffffff)) | ((uint64_t)mg_pool_low(id) << 8) | c->shard->index;
     return true;
 }
 
-static bool mg_http_idle_park(mg_http_srv *srv, mg_http_conn *c) {
-    if (srv->draining || srv->closed) return false;
-    bool move_raw = !c->pending && c->refs == 1 && c->raw_cap <= 4096u;
-    mg_http_idle socket = {
-        .fd = c->fd,
-        .pending = move_raw ? c->raw : c->pending,
-        .pending_len = c->pending_len,
-        .pending_cap = move_raw ? c->raw_cap : c->pending_cap,
-        .expires = mg_net_after_ms(srv->idle_ms),
-        .watched = c->watched,
-    };
-    if (!mg_http_idle_register(srv, socket)) return false;
-    if (move_raw) c->raw = NULL;
-    c->fd = -1;
-    c->pending = NULL;
+static void mg_http_handle_remove(mg_http_conn *c) {
+    if (c->handle) (void)mg_pool_take(&c->shard->owner->connections, mg_http_local_handle(c->handle));
+    c->handle = 0;
+}
+
+static void mg_http_shard_wake(mg_http_shard *sh) {
+    ssize_t n;
+    do { n = write(sh->wake[1], "x", 1u); } while (n < 0 && errno == EINTR);
+}
+
+static void mg_http_ready_push(mg_http_shard *sh, mg_http_peer *peer) {
+    if (peer->ready_prev) return;
+    peer->ready_prev = sh->ready_tail;
+    *sh->ready_tail = peer;
+    sh->ready_tail = &peer->ready_next;
+}
+
+static void mg_http_ready_remove(mg_http_shard *sh, mg_http_peer *peer) {
+    if (!peer->ready_prev) return;
+    *peer->ready_prev = peer->ready_next;
+    if (peer->ready_next) peer->ready_next->ready_prev = peer->ready_prev;
+    else sh->ready_tail = peer->ready_prev;
+    peer->ready_prev = NULL;
+    peer->ready_next = NULL;
+}
+
+static void mg_http_timer_sift(mg_http_shard *sh, size_t n) {
+    mg_http_peer **heap = sh->timers;
+    mg_http_peer *peer = heap[n];
+    while (n > 1u && peer->expires < heap[n / 2u]->expires) {
+        heap[n] = heap[n / 2u];
+        heap[n]->timer = n;
+        n /= 2u;
+    }
+    while (n <= sh->timer_len / 2u) {
+        size_t child = n * 2u;
+        if (child < sh->timer_len && heap[child + 1u]->expires < heap[child]->expires) ++child;
+        if (peer->expires <= heap[child]->expires) break;
+        heap[n] = heap[child];
+        heap[n]->timer = n;
+        n = child;
+    }
+    heap[n] = peer;
+    peer->timer = n;
+}
+
+static void mg_http_timer_push(mg_http_shard *sh, mg_http_peer *peer) {
+    if (sh->timer_len + 1u >= sh->timer_cap) {
+        size_t cap = sh->timer_cap ? sh->timer_cap * 2u : 16u;
+        mg_http_peer **heap = (mg_http_peer **)realloc(sh->timers, cap * sizeof(*heap));
+        if (!heap) mg_panic("out of memory");
+        sh->timers = heap;
+        sh->timer_cap = cap;
+    }
+    sh->timers[++sh->timer_len] = peer;
+    mg_http_timer_sift(sh, sh->timer_len);
+}
+
+static void mg_http_idle_remove(mg_http_shard *sh, mg_http_peer *peer) {
+    sh->fds[peer->fd] = NULL;
+    mg_http_ready_remove(sh, peer);
+    if (peer->timer) {
+        size_t n = peer->timer;
+        peer->timer = 0;
+        mg_http_peer *last = sh->timers[sh->timer_len--];
+        if (n <= sh->timer_len) {
+            sh->timers[n] = last;
+            mg_http_timer_sift(sh, n);
+        }
+        return;
+    }
+    if (peer->idle_prev) peer->idle_prev->idle_next = peer->idle_next;
+    else sh->idle_head = peer->idle_next;
+    if (peer->idle_next) peer->idle_next->idle_prev = peer->idle_prev;
+    else sh->idle_tail = peer->idle_prev;
+    peer->idle_next = peer->idle_prev = NULL;
+}
+
+static bool mg_http_idle_register(mg_http_shard *sh, mg_http_peer *peer) {
+    size_t fd = (size_t)peer->fd;
+    if (fd >= sh->fd_cap) {
+        size_t cap = sh->fd_cap ? sh->fd_cap : 64u;
+        while (cap <= fd) cap *= 2u;
+        mg_http_peer **fds = (mg_http_peer **)realloc(sh->fds, cap * sizeof(*fds));
+        if (!fds) return false;
+        memset(fds + sh->fd_cap, 0, (cap - sh->fd_cap) * sizeof(*fds));
+        sh->fds = fds;
+        sh->fd_cap = cap;
+    }
+    if (++sh->generation == 0) ++sh->generation;
+    peer->generation = sh->generation;
+    uint64_t key = ((uint64_t)peer->generation << 32) | (uint32_t)fd;
+    if (!mg_http_watch(sh->ready, peer->fd, key, true, peer->watched)) return false;
+    peer->watched = true;
+    sh->fds[fd] = peer;
+    bool earlier = (!sh->idle_head || peer->expires < sh->idle_head->expires)
+        && (!sh->timer_len || peer->expires < sh->timers[1]->expires);
+    if (peer->parsing) {
+        mg_http_timer_push(sh, peer);
+    } else {
+        peer->idle_prev = sh->idle_tail;
+        if (sh->idle_tail) sh->idle_tail->idle_next = peer;
+        else sh->idle_head = peer;
+        sh->idle_tail = peer;
+    }
+    if (peer->pending_len) mg_http_ready_push(sh, peer);
+    if (peer->pending_len || (earlier && peer->expires < sh->wake_until)) {
+        sh->wake_until = 0;
+        mg_http_shard_wake(sh);
+    }
     return true;
 }
 
 static void mg_http_conn_release(mg_http_conn *c) {
-    if (--c->refs == 0) mg_http_conn_free(c);
+    if (__atomic_sub_fetch(&c->refs, 1u, __ATOMIC_ACQ_REL) == 0) mg_http_conn_free(c);
 }
 
 static void mg_http_cancel_context(mg_http_conn *c, bool detach) {
@@ -1682,57 +1876,96 @@ static void mg_http_cancel_context(mg_http_conn *c, bool detach) {
 
 static void mg_http_unlink_locked(mg_http_conn *c) {
     mg_http_cancel_context(c, true);
-    if (c->handle) (void)mg_pool_take(&mg_http_conns, c->handle);
+    mg_http_handle_remove(c);
     *c->prev = c->next;
     if (c->next) c->next->prev = c->prev;
 }
 
+static void mg_http_peer_close(mg_http_srv *srv, mg_http_peer *peer) {
+    if (peer->fd >= 0) {
+        (void)shutdown(peer->fd, SHUT_RDWR);
+        mg_net_close_fd(peer->fd);
+    }
+    free(peer->pending);
+    free(peer);
+    __atomic_sub_fetch(&srv->admitted, 1u, __ATOMIC_RELEASE);
+}
+
 static void mg_http_finish_locked(mg_http_conn *c, bool reuse) {
     mg_http_srv *srv = c->server;
-    reuse = reuse && c->handle;
+    mg_http_peer *peer = c->peer;
+    reuse = reuse && c->handle && !mg_http_draining(srv);
     mg_http_unlink_locked(c);
-    if (!reuse || !mg_http_idle_park(srv, c)) {
-        (void)shutdown(c->fd, SHUT_RDWR);
-        mg_net_close_fd(c->fd);
-        --srv->admitted;
-        c->fd = -1;
+    if (reuse) {
+        bool move_raw = !c->pending && __atomic_load_n(&c->refs, __ATOMIC_ACQUIRE) == 1u && c->raw_cap <= 4096u;
+        peer->parsing = NULL;
+        peer->pending = move_raw ? c->raw : c->pending;
+        peer->pending_len = c->pending_len;
+        peer->pending_cap = move_raw ? c->raw_cap : c->pending_cap;
+        peer->expires = mg_net_after_ms(srv->idle_ms);
+        if (move_raw) c->raw = NULL;
+        c->pending = NULL;
+        reuse = mg_http_idle_register(c->shard, peer);
     }
-    mg_http_srv_release(srv);
+    if (!reuse) mg_http_peer_close(srv, peer);
+    c->fd = -1;
     mg_http_conn_release(c);
+    mg_http_srv_release(srv);
 }
 
 static void mg_http_finish_response(mg_http_conn *c, bool reuse) {
-    mg_net_lock();
+    mg_http_owner *owner = c->shard->owner;
+    pthread_mutex_lock(&owner->mu);
     mg_http_finish_locked(c, reuse);
-    mg_net_unlock();
+    pthread_mutex_unlock(&owner->mu);
+}
+
+static void mg_http_idle_close(mg_http_srv *srv, mg_http_shard *sh, mg_http_peer *peer) {
+    mg_http_idle_remove(sh, peer);
+    if (peer->parsing) mg_http_finish_locked(peer->parsing, false);
+    else mg_http_peer_close(srv, peer);
 }
 
 static void mg_http_srv_drain(mg_http_srv *srv, bool force) {
-    srv->draining = true;
-    if (srv->fd >= 0) {
-        mg_net_close_fd(srv->fd);
-        srv->fd = -1;
-    }
-    while (srv->idle_count) mg_http_idle_close(srv, mg_http_idle_take(srv, srv->idle_count - 1u));
-    for (mg_http_conn *c = srv->current, *next; c; c = next) {
-        next = c->next;
-        mg_http_cancel_context(c, false);
-        if (!force && c->dispatched) continue;
-        if (c->dispatched && !c->writing) {
-            mg_http_finish_locked(c, false);
-        } else {
-            if (force && c->handle) {
-                (void)mg_pool_take(&mg_http_conns, c->handle);
-                c->handle = 0;
+    __atomic_store_n(&srv->draining, true, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < srv->count; ++i) {
+        mg_http_shard *sh = &srv->shards[i];
+        pthread_mutex_lock(&sh->owner->mu);
+        if (__atomic_load_n(&srv->closed, __ATOMIC_ACQUIRE)) {
+            size_t idx = mg_pool_low(srv->handle);
+            if (idx < sh->owner->server_cap && sh->owner->servers[idx].handle == srv->handle) {
+                sh->owner->servers[idx] = (mg_http_server_slot){0};
             }
-            (void)shutdown(c->fd, SHUT_RDWR);
         }
+        if (sh->fd >= 0) {
+            close(sh->fd);
+            sh->fd = -1;
+        }
+        pthread_mutex_unlock(&sh->owner->mu);
     }
-    mg_http_srv_wake(srv);
+    for (unsigned i = 0; i < srv->count; ++i) {
+        mg_http_shard *sh = &srv->shards[i];
+        pthread_mutex_lock(&sh->owner->mu);
+        while (sh->idle_head) mg_http_idle_close(srv, sh, sh->idle_head);
+        while (sh->timer_len) mg_http_idle_close(srv, sh, sh->timers[1]);
+        for (mg_http_conn *c = sh->current, *next; c; c = next) {
+            next = c->next;
+            mg_http_cancel_context(c, false);
+            if (!force && c->dispatched) continue;
+            if (c->dispatched && !c->writing) {
+                mg_http_finish_locked(c, false);
+            } else {
+                if (force) mg_http_handle_remove(c);
+                (void)shutdown(c->fd, SHUT_RDWR);
+            }
+        }
+        mg_http_shard_wake(sh);
+        pthread_mutex_unlock(&sh->owner->mu);
+    }
 }
 
 static void mg_http_srv_close(mg_http_srv *srv) {
-    srv->closed = true;
+    __atomic_store_n(&srv->closed, true, __ATOMIC_RELEASE);
     mg_http_srv_drain(srv, true);
     mg_http_srv_release(srv);
 }
@@ -1748,272 +1981,270 @@ static void mg_http_sleep(int64_t ms) {
 MG_API const char *mg_net_http_shutdown(int64_t srv_id, int64_t grace) {
     if (grace < 0) return "invalid grace";
     int64_t deadline = mg_net_after_ms(grace);
-    mg_net_lock();
-    mg_http_srv *srv = (mg_http_srv *)mg_pool_get(&mg_http_srvs, srv_id);
-    if (!srv) {
-        mg_net_unlock();
-        return "invalid server handle";
-    }
-    ++srv->refs;
+    mg_http_srv *srv = mg_http_srv_acquire(srv_id);
+    if (!srv) return "invalid server handle";
     mg_http_srv_drain(srv, false);
-    while (srv->current || srv->waiters) {
+    while (__atomic_load_n(&srv->admitted, __ATOMIC_ACQUIRE)) {
         int64_t remaining = deadline - mg_net_mono_ms();
         if (remaining <= 0) break;
-        mg_net_unlock();
         mg_http_sleep(remaining < 2 ? remaining : 2);
-        mg_net_lock();
     }
-    bool timed_out = false;
-    for (mg_http_conn *c = srv->current; c; c = c->next) timed_out |= c->dispatched;
+    bool timed_out = __atomic_load_n(&srv->admitted, __ATOMIC_ACQUIRE) != 0;
     if (timed_out) mg_http_srv_drain(srv, true);
     mg_http_srv_release(srv);
-    mg_net_unlock();
     return timed_out ? "drain timeout" : NULL;
 }
 
-static mg_http_conn *mg_http_conn_attach(mg_http_srv *srv, mg_http_idle socket) {
+static mg_http_conn *mg_http_conn_attach(mg_http_srv *srv, mg_http_shard *sh, mg_http_peer *peer) {
     mg_http_conn *c = (mg_http_conn *)calloc(1u, sizeof(*c));
     if (!c) mg_panic("out of memory");
     c->refs = 1;
     c->server = srv;
-    c->fd = socket.fd;
-    c->watched = socket.watched;
-    c->pending = socket.pending;
-    c->pending_len = socket.pending_len;
-    c->pending_cap = socket.pending_cap;
-    c->parse_deadline_ms = socket.parse_deadline ? socket.parse_deadline : mg_net_after_ms(srv->read_ms);
-    c->next = srv->current;
-    c->prev = &srv->current;
+    c->shard = sh;
+    c->peer = peer;
+    c->fd = peer->fd;
+    c->pending = peer->pending;
+    c->pending_len = peer->pending_len;
+    c->pending_cap = peer->pending_cap;
+    peer->pending = NULL;
+    peer->pending_len = peer->pending_cap = 0;
+    c->parse_deadline_ms = mg_net_after_ms(srv->read_ms);
+    c->next = sh->current;
+    c->prev = &sh->current;
     if (c->next) c->next->prev = &c->next;
-    srv->current = c;
-    ++srv->refs;
+    sh->current = c;
+    __atomic_add_fetch(&srv->refs, 1u, __ATOMIC_RELAXED);
     return c;
 }
 
-static int mg_http_wait(mg_http_srv *srv, int64_t wait) {
-    ++srv->waiters;
-    int rc = 0;
+static void mg_http_collect(mg_http_shard *sh) {
 #if defined(__linux__)
-    mg_net_unlock();
-    (void)mg_net_await(srv->ready, 0, wait);
-    mg_net_lock();
+    struct epoll_event events[32];
+    int count = epoll_wait(sh->ready, events, 32, 0);
 #else
-    size_t count = srv->idle_count + 2u;
-    struct pollfd *fds = (struct pollfd *)malloc(count * sizeof(*fds));
-    if (!fds) mg_panic("out of memory");
-    fds[0] = (struct pollfd){ .fd = srv->fd, .events = POLLIN };
-    fds[1] = (struct pollfd){ .fd = srv->wake[0], .events = POLLIN };
-    for (size_t i = 0; i < srv->idle_count; ++i) {
-        fds[i + 2u] = (struct pollfd){ .fd = srv->idle[i].fd, .events = POLLIN };
-    }
-    if (wait < 0 || wait > 10) wait = 10;
-    mg_net_unlock();
-#if defined(MG_NET_FIBER)
-    if (mg_in_fiber()) {
-        mg_http_sleep(wait);
-    } else
+    struct kevent events[32];
+    int count = kevent(sh->ready, NULL, 0, events, 32, &(struct timespec){0});
 #endif
-    if (poll(fds, count, (int)wait) < 0) rc = errno;
-    free(fds);
-    mg_net_lock();
-#endif
-    if (--srv->waiters == 0 && srv->wake_pending) {
-        char byte;
-        ssize_t n;
-        do { n = read(srv->wake[0], &byte, 1u); } while (n < 0 && errno == EINTR);
-        srv->wake_pending = false;
-    }
-    return rc;
-}
-
-static int mg_http_ready(mg_http_srv *srv) {
+    for (int i = 0; i < count; ++i) {
 #if defined(__linux__)
-    struct epoll_event event;
-    for (size_t attempt = 0; attempt <= srv->idle_count + 1u; ++attempt) {
-        if (epoll_wait(srv->ready, &event, 1, 0) <= 0) break;
-        int fd = event.data.fd;
-        if (fd == srv->fd) return fd;
-        for (size_t i = 0; i < srv->idle_count; ++i) {
-            if (srv->idle[i].fd == fd) return fd;
+        uint64_t key = events[i].data.u64;
+#else
+        uint64_t key = (uintptr_t)events[i].udata;
+#endif
+        if (key == 1u) {
+            sh->listener_ready = true;
+        } else if (!key) {
+            char buf[256];
+            while (read(sh->wake[0], buf, sizeof(buf)) > 0) {}
+        } else {
+            uint32_t fd = (uint32_t)key;
+            mg_http_peer *peer = fd < sh->fd_cap ? sh->fds[fd] : NULL;
+            if (peer && peer->generation == (uint32_t)(key >> 32)) mg_http_ready_push(sh, peer);
         }
     }
-#else
-    for (size_t i = 0; i < srv->idle_count; ++i) {
-        struct pollfd fd = { .fd = srv->idle[i].fd, .events = POLLIN };
-        if (poll(&fd, 1, 0) > 0) return fd.fd;
-    }
-    struct pollfd fd = { .fd = srv->fd, .events = POLLIN };
-    if (poll(&fd, 1, 0) > 0) return fd.fd;
-#endif
-    return -1;
 }
 
-static const char *mg_http_accept(int64_t srv_id, bool timed, int64_t timeout_ms, bool skip_bad, int64_t *out) {
-    *out = 0;
-    int64_t deadline = timed ? mg_net_after_ms(timeout_ms > 0 ? timeout_ms : 0) : INT64_MAX;
-    mg_net_lock();
-    mg_http_srv *srv = (mg_http_srv *)mg_pool_get(&mg_http_srvs, srv_id);
-    if (!srv) {
-        mg_net_unlock();
-        return "invalid server handle";
+static mg_http_peer *mg_http_accept_peer(mg_http_srv *srv, mg_http_shard *sh, const char **error) {
+#if defined(__linux__)
+    int fd = accept4(sh->fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#else
+    int fd = accept(sh->fd, NULL, NULL);
+#endif
+    if (fd < 0) {
+        sh->listener_ready = false;
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK && errno != ECONNABORTED && errno != ECONNRESET) {
+            *error = "accept failed";
+        }
+        return NULL;
     }
-    ++srv->refs;
+#if !defined(__linux__)
+    mg_net_set_cloexec(fd);
+    if (!mg_net_set_nonblock(fd, true)) {
+        close(fd);
+        *error = "accept failed";
+        return NULL;
+    }
+    int no_sigpipe = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
+#endif
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    uint64_t count = __atomic_load_n(&srv->admitted, __ATOMIC_RELAXED);
+    while (count < srv->connection_limit) {
+        if (__atomic_compare_exchange_n(&srv->admitted, &count, count + 1u, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            mg_http_peer *peer = (mg_http_peer *)calloc(1u, sizeof(*peer));
+            if (!peer) mg_panic("out of memory");
+            peer->fd = fd;
+            return peer;
+        }
+    }
+    const char busy[] = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    (void)send(fd, busy, sizeof(busy) - 1u, 0);
+    (void)shutdown(fd, SHUT_RDWR);
+    close(fd);
+    return NULL;
+}
+
+static const char *mg_http_try_accept(mg_http_srv *srv, mg_http_shard *sh, bool skip_bad,
+        int64_t deadline, int64_t *next, int64_t *out) {
+    pthread_mutex_lock(&sh->owner->mu);
     const char *result = NULL;
-    for (;;) {
-        if (srv->closed || srv->draining) {
-            result = srv->closed ? "invalid server handle" : "server shut down";
+    for (unsigned budget = 0; budget < 32u; ++budget) {
+        if (mg_http_draining(srv)) {
+            result = __atomic_load_n(&srv->closed, __ATOMIC_ACQUIRE) ? "invalid server handle" : "server shut down";
             break;
         }
         int64_t now = mg_net_mono_ms();
-        mg_http_idle_reap(srv, now);
-        mg_http_idle socket = { .fd = -1 };
-        for (size_t i = 0; i < srv->idle_count; ++i) {
-            if (srv->idle[i].pending_len || (srv->idle[i].parsing && srv->idle[i].expires <= now)) {
-                socket = mg_http_idle_take(srv, i);
-                break;
+        while (sh->idle_head && sh->idle_head->expires <= now) mg_http_idle_close(srv, sh, sh->idle_head);
+        while (sh->timer_len && sh->timers[1]->expires <= now) {
+            mg_http_peer *peer = sh->timers[1];
+            mg_http_parse_reply(peer->fd, "408 Request Timeout");
+            mg_http_idle_close(srv, sh, peer);
+            if (!skip_bad) {
+                result = "read timeout";
+                goto done;
             }
         }
-        if (socket.fd < 0) {
-            int ready = mg_http_ready(srv);
-            if (ready == srv->fd) {
-                int fd = accept(srv->fd, NULL, NULL);
-                if (fd < 0) {
-                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED || errno == ECONNRESET) continue;
-                    result = "accept failed";
-                    break;
-                }
-                mg_net_set_cloexec(fd);
-                if (!mg_net_set_nonblock(fd, true)) {
-                    mg_net_close_fd(fd);
-                    result = "accept failed";
-                    break;
-                }
-                int one = 1;
-                (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-                if (srv->admitted >= srv->connection_limit) {
-                    mg_net_unlock();
-                    const char busy[] = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-                    (void)send(fd, busy, sizeof(busy) - 1u, 0);
-                    (void)shutdown(fd, SHUT_RDWR);
-                    mg_net_close_fd(fd);
-                    mg_net_lock();
-                    continue;
-                }
-                socket.fd = fd;
-                socket.parse_deadline = mg_net_after_ms(srv->read_ms);
-                ++srv->admitted;
-                struct pollfd first = { .fd = fd, .events = POLLIN };
-                if (poll(&first, 1, 0) == 0) {
-                    socket.expires = socket.parse_deadline;
-                    if (!mg_http_idle_register(srv, socket)) mg_http_idle_close(srv, socket);
-                    continue;
-                }
-            } else if (ready >= 0) {
-                for (size_t i = 0; i < srv->idle_count; ++i) {
-                    if (srv->idle[i].fd == ready) {
-                        socket = mg_http_idle_take(srv, i);
-                        break;
-                    }
-                }
-            }
+        if (!sh->ready_head || ++sh->ready_budget == 16u) {
+            mg_http_collect(sh);
+            sh->ready_budget = 0;
         }
-        if (socket.fd < 0) {
-            int64_t until = deadline;
-            if (srv->idle_count && srv->idle[0].expires < until) until = srv->idle[0].expires;
-            if (until <= now) {
-                if (deadline <= now) break;
-                continue;
-            }
-            int error = mg_http_wait(srv, until == INT64_MAX ? -1 : until - now);
-            if (error == EINTR && timed) break;
-            if (error && error != EINTR) {
-                result = "accept failed";
-                break;
-            }
-            continue;
+        mg_http_peer *peer = sh->ready_head;
+        if (sh->listener_ready && (!peer || sh->ready_budget % 4u == 0)) {
+            peer = mg_http_accept_peer(srv, sh, &result);
+            if (!peer && !result && now < deadline) continue;
+        } else if (peer) {
+            mg_http_idle_remove(sh, peer);
         }
-        mg_http_conn *c = socket.parsing ? socket.parsing : mg_http_conn_attach(srv, socket);
-        mg_net_unlock();
+        if (!peer) {
+            if (sh->idle_head && sh->idle_head->expires < *next) *next = sh->idle_head->expires;
+            if (sh->timer_len && sh->timers[1]->expires < *next) *next = sh->timers[1]->expires;
+            break;
+        }
+        mg_http_conn *c = peer->parsing ? peer->parsing : mg_http_conn_attach(srv, sh, peer);
+        pthread_mutex_unlock(&sh->owner->mu);
         bool empty = false;
         bool waiting = false;
-        const char *error = mg_net_http_parse_conn_handle(c, timed || skip_bad, &empty, &waiting);
-        mg_net_lock();
-        if (waiting && !srv->closed && !srv->draining) {
-            if (mg_http_idle_register(srv, (mg_http_idle){
-                .parsing = c, .fd = c->fd, .expires = c->parse_deadline_ms, .watched = c->watched,
-            })) {
-                c->watched = true;
-                if (timed && mg_net_mono_ms() >= deadline) break;
-                continue;
+        const char *error = mg_net_http_parse_conn_handle(c, skip_bad, &empty, &waiting);
+        pthread_mutex_lock(&sh->owner->mu);
+        if (!mg_http_draining(srv)) {
+            if (waiting) {
+                peer->parsing = c;
+                peer->expires = c->parse_deadline_ms;
+                if (mg_http_idle_register(sh, peer)) {
+                    if (now >= deadline) break;
+                    continue;
+                }
+                error = "read failed";
+            } else if (!error && !empty) {
+                if (mg_http_handle_put(c)) {
+                    c->dispatched = true;
+                    *out = c->handle;
+                    break;
+                }
+                error = "connection table full";
             }
-            error = "read failed";
-        }
-        if (!error && !empty && !waiting && !srv->closed && !srv->draining) {
-            if (mg_pool_put(&mg_http_conns, c, out)) {
-                c->handle = *out;
-                c->dispatched = true;
-                break;
-            }
-            error = "connection table full";
         }
         mg_http_finish_locked(c, false);
-        if (error && !skip_bad && !srv->draining && !srv->closed) {
+        if (error && !skip_bad) {
             result = error;
             break;
         }
-        if (timed && mg_net_mono_ms() >= deadline && !srv->draining && !srv->closed) break;
+        if (now >= deadline) break;
+        if (budget == 31u) *next = now;
     }
-    mg_http_srv_release(srv);
-    mg_net_unlock();
+done:
+    if (sh->ready_head || sh->listener_ready) *next = 0;
+    if (!result && !*out && *next > sh->wake_until) sh->wake_until = *next;
+    pthread_mutex_unlock(&sh->owner->mu);
     return result;
 }
 
+static const char *mg_http_accept(int64_t srv_id, int64_t shard, bool timed, int64_t timeout_ms, bool skip_bad, int64_t *out) {
+    *out = 0;
+    int64_t deadline = timed ? mg_net_after_ms(timeout_ms > 0 ? timeout_ms : 0) : INT64_MAX;
+    if (shard >= 256) return "invalid server handle";
+    mg_http_srv *srv = shard < 0 ? mg_http_srv_acquire(srv_id) : mg_http_shard_acquire(srv_id, (unsigned)shard);
+    if (!srv) return "invalid server handle";
+    unsigned first = shard >= 0 && (uint64_t)shard < srv->count ? (unsigned)shard : 0;
+    unsigned width = shard >= 0 ? 1u : srv->count;
+    const char *error = NULL;
+    for (;;) {
+        int64_t next = deadline;
+        for (unsigned i = 0; i < width; ++i) {
+            error = mg_http_try_accept(srv, &srv->shards[first + i], skip_bad, deadline, &next, out);
+            if (error || *out) break;
+        }
+        if (error || *out) break;
+        int64_t now = mg_net_mono_ms();
+        if (now >= deadline) break;
+        int64_t wait = next == INT64_MAX ? -1 : next - now;
+        if (next != INT64_MAX && wait <= 0) continue;
+#if !defined(__linux__)
+        if (width > 1u) {
+            struct pollfd fds[256];
+            for (unsigned i = 0; i < width; ++i) fds[i] = (struct pollfd){ .fd = srv->shards[i].ready, .events = POLLIN };
+            int ms = wait < 0 ? -1 : (int)(wait > 60000 ? 60000 : wait);
+            if (poll(fds, width, ms) < 0 && errno == EINTR && timed) break;
+            continue;
+        }
+#endif
+        int fd = width > 1u ? srv->ready : srv->shards[first].ready;
+        (void)mg_net_await(fd, 0, wait);
+    }
+    mg_http_srv_release(srv);
+    return error;
+}
+
 MG_API const char *mg_net_http_accept(int64_t srv_id, int64_t *out) {
-    return mg_http_accept(srv_id, false, 0, false, out);
+    return mg_http_accept(srv_id, -1, false, 0, false, out);
 }
 
 MG_API const char *mg_net_http_next(int64_t srv_id, int64_t *out) {
-    return mg_http_accept(srv_id, false, 0, true, out);
+    return mg_http_accept(srv_id, -1, false, 0, true, out);
 }
 
-MG_API const char *mg_net_http_accept_timeout(int64_t srv_id, int64_t timeout_ms, bool *out_some, int64_t *out_conn) {
-    const char *err = mg_http_accept(srv_id, true, timeout_ms, true, out_conn);
+MG_API const char *mg_net_http_accept_timeout(int64_t srv_id, int64_t timeout_ms, int64_t shard, bool *out_some, int64_t *out_conn) {
+    const char *err = mg_http_accept(srv_id, shard, true, timeout_ms, true, out_conn);
     *out_some = *out_conn != 0;
     return err;
 }
 
 MG_API mg_context *mg_net_http_req_context(int64_t id) {
-    mg_net_lock();
-    mg_http_conn *c = mg_net_find_conn_locked(id);
-    mg_context *ctx;
-    if (c) {
-        if (!c->context) {
-            c->context = mg_context_new(NULL, false, 0);
-            c->context->fd = c->fd;
-            if (c->server->draining) mg_context_cancel(c->context);
+    mg_http_owner *owner = mg_http_handle_owner(id);
+    mg_context *ctx = NULL;
+    if (owner) {
+        pthread_mutex_lock(&owner->mu);
+        mg_http_conn *c = mg_http_handle_get(owner, id);
+        if (c) {
+            if (!c->context) {
+                c->context = mg_context_new(NULL, false, 0);
+                c->context->fd = c->fd;
+                if (mg_http_draining(c->server)) mg_context_cancel(c->context);
+            }
+            ctx = mg_retain_context(c->context);
         }
-        ctx = mg_retain_context(c->context);
-    } else {
+        pthread_mutex_unlock(&owner->mu);
+    }
+    if (!ctx) {
         ctx = mg_context_new(NULL, false, 0);
         mg_context_cancel(ctx);
     }
-    mg_net_unlock();
     return ctx;
 }
 
 static mg_http_conn *mg_http_conn_acquire(int64_t id) {
-    mg_net_lock();
-    mg_http_conn *c = mg_net_find_conn_locked(id);
-    if (c) ++c->refs;
-    mg_net_unlock();
+    mg_http_owner *owner = mg_http_handle_owner(id);
+    if (!owner) return NULL;
+    pthread_mutex_lock(&owner->mu);
+    mg_http_conn *c = mg_http_handle_get(owner, id);
+    if (c) __atomic_add_fetch(&c->refs, 1u, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&owner->mu);
     return c;
 }
 
 static void mg_http_conn_drop(mg_http_conn *c) {
-    if (!c) return;
-    mg_net_lock();
-    mg_http_conn_release(c);
-    mg_net_unlock();
+    if (c) mg_http_conn_release(c);
 }
 
 MG_API mg_str mg_net_http_req_method(int64_t id) {
@@ -2096,10 +2327,13 @@ MG_API void mg_net_http_req_headers_raw(int64_t id, mg_str **out_keys, mg_str **
         const char *limit = c->raw + c->header_end;
         for (size_t i = 0; i < count; ++i) {
             mg_net_hdr h = mg_http_header_next(&start, limit);
-            char lower[MG_NET_MAX_HEADER_BYTES];
+            char local[128];
+            char *lower = h.key_len <= sizeof(local) ? local : (char *)malloc(h.key_len);
+            if (!lower) mg_panic("out of memory");
             for (size_t k = 0; k < h.key_len; ++k) lower[k] = mg_net_lower(h.key[k]);
             keys[i] = mg_str_from_bytes(lower, (int64_t)h.key_len);
             vals[i] = mg_str_from_bytes(h.val, (int64_t)h.val_len);
+            if (lower != local) free(lower);
         }
     }
     mg_http_conn_drop(c);
@@ -2109,16 +2343,21 @@ MG_API void mg_net_http_req_headers_raw(int64_t id, mg_str **out_keys, mg_str **
 }
 
 static mg_http_conn *mg_http_claim(int64_t id, bool streaming, const char **error, const char *wrong_state) {
-    mg_net_lock();
-    mg_http_conn *c = mg_net_find_conn_locked(id);
+    mg_http_owner *owner = mg_http_handle_owner(id);
+    if (!owner) {
+        *error = "invalid connection handle";
+        return NULL;
+    }
+    pthread_mutex_lock(&owner->mu);
+    mg_http_conn *c = mg_http_handle_get(owner, id);
     if (c && !c->writing && c->streaming == streaming) {
         c->writing = true;
-        c->response_reusable = c->keep_alive && !c->server->draining && !c->server->closed;
+        c->response_reusable = c->keep_alive && !mg_http_draining(c->server);
     } else {
         *error = c && !c->writing ? wrong_state : "invalid connection handle";
         c = NULL;
     }
-    mg_net_unlock();
+    pthread_mutex_unlock(&owner->mu);
     return c;
 }
 
@@ -2135,8 +2374,9 @@ static const char *mg_http_write(mg_http_conn *c, const void *prefix, size_t pre
         int64_t left = deadline - mg_net_mono_ms();
         if (left <= 0) return "write timeout";
         ssize_t sent = writev(c->fd, vec + index, (int)(count - index));
-        if (sent < 0 && errno == EINTR) continue;
-        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        int io_error = sent < 0 ? mg_net_io_errno() : 0;
+        if (io_error == EINTR) continue;
+        if (io_error == EAGAIN || io_error == EWOULDBLOCK) {
             (void)mg_net_await(c->fd, 1, left);
             continue;
         }
@@ -2412,32 +2652,35 @@ MG_API const char *mg_net_http_req_upgrade(int64_t id, const mg_str *keys, const
     error = socket ? mg_http_write(c, head, len, NULL, 0, NULL, 0) : "out of memory";
     free(head);
 
-    mg_net_lock();
-    if (!error && (!c->handle || mg_net_shutting_down)) error = "invalid connection handle";
-    if (!error && !mg_pool_put(&mg_tcp_sockets, socket, out)) error = "connection table full";
-    if (error) {
-        free(socket);
-        mg_http_finish_locked(c, false);
-    } else {
-        mg_http_srv *srv = c->server;
-#if defined(__linux__)
-        if (c->watched) (void)epoll_ctl(srv->ready, EPOLL_CTL_DEL, c->fd, NULL);
+    mg_http_owner *owner = c->shard->owner;
+    pthread_mutex_lock(&owner->mu);
+    if (!error && !c->handle) error = "invalid connection handle";
+    if (!error) {
+        mg_net_lock();
+        if (mg_net_shutting_down) error = "invalid connection handle";
+        else if (!mg_pool_put(&mg_tcp_sockets, socket, out)) error = "connection table full";
+        else {
+            mg_http_peer *peer = c->peer;
+            if (peer->watched) mg_http_unwatch(c->shard->ready, c->fd);
+#if defined(MG_NET_FIBER)
+            mg_netpoll_forget_fd(c->fd);
 #endif
-        mg_http_unlink_locked(c);
-        --srv->admitted;
-        *socket = (mg_tcp_socket){
-            .fd = c->fd,
-            .pending = c->pending,
-            .pending_len = c->pending_len,
-            .timeout_ms = (int64_t)MG_NET_IO_TIMEOUT_SEC * INT64_C(1000),
-            .refs = 1u,
-        };
-        c->fd = -1;
-        c->pending = NULL;
-        mg_http_srv_release(srv);
-        mg_http_conn_release(c);
+            *socket = (mg_tcp_socket){
+                .fd = c->fd,
+                .pending = c->pending,
+                .pending_len = c->pending_len,
+                .timeout_ms = (int64_t)MG_NET_IO_TIMEOUT_SEC * INT64_C(1000),
+                .refs = 1u,
+            };
+            peer->fd = -1;
+            c->fd = -1;
+            c->pending = NULL;
+        }
+        mg_net_unlock();
     }
-    mg_net_unlock();
+    if (error) free(socket);
+    mg_http_finish_locked(c, false);
+    pthread_mutex_unlock(&owner->mu);
     return error;
 }
 
@@ -2464,15 +2707,17 @@ static const char *mg_http_stream_start(int64_t id, int64_t status, mg_str ct, b
     }
     error = buf && n > 0 ? mg_http_write(c, buf, (size_t)n, NULL, 0, NULL, 0) : "write failed";
     if (buf != local) free(buf);
-    mg_net_lock();
-    if (error || !c->handle) mg_http_finish_locked(c, false);
+    mg_http_owner *owner = c->shard->owner;
+    pthread_mutex_lock(&owner->mu);
+    if (!c->handle && !error) error = "invalid connection handle";
+    if (error) mg_http_finish_locked(c, false);
     else {
         c->streaming = true;
         c->stream_reuse = reuse;
         c->stream_suppress_body = suppress_body;
         c->writing = false;
     }
-    mg_net_unlock();
+    pthread_mutex_unlock(&owner->mu);
     return error;
 }
 
@@ -2496,10 +2741,12 @@ static const char *mg_http_stream_write(int64_t id, const void *data, size_t len
             error = mg_http_write(c, prefix, (size_t)n, data, len, "\r\n", 2u);
         }
     }
-    mg_net_lock();
-    if (error || !c->handle) mg_http_finish_locked(c, false);
+    mg_http_owner *owner = c->shard->owner;
+    pthread_mutex_lock(&owner->mu);
+    if (!c->handle && !error) error = "invalid connection handle";
+    if (error) mg_http_finish_locked(c, false);
     else c->writing = false;
-    mg_net_unlock();
+    pthread_mutex_unlock(&owner->mu);
     if (!error) *out = (int64_t)len;
     return error;
 }
@@ -2532,21 +2779,24 @@ MG_API void mg_net_http_stream_end(int64_t id) {
 }
 
 MG_API void mg_net_http_close(int64_t handle) {
-    mg_net_lock();
-    mg_http_srv *srv = (mg_http_srv *)mg_pool_take(&mg_http_srvs, handle);
-    if (srv) mg_http_srv_close(srv);
-    else {
-        mg_http_conn *c = mg_net_find_conn_locked(handle);
-        if (c && c->writing) {
-            (void)mg_pool_take(&mg_http_conns, handle);
-            c->handle = 0;
-            c->keep_alive = false;
-            (void)shutdown(c->fd, SHUT_RDWR);
-        } else if (c) {
-            mg_http_finish_locked(c, false);
-        }
+    if ((uint64_t)handle >> 61 == 2u) {
+        mg_net_lock();
+        mg_http_srv *srv = (mg_http_srv *)mg_pool_take(&mg_http_srvs, handle);
+        mg_net_unlock();
+        if (srv) mg_http_srv_close(srv);
+        return;
     }
-    mg_net_unlock();
+    mg_http_owner *owner = mg_http_handle_owner(handle);
+    if (!owner) return;
+    pthread_mutex_lock(&owner->mu);
+    mg_http_conn *c = mg_http_handle_get(owner, handle);
+    if (c && c->writing) {
+        mg_http_handle_remove(c);
+        (void)shutdown(c->fd, SHUT_RDWR);
+    } else if (c) {
+        mg_http_finish_locked(c, false);
+    }
+    pthread_mutex_unlock(&owner->mu);
 }
 
 static bool mg_net_decode_chunked(const char *data, size_t len, char **out_buf, size_t *out_len) {
@@ -5159,20 +5409,15 @@ MG_API const char *mg_net_http_client_read_raw(
 MG_API void mg_net_cleanup(void) {
     mg_net_lock();
     mg_net_shutting_down = true;
-    for (size_t i = 0; i < mg_http_srvs.len; ++i) {
-        mg_net_slot *s = &mg_http_srvs.slots[i];
-        if (s->alive && s->item) {
-            mg_http_srv_close((mg_http_srv *)s->item);
-        }
-    }
-    free(mg_http_srvs.slots);
+    mg_net_pool servers = mg_http_srvs;
     mg_http_srvs = (mg_net_pool){ .tag = mg_http_srvs.tag };
-    for (size_t i = 0; i < mg_http_conns.len; ++i) {
-        mg_net_slot *s = &mg_http_conns.slots[i];
-        if (s->alive && s->item) mg_http_finish_locked((mg_http_conn *)s->item, false);
+    mg_net_unlock();
+    for (size_t i = 0; i < servers.len; ++i) {
+        mg_net_slot *slot = &servers.slots[i];
+        if (slot->alive && slot->item) mg_http_srv_close((mg_http_srv *)slot->item);
     }
-    free(mg_http_conns.slots);
-    mg_http_conns = (mg_net_pool){ .tag = mg_http_conns.tag };
+    free(servers.slots);
+    mg_net_lock();
     for (size_t i = 0; i < mg_tcp_sockets.len; ++i) {
         mg_net_slot *slot = &mg_tcp_sockets.slots[i];
         if (slot->alive && slot->item) {

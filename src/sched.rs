@@ -132,6 +132,16 @@ impl Context {
             guard = CONTEXT_CHANGED.wait_timeout(guard, wait.min(CONTEXT_QUANTUM)).unwrap().0;
         }
     }
+
+    pub fn wait_briefly(&self, dur: Duration) {
+        let guard = CONTEXT_STATE.lock().unwrap();
+        let now = Instant::now();
+        if self.status(now).is_some() {
+            return;
+        }
+        let wait = dur.min(self.budget(now).unwrap_or(dur));
+        let _ = CONTEXT_CHANGED.wait_timeout(guard, wait).unwrap();
+    }
 }
 
 fn worker_thread() -> thread::Builder {
@@ -229,12 +239,15 @@ impl ScopeState {
     }
 }
 
+pub type ContextTransfer = Arc<Mutex<Option<Result<Val, &'static str>>>>;
+
 pub struct GreenTask {
     pub frames: Vec<TaskFrame>,
     pub allow_io: bool,
     pub scope: Arc<ScopeState>,
     pub local: Option<Arc<Mutex<vm::TaskState>>>,
     pub recv_deadline: Option<Instant>,
+    pub chan_transfer: Option<ContextTransfer>,
     pub scopes: Vec<Arc<ScopeState>>,
     pub active_locks: Vec<(Arc<VmMutex>, usize, usize)>,
 }
@@ -619,6 +632,60 @@ impl Channel {
             inner = self.cv.wait_timeout(inner, CONTEXT_QUANTUM).unwrap().0;
         }
     }
+
+    pub fn start_transfer_ctx(
+        &self,
+        ctx: Context,
+        val: Option<Val>,
+        sched: &Scheduler,
+    ) -> Result<Result<Val, &'static str>, ContextTransfer> {
+        let transfer = Arc::new(Mutex::new(None));
+        let mut inner = self.inner.lock().unwrap();
+        let _commit = CONTEXT_STATE.lock().unwrap();
+        if let Some((reason, _)) = ctx.status(Instant::now()) {
+            return Ok(Err(reason));
+        }
+        let waiter = ChanWaiter::Context(ctx, Arc::clone(&transfer));
+        if let Some(val) = val {
+            match inner.send(val, sched) {
+                Ok(()) => {
+                    self.cv.notify_all();
+                    return Ok(Ok(Val::Bool(true)));
+                }
+                Err(val) => inner.send_waiters.push_back((val, waiter)),
+            }
+        } else if let Some(val) = inner.recv(sched) {
+            self.cv.notify_all();
+            return Ok(Ok(val));
+        } else {
+            inner.recv_waiters.push_back(waiter);
+        }
+        self.cv.notify_all();
+        Err(transfer)
+    }
+
+    pub fn poll_transfer_ctx(
+        &self,
+        ctx: &Context,
+        transfer: &ContextTransfer,
+    ) -> Option<Result<Val, &'static str>> {
+        let mut inner = self.inner.lock().unwrap();
+        let _commit = CONTEXT_STATE.lock().unwrap();
+        if let Some(result) = transfer.lock().unwrap().take() {
+            return Some(result);
+        }
+        if let Some((reason, _)) = ctx.status(Instant::now()) {
+            inner.send_waiters.retain(|(_, waiter)| !waiter.is_transfer(transfer));
+            inner.recv_waiters.retain(|waiter| !waiter.is_transfer(transfer));
+            return Some(Err(reason));
+        }
+        None
+    }
+
+    pub fn wait_ctx_briefly(&self, dur: Duration) {
+        let inner = self.inner.lock().unwrap();
+        let _ = self.cv.wait_timeout(inner, dur).unwrap();
+    }
 }
 
 struct WorkerDeque {
@@ -641,6 +708,10 @@ impl WorkerDeque {
 
     fn pop_local(&self) -> Option<GreenTask> {
         self.q.lock().unwrap().pop_back()
+    }
+
+    fn push_local_yield(&self, task: GreenTask) {
+        self.q.lock().unwrap().push_front(task);
     }
 
     fn try_steal_batch(&self, out: &mut Vec<GreenTask>) -> usize {
@@ -751,10 +822,7 @@ impl Scheduler {
         deadline: Option<(Instant, u64)>,
         tcp: Arc<crate::vm::TcpHandles>,
     ) -> Result<Arc<Self>, RuntimeTrap> {
-        let num_workers = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 8);
+        let num_workers = configured_workers();
         let sched = Self::new(num_workers, deadline, tcp);
         let mut handles = Vec::with_capacity(num_workers);
         for wid in 0..num_workers {
@@ -802,6 +870,7 @@ impl Scheduler {
             scope: Arc::clone(scope),
             local: self.is_local().then(|| Arc::new(Mutex::new(vm::TaskState::default()))),
             recv_deadline: None,
+            chan_transfer: None,
             scopes: Vec::new(),
             active_locks: Vec::new(),
         };
@@ -902,8 +971,8 @@ fn worker_loop(wid: usize, module: Arc<BytecodeModule>, sched: Arc<Scheduler>) {
                     sched.finish_task(&scope, rt.trap.take());
                 }
                 StepOutcome::Yield(t) => {
-                    sched.queued.fetch_add(1, Ordering::Relaxed);
-                    sched.global.lock().unwrap().push_back(t);
+                    sched.queued.fetch_add(1, Ordering::Release);
+                    sched.workers[wid].push_local_yield(t);
                     sched.wake_cv.notify_one();
                 }
                 StepOutcome::Suspended => {}
@@ -923,11 +992,25 @@ fn worker_loop(wid: usize, module: Arc<BytecodeModule>, sched: Arc<Scheduler>) {
     WORKER_ID.with(|c| c.set(None));
 }
 
+fn configured_workers() -> usize {
+    if let Ok(value) = std::env::var("MAGIC_THREADS") {
+        if let Ok(n) = value.trim().parse::<usize>() {
+            if n > 0 {
+                return n.min(256);
+            }
+        }
+    }
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 256)
+}
+
 pub fn cpu_threads() -> usize {
     thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .clamp(1, 12)
+        .clamp(1, 256)
 }
 
 pub fn parallel_map_vm(m: &Arc<BytecodeModule>, items: &[Val], cb: &Val) -> Result<Vec<Val>, RuntimeTrap> {

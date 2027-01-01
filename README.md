@@ -6,7 +6,7 @@
 
 # Magic (`.mg`)
 
-Magic v0.1.2 is a small, statically typed language with explicit capabilities, checked memory access and optional Z3 proofs. Run and test Magic programs on the included VM, or compile them to native executables or WebAssembly.
+Magic v0.3.0 is a small, statically typed language with explicit capabilities, checked memory access, multi-core work-stealing execution, and optional Z3 proofs. Run and test Magic programs on the included VM, or compile them to native executables or WebAssembly.
 
 [Read the docs](docs/README.md) · [Read the spec](spec.md) · [Browse the examples](examples/) · [See checked benchmarks](https://github.com/magic-language/benchmarks)
 
@@ -79,11 +79,17 @@ magic build --wasm examples/sandboxed_plugin.mg -o target/plugin.wasm
 - `requires`, `ensures` and loop invariants express properties checked by Z3.
   `magic test` runs unit and fuzz tests. `magic sim` explores deterministic schedules.
 - VM and native builds share the same TCP API and HTTP supports lossless binary
-  bodies alongside text and JSON. `http.ServerConfig` sets listener limits.
-  `Context` carries cancellation and deadlines to tasks, channels and network waits.
-- The embedded web modules cover URL and cookie handling (`std/url`), request
-  dispatch (`std/router`), WebSocket handshakes and frames (`std/ws`), UUIDv7
-  (`std/uuid`) and RFC 3339 timestamps (`std/datetime`).
+  bodies, incremental binary streaming (`http_stream_write_bytes`), and live
+  socket takeover (`http.upgrade`) alongside text and JSON. `http.ServerConfig`
+  sets listener limits, and `Context` carries cancellation and deadlines to
+  tasks, channels, network waits, and subprocesses (`proc.exec_run_ctx`).
+- Both the VM and native runtimes scale across available CPU cores (up to 256,
+  respecting Linux CPU affinity and `MAGIC_THREADS`) with per-worker sharded
+  `epoll`/`kqueue` HTTP listeners and an unboxed scalar VM fast path.
+- The embedded standard library covers URL and cookie handling (`std/url`),
+  request dispatch (`std/router`), WebSocket handshakes and frames (`std/ws`),
+  UUIDv7 (`std/uuid`), RFC 3339 timestamps (`std/datetime`), `fs.mtime_ms`,
+  and native SHA-512 and Argon2id in `std/crypto`.
 
 See the [standard library](docs/stdlib.md) for target support and the
 [Wasm host guide](docs/wasm-host.md) for explicit host grants.
@@ -101,9 +107,9 @@ The Rust integration tests use Z3, Clang with LTO, OpenSSL, Python and Node.js
 to exercise the compiler and generated programs. On Linux, `./scripts/e2e.sh`
 runs the extended CLI and runtime suite. Set `WASMTIME_DIR` to exercise the
 standalone Wasmtime host. The native layout tests check outputs, binary size and
-memory use by default. On a dedicated benchmark host, set `MAGIC_BENCH_STRICT=1`
-and use `cargo test --release --offline --locked --test value_layout_and_rust_bench`
-to enforce the Magic-to-Rust build and run timing thresholds.
+memory use by default. On a dedicated benchmark host, set `MAGIC_BENCH_STRICT=1` (and `MAGIC_REQUIRE_CPYTHON_WIN=1`
+for VM benchmarks) and run `cargo test --release --offline --locked --test value_layout_and_rust_bench --test perf_vs_rust_and_vm --test multicore_http_and_cpu -- --test-threads=1`
+to enforce the Magic-to-Rust, VM-to-CPython, and multi-core HTTP/CPU timing thresholds.
 The [benchmark repository](https://github.com/magic-language/benchmarks)
 contains the cross-language workloads and measurement tools.
 

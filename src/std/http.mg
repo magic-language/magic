@@ -91,13 +91,11 @@ fn accept_timeout(srv: i64, timeout_ms: i64) -> Result<Option<Request>, str> nee
     }
 }
 
-fn serve(srv: i64, ch: chan<Option<Request>>, workers: i64, poll_ms: i64) -> Result<i64, str> needs { net, io, async } {
-    let wait_ms = if poll_ms > 0 { poll_ms } else { 50 }
-    let limit = if workers > 0 { workers } else { 1 }
+priv fn serve_producer(srv: i64, ch: chan<Option<Request>>, wait_ms: i64, shard: i64, out: chan<i64>) needs { net, io, async } {
     let mut accepted = 0
     let mut invalid = false
     while not signal_should_stop() {
-        match http_accept_timeout(srv, wait_ms) {
+        match http_accept_timeout(srv, wait_ms, shard) {
             Ok(maybe) {
                 match maybe {
                     Some(conn) {
@@ -117,6 +115,37 @@ fn serve(srv: i64, ch: chan<Option<Request>>, workers: i64, poll_ms: i64) -> Res
                     break
                 }
             }
+        }
+    }
+    if invalid {
+        send(out, -1)
+    } else {
+        send(out, accepted)
+    }
+}
+
+fn serve(srv: i64, ch: chan<Option<Request>>, workers: i64, poll_ms: i64) -> Result<i64, str> needs { net, io, async } {
+    let wait_ms = if poll_ms > 0 { poll_ms } else { 50 }
+    let limit = if workers > 0 { workers } else { 1 }
+    let producers = http_shards(srv)
+    let results: chan<i64> = chan(producers)
+    if producers == 1 {
+        serve_producer(srv, ch, wait_ms, 0, results)
+    } else {
+        scope {
+            for i in 0..producers {
+                spawn serve_producer(srv, ch, wait_ms, i, results)
+            }
+        }
+    }
+    let mut accepted = 0
+    let mut invalid = false
+    for i in 0..producers {
+        let part = recv(results)
+        if part < 0 {
+            invalid = true
+        } else {
+            accepted += part
         }
     }
     for i in 0..limit {

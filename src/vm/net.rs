@@ -331,7 +331,10 @@ impl HttpListener {
             }
             let wait = self.wait_duration(&idle, timeout, start);
             if wait.is_some_and(|wait| wait.is_zero()) {
-                return Ok(None);
+                if timeout.is_some_and(|limit| start.elapsed() >= limit) {
+                    return Ok(None);
+                }
+                continue;
             }
             let millis = wait.map_or(-1, |wait| wait.as_millis().clamp(1, 60_000) as i32);
             idle.waiters += 1;
@@ -343,6 +346,12 @@ impl HttpListener {
                 let mut byte = [0];
                 while (&self.wake_read).read(&mut byte).is_err_and(|e| e.kind() == std::io::ErrorKind::Interrupted) {}
                 idle.wake_pending = false;
+            }
+            if idle.closed {
+                return Err("invalid server handle");
+            }
+            if idle.draining {
+                return Err("server shut down");
             }
             match result {
                 Ok(()) => {}
@@ -388,7 +397,10 @@ impl HttpListener {
             let interval = Duration::from_millis(5);
             let wait = self.wait_duration(&idle, timeout, start).map_or(interval, |wait| wait.min(interval));
             if wait.is_zero() {
-                return Ok(None);
+                if timeout.is_some_and(|limit| start.elapsed() >= limit) {
+                    return Ok(None);
+                }
+                continue;
             }
             drop(self.wake.wait_timeout(idle, wait).unwrap());
         }

@@ -436,3 +436,21 @@ fn main() needs { io } {
 }
 "#, "7 1 3 true\n");
 }
+
+#[test]
+fn moved_heap_strings_stay_alive_across_inline_calls() {
+    parity(&common::HOSTS, r#"
+fn make(tag: str) -> str {
+    let sb = StrBuf.new(36)
+    sb.push("hello-")
+    sb.push(tag)
+    sb.push("-012345678901234567890123456789")
+    return sb.to_str()
+}
+fn main() needs { io } {
+    assert make("a") != make("b")
+    assert make("a") < make("b")
+    print("cat=" + make("a") + "|" + make("b"))
+}
+"#, "cat=hello-a-012345678901234567890123456789|hello-b-012345678901234567890123456789\n");
+}
