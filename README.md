@@ -6,7 +6,7 @@
 
 # Magic (`.mg`)
 
-Magic v0.3.0 is a small, statically typed language with explicit capabilities, checked memory access, multi-core work-stealing execution, and optional Z3 proofs. Run and test Magic programs on the included VM, or compile them to native executables or WebAssembly.
+Magic v0.3.1 is a small, statically typed language with explicit capabilities, checked memory access, multi-core work-stealing execution, and optional parallel Z3 proofs. Run and test Magic programs on the included VM, or compile them to native executables or WebAssembly.
 
 [Read the docs](docs/README.md) · [Read the spec](spec.md) · [Browse the examples](examples/) · [See checked benchmarks](https://github.com/magic-language/benchmarks)
 
