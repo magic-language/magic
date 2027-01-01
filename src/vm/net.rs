@@ -448,10 +448,18 @@ struct HttpConn {
     query: String,
     headers: Arc<[(String, String)]>,
     body: Arc<Vec<u8>>,
+    deferred: Option<Arc<Mutex<DeferredBody>>>,
     streaming: bool,
     stream_suppress_body: bool,
     stream_reuse: bool,
     stream_busy: bool,
+}
+
+struct DeferredBody {
+    state: HttpRequestBody,
+    pending: Vec<u8>,
+    continue_sent: bool,
+    bytes: Option<Arc<Vec<u8>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1054,6 +1062,7 @@ struct HttpRequestHead {
     headers: Vec<(String, String)>,
     keep_alive: bool,
     http11: bool,
+    deferred: bool,
     body: HttpRequestBody,
 }
 
@@ -1145,7 +1154,7 @@ fn http_read_available(mut stream: &TcpStream, buf: &mut [u8], reads: &mut u8) -
     }
 }
 
-fn parse_request_head(mut stream: &TcpStream, raw: &[u8], header_end: usize, max_body: usize) -> Result<HttpRequestHead, &'static str> {
+fn parse_request_head(stream: &TcpStream, raw: &[u8], header_end: usize, max_body: usize) -> Result<HttpRequestHead, &'static str> {
     if header_end + 4 > MAX_HEADER_BYTES {
         send_http_parse_error(stream, "431 Request Header Fields Too Large");
         return Err("request headers too large");
@@ -1299,16 +1308,12 @@ fn parse_request_head(mut stream: &TcpStream, raw: &[u8], header_end: usize, max
 
     let body_start = header_end + 4;
     let body_already = raw.len() > body_start;
-    if expects_100 && version == "HTTP/1.1" && !body_already && (has_te || content_len > 0) {
-        if stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || stream.flush().is_err() {
-            return Err("write failed");
-        }
-    }
+    let deferred = expects_100 && version == "HTTP/1.1" && !body_already && (has_te || content_len > 0);
 
     let http11 = version == "HTTP/1.1";
     let keep_alive = !wants_close && (http11 || wants_keep_alive);
     let body = if has_te { HttpRequestBody::Chunked(ChunkedRequestBody::default()) } else { HttpRequestBody::Fixed(content_len) };
-    Ok(HttpRequestHead { method, path, query, headers, keep_alive, http11, body })
+    Ok(HttpRequestHead { method, path, query, headers, keep_alive, http11, deferred, body })
 }
 
 fn parse_http_conn(srv_id: i64, mut socket: HttpSocket, ignore_empty_eof: bool) -> Result<HttpRequestProgress, &'static str> {
@@ -1353,6 +1358,35 @@ fn parse_http_conn(srv_id: i64, mut socket: HttpSocket, ignore_empty_eof: bool) 
         socket.pending.drain(..header_end + 4);
     }
     let head = socket.parsing.as_mut().unwrap();
+    if head.deferred {
+        let head = socket.parsing.take().unwrap();
+        let HttpRequestHead { method, path, query, headers, keep_alive, http11, body, .. } = head;
+        let deferred = DeferredBody { state: body, pending: std::mem::take(&mut socket.pending), continue_sent: false, bytes: None };
+        socket.transport.dispatched.store(true, Ordering::Release);
+        let mut g = tables().lock().unwrap();
+        let id = g.alloc_id();
+        socket.transport.lifetime.lock().unwrap().handle = Some(id);
+        g.conns.insert(
+            id,
+            HttpConn {
+                socket,
+                srv_id,
+                keep_alive,
+                http11,
+                method,
+                path,
+                query,
+                headers: headers.into(),
+                body: Arc::new(Vec::new()),
+                deferred: Some(Arc::new(Mutex::new(deferred))),
+                streaming: false,
+                stream_suppress_body: false,
+                stream_reuse: false,
+                stream_busy: false,
+            },
+        );
+        return Ok(HttpRequestProgress::Ready(id));
+    }
     let body_bytes = loop {
         if socket.started.elapsed() >= config.read {
             send_http_parse_error(stream, "408 Request Timeout");
@@ -1416,6 +1450,7 @@ fn parse_http_conn(srv_id: i64, mut socket: HttpSocket, ignore_empty_eof: bool) 
             query,
             headers: headers.into(),
             body: Arc::new(body_bytes),
+            deferred: None,
             streaming: false,
             stream_suppress_body: false,
             stream_reuse: false,
@@ -1572,12 +1607,90 @@ pub(super) fn http_req_query(conn: i64, _rt: &RuntimeCtx) -> Val {
 }
 
 pub(super) fn http_req_body(conn: i64, _rt: &RuntimeCtx) -> Val {
-    let body = tables().lock().unwrap().conns.get(&conn).map(|c| Arc::clone(&c.body));
+    let body = http_body_of(conn);
     Val::Str(body.as_ref().map_or_else(String::new, |body| String::from_utf8_lossy(body).into_owned()).into())
 }
 
+fn http_body_of(conn: i64) -> Option<Arc<Vec<u8>>> {
+    let (deferred, transport) = {
+        let g = tables().lock().unwrap();
+        match g.conns.get(&conn) {
+            Some(c) => match &c.deferred {
+                Some(d) => (Arc::clone(d), Arc::clone(&c.socket.transport)),
+                None => return Some(Arc::clone(&c.body)),
+            },
+            None => return None,
+        }
+    };
+    let bytes = read_deferred_body(&deferred, &transport);
+    if let Some(bytes) = &bytes {
+        let mut g = tables().lock().unwrap();
+        if let Some(c) = g.conns.get_mut(&conn) {
+            c.body = Arc::clone(bytes);
+            c.deferred = None;
+        }
+    }
+    bytes
+}
+
+fn read_deferred_body(deferred: &Arc<Mutex<DeferredBody>>, transport: &HttpTransport) -> Option<Arc<Vec<u8>>> {
+    let mut d = deferred.lock().unwrap();
+    if let Some(bytes) = &d.bytes {
+        return Some(Arc::clone(bytes));
+    }
+    let stream = transport.stream.as_ref();
+    let outcome = read_deferred_locked(&mut d, transport, stream);
+    let _ = stream.set_nonblocking(true);
+    let body_bytes = outcome?;
+    let bytes = Arc::new(body_bytes);
+    d.bytes = Some(Arc::clone(&bytes));
+    Some(bytes)
+}
+fn read_deferred_locked(d: &mut DeferredBody, transport: &HttpTransport, mut stream: &TcpStream) -> Option<Vec<u8>> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(transport.config.read));
+    if !d.continue_sent {
+        if http_write(transport, &[b"HTTP/1.1 100 Continue\r\n\r\n"]).is_err() {
+            return None;
+        }
+        d.continue_sent = true;
+    }
+    let mut tmp = [0u8; 4096];
+    let body_bytes = loop {
+        {
+            let DeferredBody { state, pending, .. } = &mut *d;
+            match state {
+                HttpRequestBody::Fixed(len) => {
+                    if pending.len() >= *len {
+                        let rest = pending.split_off(*len);
+                        break std::mem::replace(pending, rest);
+                    }
+                }
+                HttpRequestBody::Chunked(chunked) => {
+                    match chunked.parse(pending, transport.config.body) {
+                        Ok(true) => {
+                            pending.drain(..chunked.pos);
+                            break std::mem::take(&mut chunked.bytes);
+                        }
+                        Ok(false) => {}
+                        Err(_) => return None,
+                    }
+                }
+            }
+        }
+        let n = match stream.read(&mut tmp) {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        d.pending.extend_from_slice(&tmp[..n]);
+    };
+    Some(body_bytes)
+}
+
 pub(super) fn http_req_body_bytes(conn: i64, rt: &mut RuntimeCtx) -> Result<Val, RuntimeTrap> {
-    let bytes = tables().lock().unwrap().conns.get(&conn).map(|c| Arc::clone(&c.body));
+    let bytes = http_body_of(conn);
     let bytes = bytes.as_ref().map_or(&[][..], |bytes| bytes.as_slice());
     rt.charge_heap(bytes.len())?;
     let elems: Vec<Val> = bytes.iter().copied().map(Val::U8).collect();
@@ -1743,15 +1856,19 @@ pub(super) fn http_req_upgrade(
 }
 
 fn http_reusable(c: &HttpConn) -> bool {
-    c.keep_alive && c.socket.transport.listener.upgrade().is_some_and(|listener| {
+    c.deferred.is_none() && c.keep_alive && c.socket.transport.listener.upgrade().is_some_and(|listener| {
         let idle = listener.idle.lock().unwrap();
         !idle.draining && !idle.closed
     })
 }
-
 fn http_send_response(c: HttpConn, head: &str, wire_body: &[u8], reuse: bool) -> Val {
+    let reuse = reuse && c.deferred.is_none();
     let total = head.len() + wire_body.len();
     let result = http_write(&c.socket.transport, &[head.as_bytes(), wire_body]);
+    if let Some(deferred) = &c.deferred {
+        let mut d = deferred.lock().unwrap();
+        d.bytes = Some(Arc::new(Vec::new()));
+    }
     http_finish(c, result.is_ok() && reuse);
     match result {
         Ok(()) => ok_val(Val::Int(total as i64)),
@@ -3797,15 +3914,15 @@ mod http_framing_tests {
                         Val::Str(s) => s.to_string(),
                         _ => String::new(),
                     };
-                    let body = {
-                        let g = tables().lock().unwrap();
-                        g.conns.get(&id).map(|c| c.body.clone()).unwrap_or_default()
-                    };
                     if path == "/empty" {
                         let _ = http_respond_bytes(id, 204, "text/plain", b"", &mut rt);
                     } else if path == "/head" {
                         let _ = http_respond_bytes(id, 200, "text/plain", b"hello", &mut rt);
                     } else {
+                        let body = match http_req_body(id, &rt) {
+                            Val::Str(s) => s.to_string().into_bytes(),
+                            _ => Vec::new(),
+                        };
                         let _ = http_respond_bytes(id, 200, "application/octet-stream", &body, &mut rt);
                     }
                 }

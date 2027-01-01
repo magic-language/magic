@@ -26,6 +26,10 @@ fn rename(from: str, to: str) -> Result<bool, str> needs { fs } {
     return fs_rename(from, to)
 }
 
+fn hard_link(src: str, dst: str) -> Result<bool, str> needs { fs } {
+    return fs_hard_link(src, dst)
+}
+
 fn exists(path: str) -> Result<bool, str> needs { fs } {
     return fs_exists(path)
 }

@@ -6774,6 +6774,7 @@ extern const char *mg_cli_fs_write_text(mg_str path, mg_str text, int64_t *out);
 extern const char *mg_cli_fs_write_text_sync(mg_str path, mg_str text, int64_t *out);\n\
 extern const char *mg_cli_fs_append_text(mg_str path, mg_str text, int64_t *out);\n\
 extern const char *mg_cli_fs_rename(mg_str from, mg_str to, bool *out);\n\
+extern const char *mg_cli_fs_hard_link(mg_str src, mg_str dst, bool *out);\n\
 extern const char *mg_cli_fs_mtime_ms(mg_str path, int64_t *out);\n\
 extern const char *mg_cli_fs_exists(mg_str path, bool *out);\n",
         );

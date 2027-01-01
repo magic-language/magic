@@ -12,6 +12,7 @@ pub enum Command {
     WriteTextSync,
     AppendText,
     Rename,
+    HardLink,
     Exists,
     MtimeMs,
 }
@@ -29,6 +30,7 @@ impl Command {
             "fs_write_text_sync" => Self::WriteTextSync,
             "fs_append_text" => Self::AppendText,
             "fs_rename" => Self::Rename,
+            "fs_hard_link" => Self::HardLink,
             "fs_exists" => Self::Exists,
             "fs_mtime_ms" => Self::MtimeMs,
             _ => return None,
@@ -48,7 +50,7 @@ impl Command {
             Self::ReadStdin | Self::ReadText => Type::Str,
             Self::StdinReadLine => Type::Option(Box::new(Type::Str)),
             Self::Eprint | Self::WriteText | Self::WriteTextSync | Self::AppendText | Self::MtimeMs => Type::I64,
-            Self::Rename | Self::Exists => Type::Bool,
+            Self::Rename | Self::HardLink | Self::Exists => Type::Bool,
             Self::Exit => return Type::Void,
         };
         Type::Result(Box::new(ok), Box::new(Type::Str))
@@ -62,6 +64,7 @@ impl Command {
             Self::ReadText | Self::Exists | Self::MtimeMs => &[("path", Type::Str)],
             Self::WriteText | Self::WriteTextSync | Self::AppendText => &[("path", Type::Str), ("text", Type::Str)],
             Self::Rename => &[("from", Type::Str), ("to", Type::Str)],
+            Self::HardLink => &[("src", Type::Str), ("dst", Type::Str)],
         };
         let params = args.iter().map(|(name, ty)| Param { access: ParamAccess::Legacy,
             name: (*name).into(), ty: ty.clone(), is_move: false, is_mut: false,
