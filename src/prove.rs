@@ -283,8 +283,30 @@ fn smt_term_const_int(term: &str) -> Option<i128> {
     if let Ok(n) = t.parse::<i128>() {
         return Some(n);
     }
-    let inner = t.strip_prefix("(- ")?.strip_suffix(')')?;
-    inner.trim().parse::<i128>().ok().map(|n| -n)
+    if !(t.starts_with('(') && t.ends_with(')')) {
+        return None;
+    }
+    let inner = t[1..t.len() - 1].trim();
+    let (op, pos) = parse_sexp_token(inner, 0).ok()?;
+    let (a_tok, pos) = parse_sexp_token(inner, pos).ok()?;
+    let a = smt_term_const_int(a_tok)?;
+    if inner[pos..].trim().is_empty() {
+        return match op {
+            "-" => a.checked_neg(),
+            _ => None,
+        };
+    }
+    let (b_tok, pos) = parse_sexp_token(inner, pos).ok()?;
+    if !inner[pos..].trim().is_empty() {
+        return None;
+    }
+    let b = smt_term_const_int(b_tok)?;
+    match op {
+        "+" => a.checked_add(b),
+        "-" => a.checked_sub(b),
+        "*" => a.checked_mul(b),
+        _ => None,
+    }
 }
 
 fn is_full_string_range(lo: &str, hi: &str, len: &str) -> bool {
@@ -1005,6 +1027,7 @@ struct ProveCtx<'a> {
     decls: Vec<String>,
     bounds: Vec<String>,
     watched: Vec<WatchTarget>,
+    current_watches: Vec<WatchTarget>,
     obligation_watches: HashMap<usize, Vec<WatchTarget>>,
     obligations: Vec<(String, String)>,
     returns: Vec<ReturnPath>,
@@ -1048,8 +1071,42 @@ impl<'a> ProveCtx<'a> {
         self.obligations.len()
     }
 
-    fn capture_safety(&mut self, mark: usize) -> Vec<String> {
-        let captured: Vec<String> = self.obligations[mark..].iter().map(|(_, f)| f.clone()).collect();
+    fn set_watches(&mut self, env: &SymEnv) {
+        if self.quantifier_depth == 0 {
+            self.current_watches = collect_env_watches(env)
+                .into_iter()
+                .filter(|w| !w.expr.contains("$q_") && !w.expr.contains("$ai_") && !w.expr.contains("$qp_"))
+                .collect();
+        }
+    }
+
+    fn push_obligation(&mut self, desc: String, formula: String) {
+        let watches = self.current_watches.clone();
+        self.push_obligation_with_watches(desc, formula, (!watches.is_empty()).then_some(watches));
+    }
+
+    fn push_obligation_with_watches(
+        &mut self,
+        desc: String,
+        formula: String,
+        watches: Option<Vec<WatchTarget>>,
+    ) {
+        let idx = self.obligations.len();
+        if let Some(w) = watches {
+            if !w.is_empty() {
+                self.obligation_watches.insert(idx, w);
+            }
+        }
+        self.obligations.push((desc, formula));
+    }
+
+    fn capture_safety(&mut self, mark: usize) -> Vec<(String, Option<Vec<WatchTarget>>)> {
+        let mut captured = Vec::with_capacity(self.obligations.len().saturating_sub(mark));
+        for idx in mark..self.obligations.len() {
+            let formula = self.obligations[idx].1.clone();
+            let watches = self.obligation_watches.remove(&idx);
+            captured.push((formula, watches));
+        }
         self.obligations.truncate(mark);
         self.obligation_watches.retain(|&idx, _| idx < mark);
         captured
@@ -1282,15 +1339,15 @@ fn record_trap_checks(
     ctx: &mut ProveCtx,
     desc: String,
     guard: &str,
-    trap_checks: Vec<String>,
+    trap_checks: Vec<(String, Option<Vec<WatchTarget>>)>,
 ) {
-    for check in trap_checks {
+    for (check, watches) in trap_checks {
         let formula = if guard == "true" {
             check
         } else {
             format!("(=> {guard} {check})")
         };
-        ctx.obligations.push((desc.clone(), formula));
+        ctx.push_obligation_with_watches(desc.clone(), formula, watches);
     }
 }
 
@@ -1840,56 +1897,199 @@ fn body_has_local_invariant_work(
         .any(|s| stmt_has_local_invariant_work(s, structs, enums, type_info))
 }
 
+fn place_has_struct_invariant(
+    expr: &Expr,
+    structs: &HashMap<&str, &StructDef>,
+    enums: &HashMap<&str, &EnumDef>,
+    type_info: &TypeInfo,
+) -> bool {
+    if type_has_struct_invariant(type_info.expr_type(expr.id), structs, enums) {
+        return true;
+    }
+    match &expr.kind {
+        ExprKind::Field(base, _) | ExprKind::Index(base, _) => {
+            place_has_struct_invariant(base, structs, enums, type_info)
+        }
+        _ => false,
+    }
+}
+
+fn expr_has_local_invariant_work(
+    expr: &Expr,
+    structs: &HashMap<&str, &StructDef>,
+    enums: &HashMap<&str, &EnumDef>,
+    type_info: &TypeInfo,
+) -> bool {
+    match &expr.kind {
+        ExprKind::StructLit(_, _, fields) => {
+            type_has_struct_invariant(type_info.expr_type(expr.id), structs, enums)
+                || fields
+                    .iter()
+                    .any(|(_, v)| expr_has_local_invariant_work(v, structs, enums, type_info))
+        }
+        ExprKind::ListLit(items, _) | ExprKind::TupleLit(items) => items
+            .iter()
+            .any(|item| expr_has_local_invariant_work(item, structs, enums, type_info)),
+        ExprKind::MapLit(pairs) => pairs.iter().any(|(k, v)| {
+            expr_has_local_invariant_work(k, structs, enums, type_info)
+                || expr_has_local_invariant_work(v, structs, enums, type_info)
+        }),
+        ExprKind::Call(_, _, args) => args.iter().any(|a| {
+            (a.is_mut && place_has_struct_invariant(&a.expr, structs, enums, type_info))
+                || expr_has_local_invariant_work(&a.expr, structs, enums, type_info)
+        }),
+        ExprKind::MethodCall(base, _, args) => {
+            expr_has_local_invariant_work(base, structs, enums, type_info)
+                || args.iter().any(|a| {
+                    (a.is_mut && place_has_struct_invariant(&a.expr, structs, enums, type_info))
+                        || expr_has_local_invariant_work(&a.expr, structs, enums, type_info)
+                })
+                || (type_info.method_targets.contains_key(&expr.id)
+                    && place_has_struct_invariant(base, structs, enums, type_info))
+        }
+        ExprKind::Binary(_, l, r) | ExprKind::Pipe(l, r) => {
+            expr_has_local_invariant_work(l, structs, enums, type_info)
+                || expr_has_local_invariant_work(r, structs, enums, type_info)
+        }
+        ExprKind::Unary(_, inner) | ExprKind::Field(inner, _) | ExprKind::Try(inner) | ExprKind::Old(inner) => {
+            expr_has_local_invariant_work(inner, structs, enums, type_info)
+        }
+        ExprKind::Index(base, idx) => {
+            expr_has_local_invariant_work(base, structs, enums, type_info)
+                || expr_has_local_invariant_work(idx, structs, enums, type_info)
+        }
+        ExprKind::Slice(base, lo, hi) => {
+            expr_has_local_invariant_work(base, structs, enums, type_info)
+                || lo.as_ref().is_some_and(|e| expr_has_local_invariant_work(e, structs, enums, type_info))
+                || hi.as_ref().is_some_and(|e| expr_has_local_invariant_work(e, structs, enums, type_info))
+        }
+        ExprKind::If(cond, then_e, else_e) => {
+            expr_has_local_invariant_work(cond, structs, enums, type_info)
+                || expr_has_local_invariant_work(then_e, structs, enums, type_info)
+                || else_e.as_ref().is_some_and(|e| expr_has_local_invariant_work(e, structs, enums, type_info))
+        }
+        ExprKind::Match(scrut, arms) => {
+            expr_has_local_invariant_work(scrut, structs, enums, type_info)
+                || arms.iter().any(|arm| {
+                    body_has_local_invariant_work(&arm.stmts, structs, enums, type_info)
+                        || arm
+                            .value
+                            .as_ref()
+                            .is_some_and(|v| expr_has_local_invariant_work(v, structs, enums, type_info))
+                })
+        }
+        ExprKind::Interp(parts) => parts.iter().any(|part| match part {
+            InterpPart::Expr(sub) => expr_has_local_invariant_work(sub, structs, enums, type_info),
+            _ => false,
+        }),
+        ExprKind::Quantifier { start, end, body, .. } => {
+            expr_has_local_invariant_work(start, structs, enums, type_info)
+                || expr_has_local_invariant_work(end, structs, enums, type_info)
+                || expr_has_local_invariant_work(body, structs, enums, type_info)
+        }
+        ExprKind::Lambda(_, body) => expr_has_local_invariant_work(body, structs, enums, type_info),
+        ExprKind::Lock { mutex, stmts, value, .. } => {
+            expr_has_local_invariant_work(mutex, structs, enums, type_info)
+                || body_has_local_invariant_work(stmts, structs, enums, type_info)
+                || value
+                    .as_ref()
+                    .is_some_and(|v| expr_has_local_invariant_work(v, structs, enums, type_info))
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::RawStr(_, _)
+        | ExprKind::Var(_)
+        | ExprKind::TypeRef(_, _) => false,
+    }
+}
+
 fn stmt_has_local_invariant_work(
     stmt: &Stmt,
     structs: &HashMap<&str, &StructDef>,
     enums: &HashMap<&str, &EnumDef>,
     type_info: &TypeInfo,
 ) -> bool {
-    let constructs = |e: &Expr| {
-        matches!(e.kind, ExprKind::StructLit(_, _, _))
-            && type_has_struct_invariant(type_info.expr_type(e.id), structs, enums)
-    };
-    let targets_invariant = |e: &Expr| {
-        type_has_struct_invariant(type_info.expr_type(e.id), structs, enums)
-    };
     match &stmt.kind {
-        StmtKind::Let(_, _, _, e) | StmtKind::ScopedLet(_, _, _, e) => constructs(e),
-        StmtKind::LetTuple(_, _, e) => constructs(e),
-        StmtKind::Assign(_, e) => constructs(e),
-        StmtKind::FieldAssign(base, _, val) => targets_invariant(base) || constructs(val),
-        StmtKind::IndexAssign(base, _, val) => targets_invariant(base) || constructs(val),
-        StmtKind::CompoundAssign(target, _, rhs) => {
-            let base = match target {
-                CompoundTarget::Var(_) => None,
-                CompoundTarget::Field(base, _) | CompoundTarget::Index(base, _) => Some(base),
-            };
-            base.is_some_and(targets_invariant) || constructs(rhs)
+        StmtKind::Let(_, _, _, e)
+        | StmtKind::ScopedLet(_, _, _, e)
+        | StmtKind::LetTuple(_, _, e)
+        | StmtKind::Assign(_, e)
+        | StmtKind::Expr(e)
+        | StmtKind::Assert(e) => expr_has_local_invariant_work(e, structs, enums, type_info),
+        StmtKind::FieldAssign(base, _, val) => {
+            place_has_struct_invariant(base, structs, enums, type_info)
+                || expr_has_local_invariant_work(base, structs, enums, type_info)
+                || expr_has_local_invariant_work(val, structs, enums, type_info)
         }
-        StmtKind::Expr(e) | StmtKind::Assert(e) => constructs(e),
-        StmtKind::Return(Some(e)) => constructs(e),
-        StmtKind::If(_, t, e) => {
-            body_has_local_invariant_work(t, structs, enums, type_info)
+        StmtKind::IndexAssign(base, idx, val) => {
+            place_has_struct_invariant(base, structs, enums, type_info)
+                || expr_has_local_invariant_work(base, structs, enums, type_info)
+                || expr_has_local_invariant_work(idx, structs, enums, type_info)
+                || expr_has_local_invariant_work(val, structs, enums, type_info)
+        }
+        StmtKind::CompoundAssign(target, _, rhs) => {
+            let target_work = match target {
+                CompoundTarget::Var(_) => false,
+                CompoundTarget::Field(base, _) => {
+                    place_has_struct_invariant(base, structs, enums, type_info)
+                        || expr_has_local_invariant_work(base, structs, enums, type_info)
+                }
+                CompoundTarget::Index(base, idx) => {
+                    place_has_struct_invariant(base, structs, enums, type_info)
+                        || expr_has_local_invariant_work(base, structs, enums, type_info)
+                        || expr_has_local_invariant_work(idx, structs, enums, type_info)
+                }
+            };
+            target_work || expr_has_local_invariant_work(rhs, structs, enums, type_info)
+        }
+        StmtKind::Return(Some(e)) => expr_has_local_invariant_work(e, structs, enums, type_info),
+        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => false,
+        StmtKind::If(cond, t, e) => {
+            expr_has_local_invariant_work(cond, structs, enums, type_info)
+                || body_has_local_invariant_work(t, structs, enums, type_info)
                 || body_has_local_invariant_work(e, structs, enums, type_info)
         }
-        StmtKind::While(_, _, body)
-        | StmtKind::Block(body)
+        StmtKind::While(cond, _, body) => {
+            expr_has_local_invariant_work(cond, structs, enums, type_info)
+                || body_has_local_invariant_work(body, structs, enums, type_info)
+        }
+        StmtKind::Block(body)
         | StmtKind::Arena(body)
         | StmtKind::Scope(body)
         | StmtKind::Defer(body) => body_has_local_invariant_work(body, structs, enums, type_info),
-        StmtKind::WhileLet { body, .. } | StmtKind::For(_, _, body) => {
-            body_has_local_invariant_work(body, structs, enums, type_info)
+        StmtKind::WhileLet { expr, body, .. } => {
+            expr_has_local_invariant_work(expr, structs, enums, type_info)
+                || body_has_local_invariant_work(body, structs, enums, type_info)
         }
-        StmtKind::ForRange(_, _, _, _, _, body) => {
-            body_has_local_invariant_work(body, structs, enums, type_info)
+        StmtKind::For(_, iter, body) => {
+            expr_has_local_invariant_work(iter, structs, enums, type_info)
+                || body_has_local_invariant_work(body, structs, enums, type_info)
         }
-        StmtKind::Match(_, arms) => arms
-            .iter()
-            .any(|a| body_has_local_invariant_work(&a.body, structs, enums, type_info)),
-        StmtKind::Lock { body, .. } | StmtKind::Handle(_, _, body) => {
-            body_has_local_invariant_work(body, structs, enums, type_info)
+        StmtKind::ForRange(_, start, end, _, _, body) => {
+            expr_has_local_invariant_work(start, structs, enums, type_info)
+                || expr_has_local_invariant_work(end, structs, enums, type_info)
+                || body_has_local_invariant_work(body, structs, enums, type_info)
         }
-        _ => false,
+        StmtKind::Match(scrut, arms) => {
+            expr_has_local_invariant_work(scrut, structs, enums, type_info)
+                || arms
+                    .iter()
+                    .any(|a| body_has_local_invariant_work(&a.body, structs, enums, type_info))
+        }
+        StmtKind::Lock { mutex, body, .. } => {
+            expr_has_local_invariant_work(mutex, structs, enums, type_info)
+                || body_has_local_invariant_work(body, structs, enums, type_info)
+        }
+        StmtKind::Handle(_, expr, body) => {
+            expr_has_local_invariant_work(expr, structs, enums, type_info)
+                || body_has_local_invariant_work(body, structs, enums, type_info)
+        }
+        StmtKind::Spawn(_, args) => args.iter().any(|a| {
+            (a.is_mut && place_has_struct_invariant(&a.expr, structs, enums, type_info))
+                || expr_has_local_invariant_work(&a.expr, structs, enums, type_info)
+        }),
     }
 }
 
@@ -1966,7 +2166,7 @@ fn collect_struct_own_invariants(
                         let inv_mark = ctx.safety_mark();
                         let iv = eval_expr(inv, &mut inv_env, None, ctx, &mut dummy_pc, true, true)?;
                         let inv_safety = ctx.capture_safety(inv_mark);
-                        for safety in inv_safety {
+                        for (safety, _) in inv_safety {
                             let guarded_safety = if guard == "true" {
                                 safety
                             } else {
@@ -2140,7 +2340,7 @@ fn check_lval_mutated_struct_invariants(
             let mut obs = Vec::new();
             collect_struct_own_invariants(&cur, path_cond, ctx, &mut obs)?;
             for (desc, formula) in obs {
-                ctx.obligations.push((format!("mutation at line {line}: {desc}"), formula));
+                ctx.push_obligation(format!("mutation at line {line}: {desc}"), formula);
             }
         }
         match step {
@@ -2160,7 +2360,7 @@ fn check_lval_mutated_struct_invariants(
         let mut obs = Vec::new();
         collect_struct_own_invariants(&cur, path_cond, ctx, &mut obs)?;
         for (desc, formula) in obs {
-            ctx.obligations.push((format!("mutation at line {line}: {desc}"), formula));
+            ctx.push_obligation(format!("mutation at line {line}: {desc}"), formula);
         }
     }
     Ok(())
@@ -2198,10 +2398,10 @@ fn update_symval_steps(
         LvalStep::Index(idx_smt, line, desc) => match cur {
             SymVal::Array { data, len, elem_ty, origins } => {
                 if record_overflow {
-                    ctx.obligations.push((
+                    ctx.push_obligation(
                         format!("slice index bounds check at line {line}: {desc}"),
                         format!("(=> {path_cond} (and (>= {idx_smt} 0) (< {idx_smt} {len})))"),
-                    ));
+                    );
                 }
                 let updated_elem = if rest.is_empty() {
                     new_val
@@ -2234,10 +2434,10 @@ fn read_index(
     match base {
         SymVal::Array { data, len, .. } => {
             if record_overflow {
-                ctx.obligations.push((
+                ctx.push_obligation(
                     format!("slice index bounds check at line {line}: {desc}"),
                     format!("(=> {path_cond} (and (>= {index} 0) (< {index} {len})))"),
-                ));
+                );
             }
             Ok(data.select(index))
         }
@@ -2452,10 +2652,10 @@ fn eval_call_callee(
                     let mut inv_obs = Vec::new();
                     collect_value_invariants(av, path_cond, ctx, &mut inv_obs)?;
                     for (desc, formula) in inv_obs {
-                        ctx.obligations.push((
+                        ctx.push_obligation(
                             format!("call `{}` argument `{}` {desc} at line {line}", callee.name, p.name),
                             formula,
-                        ));
+                        );
                     }
                 }
             }
@@ -2463,22 +2663,23 @@ fn eval_call_callee(
                 let req_mark = ctx.safety_mark();
                 let rv = eval_expr(req, &mut pre_sub_env, None, ctx, &mut dummy_pc, true, true)?;
                 let req_safety = ctx.capture_safety(req_mark);
-                for formula in req_safety {
+                for (formula, watches) in req_safety {
                     let guarded = if path_cond == "true" {
                         formula
                     } else {
                         format!("(=> {path_cond} {formula})")
                     };
-                    ctx.obligations.push((
+                    ctx.push_obligation_with_watches(
                         format!("call `{}` requires trap check at line {line}: {}", callee.name, req.fmt_clean()),
                         guarded,
-                    ));
+                        watches,
+                    );
                 }
                 let rs = rv.as_scalar()?.to_string();
-                ctx.obligations.push((
+                ctx.push_obligation(
                     format!("call `{}` requires at line {line}: {}", callee.name, req.fmt_clean()),
                     format!("(=> {path_cond} {rs})"),
-                ));
+                );
             }
             Ok(())
         })();
@@ -2577,26 +2778,31 @@ fn eval_call_callee(
     ctx.inline_calls.push(callee_name.to_string());
     let saved_returns = std::mem::take(&mut ctx.returns);
     let saved_ret_ty = std::mem::replace(&mut ctx.current_ret_ty, callee.ret.clone());
+    let saved_entry_snapshot = ctx.entry_snapshot.replace(Box::new(pre_sub_env.clone()));
+    let saved_watches = ctx.current_watches.clone();
     let mut inline_pc = path_cond.clone();
     let mut sub_env = pre_sub_env;
     sub_env.push_frame();
     let mutation_mark = ctx.array_mutations.len();
-    let terminated = eval_block(&callee.body, &mut sub_env, ctx, &mut inline_pc, record_overflow)?;
+    let body_res = eval_block(&callee.body, &mut sub_env, ctx, &mut inline_pc, record_overflow);
+    ctx.entry_snapshot = saved_entry_snapshot;
+    ctx.current_watches = saved_watches;
+    let mut paths = std::mem::replace(&mut ctx.returns, saved_returns);
+    ctx.current_ret_ty = saved_ret_ty;
+    ctx.inline_calls.pop();
+    let terminated = body_res?;
     for (value, target) in arg_vals.iter().zip(&mut_targets) {
         if target.is_none() && ctx.array_mutated_since(mutation_mark, value) {
             return Err("proof_unsupported: callee mutates collection passed by value".into());
         }
     }
     if !terminated {
-        ctx.returns.push(ReturnPath {
+        paths.push(ReturnPath {
             path_cond: inline_pc,
             ret_val: SymVal::Int("0".into(), IntKind::I64),
             post_env: sub_env,
         });
     }
-    let mut paths = std::mem::replace(&mut ctx.returns, saved_returns);
-    ctx.current_ret_ty = saved_ret_ty;
-    ctx.inline_calls.pop();
 
     let Some(last) = paths.pop() else {
         return Err(format!("cannot prove every return path in `{callee_name}`"));
@@ -2678,6 +2884,12 @@ fn eval_binary(
             let (SymVal::Str { len: la, data: da, literal: lit_a }, SymVal::Str { len: lb, data: db, literal: lit_b }) = (&lv, &rv) else {
                 unreachable!();
             };
+            if record_overflow {
+                ctx.push_obligation(
+                    format!("string length overflow check at line {}: {}", expr.line, expr.fmt_clean()),
+                    format!("(=> {path_cond} (<= (+ {la} {lb}) {}))", smt_int(i64::MAX as i128)),
+                );
+            }
             let literal = match (lit_a, lit_b) {
                 (Some(a), Some(b)) => {
                     let mut out = a.clone();
@@ -2698,10 +2910,10 @@ fn eval_binary(
             let ls = lv.as_scalar()?;
             let rs = rv.as_scalar()?;
             if record_overflow && matches!(op, BinOp::Shl | BinOp::Shr) {
-                ctx.obligations.push((
+                ctx.push_obligation(
                     format!("shift range check at line {}: {}", expr.line, expr.fmt_clean()),
                     format!("(=> {path_cond} (and (>= {rs} 0) (< {rs} {})))", kind.bit_width()),
-                ));
+                );
             }
             let lbv = int_to_bv_smt(ls, kind);
             let rbv = int_to_bv_smt(rs, kind);
@@ -2747,23 +2959,23 @@ fn eval_binary(
                     smt_int(lo),
                     smt_int(hi)
                 );
-                ctx.obligations.push((
+                ctx.push_obligation(
                     format!("{} overflow check at line {}: {}", kind.label(), expr.line, expr.fmt_clean()),
                     check,
-                ));
+                );
             }
             if record_overflow && matches!(op, BinOp::Div | BinOp::Mod) {
                 let check = format!("(=> {path_cond} (not (= {rs} 0)))");
-                ctx.obligations.push((
+                ctx.push_obligation(
                     format!("division by zero check at line {}: {}", expr.line, expr.fmt_clean()),
                     check,
-                ));
+                );
                 let (lo, _) = kind.bounds();
                 if lo < 0 {
-                    ctx.obligations.push((
+                    ctx.push_obligation(
                         format!("{} overflow check at line {}: {}", kind.label(), expr.line, expr.fmt_clean()),
                         format!("(=> {path_cond} (not (and (= {ls} {}) (= {rs} (- 1)))))", smt_int(lo)),
-                    ));
+                    );
                 }
             }
             match op {
@@ -2901,20 +3113,6 @@ fn eval_expr(
                 return Err(format!("`old(...)` at line {} is only valid inside `ensures`", expr.line));
             };
             let mut old_copy = oe.clone();
-            let overlaid: Vec<(String, SymVal)> = env
-                .frames
-                .iter()
-                .flat_map(|f| f.iter().map(|(k, v)| (k.clone(), v.clone())))
-                .filter(|(k, _)| !old_copy.contains_key(k))
-                .collect();
-            for (name, val) in overlaid {
-                old_copy.declare(name, val);
-            }
-            let mut binders = HashMap::new();
-            entry_binders_in_expr(inner, &old_copy, ctx, &mut binders);
-            for (name, val) in binders {
-                old_copy.declare(name, val);
-            }
             eval_expr(inner, &mut old_copy, None, ctx, path_cond, true, record_overflow)
         }
         ExprKind::Quantifier { is_forall, var, start, end, inclusive, body } => {
@@ -2928,7 +3126,8 @@ fn eval_expr(
             let mut q_env = env.clone();
             q_env.push_frame();
             q_env.declare(var.clone(), SymVal::Int(qvar.clone(), kind));
-            let q_old_owned = old_env.map(|oe| {
+            let q_old_base = old_env.or(ctx.entry_snapshot.as_deref());
+            let q_old_owned = q_old_base.map(|oe| {
                 let mut m = oe.clone();
                 m.push_frame();
                 m.declare(var.clone(), SymVal::Int(qvar.clone(), kind));
@@ -3004,10 +3203,10 @@ fn eval_expr(
                             smt_int(lo),
                             smt_int(hi)
                         );
-                        ctx.obligations.push((
+                        ctx.push_obligation(
                             format!("{} overflow check at line {}: {}", kind.label(), expr.line, expr.fmt_clean()),
                             check,
-                        ));
+                        );
                     }
                     Ok(SymVal::Int(smt, kind))
                 }
@@ -3050,7 +3249,7 @@ fn eval_expr(
                 let mut inv_obs = Vec::new();
                 collect_value_invariants(&val, path_cond, ctx, &mut inv_obs)?;
                 for (desc, formula) in inv_obs {
-                    ctx.obligations.push((format!("construction at line {}: {desc}", expr.line), formula));
+                    ctx.push_obligation(format!("construction at line {}: {desc}", expr.line), formula);
                 }
             }
             Ok(val)
@@ -3091,10 +3290,10 @@ fn eval_expr(
                     let init_v = eval_expr(&args[1].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
                     let ls = len_v.as_scalar()?.to_string();
                     if record_overflow {
-                        ctx.obligations.push((
+                        ctx.push_obligation(
                             format!("slice length non-negative check at line {}: {}", expr.line, expr.fmt_clean()),
                             format!("(=> {path_cond} (>= {ls} 0))"),
-                        ));
+                        );
                     }
                     let elem_ty = init_v.to_type();
                     let data = SymArrayData::from_const(&init_v)?;
@@ -3151,10 +3350,10 @@ fn eval_expr(
                     check_mut_arg_aliasing_resolved(&root, &steps, env, expr.line)?;
                     ctx.record_array_mutations(&captured);
                     if record_overflow {
-                        ctx.obligations.push((
+                        ctx.push_obligation(
                             format!("slice length bound check at line {}: {}", expr.line, expr.fmt_clean()),
                             format!("(=> {path_cond} (< {len} {}))", smt_int(i64::MAX as i128)),
-                        ));
+                        );
                     }
                     let new_data = data.store(&len, &v)?;
                     let new_len = format!("(+ {len} 1)");
@@ -3235,15 +3434,6 @@ fn eval_expr(
                 }
                 return Err(format!("unsupported `len` target in proof at line {}", expr.line));
             }
-            if name == "is_empty" {
-                let a = eval_expr(&args[0].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
-                match a {
-                    SymVal::Array { len, .. } => return Ok(SymVal::Bool(format!("(= {len} 0)"))),
-                    SymVal::Str { len, .. } => return Ok(SymVal::Bool(format!("(= {len} 0)"))),
-                    _ => {}
-                }
-                return Err(format!("unsupported `is_empty` target in proof at line {}", expr.line));
-            }
             if let Some(target_kind) = IntKind::from_name(name) {
                 let a = eval_expr(&args[0].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
                 let source_kind = a.int_kind();
@@ -3298,10 +3488,10 @@ fn eval_expr(
                 let kind = a.int_kind();
                 if record_overflow {
                     let (lo, _) = kind.bounds();
-                    ctx.obligations.push((
+                    ctx.push_obligation(
                         format!("{} overflow check at line {}: {}", kind.label(), expr.line, expr.fmt_clean()),
                         format!("(=> {path_cond} (not (= {sa} {})))", smt_int(lo)),
-                    ));
+                    );
                 }
                 return Ok(SymVal::Int(expr_s, kind));
             }
@@ -3336,13 +3526,29 @@ fn eval_expr(
             Err(format!("unsupported call `{name}` in proof"))
         }
         ExprKind::Slice(base, start, end) => {
-            let b = eval_expr(base, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
+            let mut b = eval_expr(base, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
+            let binding = match &base.kind {
+                ExprKind::Var(name) => Some((name, env.binding_stamp(name))),
+                _ => None,
+            };
+            let mark = ctx.array_mutations.len();
             let lo_v = match start {
                 Some(s) => eval_expr(s, env, old_env, ctx, path_cond, in_spec, record_overflow)?,
                 None => SymVal::Int("0".into(), IntKind::I64),
             };
-            let hi_v = match end {
-                Some(e) => eval_expr(e, env, old_env, ctx, path_cond, in_spec, record_overflow)?,
+            let hi_opt = match end {
+                Some(e) => Some(eval_expr(e, env, old_env, ctx, path_cond, in_spec, record_overflow)?),
+                None => None,
+            };
+            if let Some((name, _)) = binding.filter(|(name, stamp)| !env.binding_changed(name, stamp)) {
+                if ctx.array_mutated_since(mark, &b) {
+                    b = env.get(name).cloned().ok_or_else(|| format!("unknown var {name} in proof"))?;
+                }
+            } else {
+                ctx.check_captured_unmutated(mark, &b, "slice")?;
+            }
+            let hi_v = match hi_opt {
+                Some(v) => v,
                 None => match &b {
                     SymVal::Array { len, .. } => SymVal::Int(len.clone(), IntKind::I64),
                     SymVal::Str { len, .. } => SymVal::Int(len.clone(), IntKind::I64),
@@ -3354,22 +3560,24 @@ fn eval_expr(
             }
             let lo = lo_v.as_scalar()?.to_string();
             let hi = hi_v.as_scalar()?.to_string();
-            let SymVal::Array { data, len, elem_ty, origins } = b else {
+            let SymVal::Array { data, len, elem_ty, .. } = b else {
                 return Err(format!("slice range on unsupported value at line {}", expr.line));
             };
             if record_overflow {
-                ctx.obligations.push((
+                ctx.push_obligation(
                     format!("slice bounds check at line {}: {}", expr.line, expr.fmt_clean()),
                     format!("(=> {path_cond} (and (>= {lo} 0) (<= {lo} {hi}) (<= {hi} {len})))"),
-                ));
+                );
             }
             let qid = ctx.next_id();
             let shifted = shifted_array_data_smt(&data, &lo, qid);
+            let mut fresh_origins = BTreeSet::new();
+            fresh_origins.insert(AliasOrigin::Fresh(qid));
             Ok(SymVal::Array {
                 data: shifted,
                 len: format!("(- {hi} {lo})"),
                 elem_ty,
-                origins,
+                origins: fresh_origins,
             })
         }
         ExprKind::MapLit(_) | ExprKind::Lambda(_, _) => {
@@ -3390,7 +3598,7 @@ fn eval_expr(
                 let terminated = eval_block(&arm.stmts, &mut arm_env, ctx, &mut arm_pc, record_overflow)?;
                 if !terminated {
                     let val = match &arm.value {
-                        Some(ve) => eval_expr(ve, &mut arm_env, Some(&arm_old), ctx, &mut arm_pc, in_spec, record_overflow)?,
+                        Some(ve) => eval_expr(ve, &mut arm_env, arm_old.as_ref(), ctx, &mut arm_pc, in_spec, record_overflow)?,
                         None => SymVal::Int("0".into(), IntKind::I64),
                     };
                     arm_env.pop_frame();
@@ -3486,73 +3694,20 @@ fn eval_expr(
     }
 }
 
-fn entry_binders_in_expr(
-    expr: &Expr,
-    old_env: &SymEnv,
-    ctx: &mut ProveCtx,
-    out: &mut HashMap<String, SymVal>,
-) {
-    let ExprKind::Match(scrut, arms) = &expr.kind else {
-        return;
-    };
-    let mut env = old_env.clone();
-    env.push_frame();
-    for (name, val) in out.iter() {
-        env.declare(name.clone(), val.clone());
-    }
-    let mut path = "true".to_string();
-    let Ok(val) = eval_expr(scrut, &mut env, None, ctx, &mut path, true, false) else {
-        return;
-    };
-    for arm in arms {
-        match_binders_into(&arm.pattern, &val, ctx, out);
-    }
-}
-
-fn match_binders_into(
-    pat: &Pattern,
-    scrut: &SymVal,
-    ctx: &ProveCtx,
-    out: &mut HashMap<String, SymVal>,
-) {
-    let Pattern::Variant(_, vname, binds) = pat else {
-        return;
-    };
-    let SymVal::Enum { ty, payloads, .. } = scrut else {
-        return;
-    };
-    let vi = match ty {
-        Type::Option(_) => usize::from(vname == "Some"),
-        Type::Result(_, _) => usize::from(vname == "Err"),
-        Type::Enum(name) => match ctx.enums.get(name.as_str()) {
-            Some(ed) => match ed.variants.iter().position(|v| v.name == *vname) {
-                Some(i) => i,
-                None => return,
-            },
-            None => return,
-        },
-        _ => return,
-    };
-    for (bi, bname) in binds.iter().enumerate() {
-        if bname != "_" {
-            if let Some(pval) = payloads.get(vi).and_then(|p| p.get(bi)) {
-                out.insert(bname.clone(), pval.clone());
-            }
-        }
-    }
-}
-
 fn match_pattern(
     pat: &Pattern,
     scrut: &SymVal,
     env: &SymEnv,
     old_env: Option<&SymEnv>,
     ctx: &ProveCtx,
-) -> Result<(String, SymEnv, SymEnv), String> {
+) -> Result<(String, SymEnv, Option<SymEnv>), String> {
     let mut arm_env = env.clone();
     arm_env.push_frame();
-    let mut arm_old = old_env.cloned().unwrap_or_else(|| env.clone());
-    arm_old.push_frame();
+    let mut arm_old = old_env.map(|oe| {
+        let mut m = oe.clone();
+        m.push_frame();
+        m
+    });
     match pat {
         Pattern::Wildcard => Ok(("true".into(), arm_env, arm_old)),
         Pattern::Int(n) => {
@@ -3578,7 +3733,9 @@ fn match_pattern(
                     if bname != "_" {
                         if let Some(pval) = payloads[vi].get(bi) {
                             arm_env.declare(bname.clone(), pval.clone());
-                            arm_old.declare(bname.clone(), pval.clone());
+                            if let Some(ao) = arm_old.as_mut() {
+                                ao.declare(bname.clone(), pval.clone());
+                            }
                         }
                     }
                 }
@@ -3597,6 +3754,7 @@ fn eval_block(
     record_overflow: bool,
 ) -> Result<bool, String> {
     for stmt in stmts {
+        ctx.set_watches(env);
         match &stmt.kind {
             StmtKind::ScopedLet(..) | StmtKind::Handle(..) | StmtKind::Block(_) => return Err("scoped cleanup and handler blocks are unsupported in proofs".into()),
             StmtKind::Let(name, _, _, expr) => {
@@ -3671,12 +3829,11 @@ fn eval_block(
             StmtKind::Assert(expr) => {
                 let v = eval_expr(expr, env, None, ctx, path_cond, false, record_overflow)?;
                 let s = v.as_scalar()?.to_string();
-                let obs_idx = ctx.obligations.len();
-                ctx.obligation_watches.insert(obs_idx, collect_env_watches(env));
-                ctx.obligations.push((
+                ctx.set_watches(env);
+                ctx.push_obligation(
                     format!("assert at line {}: {}", stmt.line, expr.fmt_clean()),
                     format!("(=> {path_cond} {s})"),
-                ));
+                );
                 *path_cond = conjoin(path_cond, &s);
             }
             StmtKind::Return(opt) => {
@@ -3729,10 +3886,11 @@ fn eval_block(
                 if invariants.is_empty() {
                     return Err(format!("while loop at line {} requires at least one `invariant` clause to be proved", stmt.line));
                 }
+                let entry_old = ctx.entry_snapshot.clone();
                 let mut dummy_pc = "true".to_string();
                 for inv in invariants {
                     let inv_mark = ctx.safety_mark();
-                    let iv = eval_expr(inv, env, None, ctx, &mut dummy_pc, true, true)?;
+                    let iv = eval_expr(inv, env, entry_old.as_deref(), ctx, &mut dummy_pc, true, true)?;
                     let inv_safety = ctx.capture_safety(inv_mark);
                     record_trap_checks(
                         ctx,
@@ -3741,10 +3899,10 @@ fn eval_block(
                         inv_safety,
                     );
                     let is = iv.as_scalar()?.to_string();
-                    ctx.obligations.push((
+                    ctx.push_obligation(
                         format!("loop invariant base case at line {}: {}", inv.line, inv.fmt_clean()),
                         format!("(=> {path_cond} {is})"),
-                    ));
+                    );
                 }
 
                 let mut mods = LoopModInfo::default();
@@ -3766,10 +3924,11 @@ fn eval_block(
                 }
                 let mut step_pc = path_cond.clone();
                 for inv in invariants {
-                    let iv = eval_expr(inv, &mut step_env, None, ctx, &mut dummy_pc, true, false)?;
+                    let iv = eval_expr(inv, &mut step_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, false)?;
                     let is = iv.as_scalar()?.to_string();
                     step_pc = conjoin(&step_pc, &is);
                 }
+                ctx.set_watches(&step_env);
                 let cond_step_val = eval_expr(cond, &mut step_env, None, ctx, &mut step_pc, false, record_overflow)?;
                 let cond_step_smt = cond_step_val.as_scalar()?.to_string();
                 step_pc = conjoin(&step_pc, &cond_step_smt);
@@ -3782,10 +3941,10 @@ fn eval_block(
                 ctx.returns.extend(loop_returns);
 
                 if !step_term {
-                    let step_watches = collect_env_watches(&step_env);
+                    ctx.set_watches(&step_env);
                     for inv in invariants {
                         let inv_mark = ctx.safety_mark();
-                        let iv = eval_expr(inv, &mut step_env, None, ctx, &mut dummy_pc, true, true)?;
+                        let iv = eval_expr(inv, &mut step_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, true)?;
                         let inv_safety = ctx.capture_safety(inv_mark);
                         record_trap_checks(
                             ctx,
@@ -3794,12 +3953,10 @@ fn eval_block(
                             inv_safety,
                         );
                         let is = iv.as_scalar()?.to_string();
-                        let obs_idx = ctx.obligations.len();
-                        ctx.obligation_watches.insert(obs_idx, step_watches.clone());
-                        ctx.obligations.push((
+                        ctx.push_obligation(
                             format!("loop invariant inductive step at line {}: {}", inv.line, inv.fmt_clean()),
                             format!("(=> {step_pc} {is})"),
-                        ));
+                        );
                     }
                 }
 
@@ -3810,10 +3967,11 @@ fn eval_block(
                     env.assign(v, exit_fresh)?;
                 }
                 for inv in invariants {
-                    let iv = eval_expr(inv, env, None, ctx, &mut dummy_pc, true, false)?;
+                    let iv = eval_expr(inv, env, entry_old.as_deref(), ctx, &mut dummy_pc, true, false)?;
                     let is = iv.as_scalar()?.to_string();
                     *path_cond = conjoin(path_cond, &is);
                 }
+                ctx.set_watches(env);
                 let cond_exit_val = eval_expr(cond, env, None, ctx, path_cond, false, record_overflow)?;
                 let cond_exit_smt = cond_exit_val.as_scalar()?.to_string();
                 *path_cond = conjoin(path_cond, &format!("(not {cond_exit_smt})"));
@@ -3858,6 +4016,7 @@ fn eval_block(
                     return Err(format!("proof_unsupported: loop inside quantified call at line {}", stmt.line));
                 }
 
+                let entry_old = ctx.entry_snapshot.clone();
                 let end_bound = if *inclusive {
                     format!("(+ {hi_s} 1)")
                 } else {
@@ -3869,10 +4028,11 @@ fn eval_block(
                 let mut base_env = env.clone();
                 base_env.push_frame();
                 base_env.declare(var.clone(), SymVal::Int(lo_s.clone(), elem_kind));
+                ctx.set_watches(&base_env);
                 let base_pc = conjoin(path_cond, &non_empty);
                 for inv in invariants {
                     let inv_mark = ctx.safety_mark();
-                    let iv = eval_expr(inv, &mut base_env, None, ctx, &mut dummy_pc, true, true)?;
+                    let iv = eval_expr(inv, &mut base_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, true)?;
                     let inv_safety = ctx.capture_safety(inv_mark);
                     record_trap_checks(
                         ctx,
@@ -3881,10 +4041,10 @@ fn eval_block(
                         inv_safety,
                     );
                     let is = iv.as_scalar()?.to_string();
-                    ctx.obligations.push((
+                    ctx.push_obligation(
                         format!("for-loop invariant base case at line {}: {}", inv.line, inv.fmt_clean()),
                         format!("(=> {base_pc} {is})"),
-                    ));
+                    );
                 }
 
                 let mut mods = LoopModInfo::default();
@@ -3915,7 +4075,7 @@ fn eval_block(
 
                 let mut step_pc = conjoin(path_cond, &format!("(and (<= {lo_s} {step_var_s}) (< {step_var_s} {end_bound}))"));
                 for inv in invariants {
-                    let iv = eval_expr(inv, &mut step_env, None, ctx, &mut dummy_pc, true, false)?;
+                    let iv = eval_expr(inv, &mut step_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, false)?;
                     let is = iv.as_scalar()?.to_string();
                     step_pc = conjoin(&step_pc, &is);
                 }
@@ -3928,11 +4088,11 @@ fn eval_block(
                 ctx.returns.extend(loop_returns);
 
                 if !step_term {
-                    let step_watches = collect_env_watches(&step_env);
+                    ctx.set_watches(&step_env);
                     step_env.declare(var.clone(), SymVal::Int(format!("(+ {step_var_s} 1)"), elem_kind));
                     for inv in invariants {
                         let inv_mark = ctx.safety_mark();
-                        let iv = eval_expr(inv, &mut step_env, None, ctx, &mut dummy_pc, true, true)?;
+                        let iv = eval_expr(inv, &mut step_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, true)?;
                         let inv_safety = ctx.capture_safety(inv_mark);
                         record_trap_checks(
                             ctx,
@@ -3941,12 +4101,10 @@ fn eval_block(
                             inv_safety,
                         );
                         let is = iv.as_scalar()?.to_string();
-                        let obs_idx = ctx.obligations.len();
-                        ctx.obligation_watches.insert(obs_idx, step_watches.clone());
-                        ctx.obligations.push((
+                        ctx.push_obligation(
                             format!("for-loop invariant inductive step at line {}: {}", inv.line, inv.fmt_clean()),
                             format!("(=> {step_pc} {is})"),
-                        ));
+                        );
                     }
                 }
 
@@ -3961,7 +4119,7 @@ fn eval_block(
                 exit_inv_env.push_frame();
                 exit_inv_env.declare(var.clone(), SymVal::Int(end_bound, elem_kind));
                 for inv in invariants {
-                    let iv = eval_expr(inv, &mut exit_inv_env, None, ctx, &mut dummy_pc, true, false)?;
+                    let iv = eval_expr(inv, &mut exit_inv_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, false)?;
                     let is = iv.as_scalar()?.to_string();
                     *path_cond = conjoin(path_cond, &format!("(=> {non_empty} {is})"));
                 }
@@ -4283,17 +4441,75 @@ impl Z3Session {
                     uniq_watched.push(w.clone());
                 }
             }
-            let exprs: Vec<&str> = uniq_watched.iter().map(|w| w.expr.as_str()).collect();
-            self.send("(get-value (")?;
-            self.send(&exprs.join(" "))?;
-            self.send("))\n(echo \"__MAGIC_MODEL_END__\")\n")?;
-            self.flush()?;
-            let max_lines = uniq_watched.len().saturating_mul(8) + 256;
-            let raw = self.read_model_until_sentinel(max_lines)?;
-            model = parse_model_targets(&raw, &uniq_watched).map_err(|e| {
-                self.broken = true;
-                e
-            })?;
+            let bind_and_query = |sess: &mut Self, targets: &[WatchTarget], tag: &str| -> Result<Option<Vec<(String, String)>>, String> {
+                if targets.is_empty() {
+                    return Ok(Some(Vec::new()));
+                }
+                sess.send("(push 1)\n")?;
+                let mut bound = Vec::with_capacity(targets.len());
+                let mut syms = Vec::with_capacity(targets.len());
+                for (i, w) in targets.iter().enumerate() {
+                    let sym = format!("__mg_w_{}_{}_{}", sess.query_seq, tag, i);
+                    let sort_name = match w.sort {
+                        WatchSort::Int => "Int",
+                        WatchSort::Bool => "Bool",
+                    };
+                    sess.send("(declare-const ")?;
+                    sess.send(&sym)?;
+                    sess.send(" ")?;
+                    sess.send(sort_name)?;
+                    sess.send(")\n(assert (= ")?;
+                    sess.send(&sym)?;
+                    sess.send(" ")?;
+                    sess.send(&w.expr)?;
+                    sess.send("))\n")?;
+                    bound.push(WatchTarget {
+                        label: w.label.clone(),
+                        expr: sym.clone(),
+                        sort: w.sort,
+                    });
+                    syms.push(sym);
+                }
+                let watch_sentinel = format!("__MAGIC_WATCH_{}_{}_END__", sess.query_seq, tag);
+                sess.send("(check-sat)\n(echo \"")?;
+                sess.send(&watch_sentinel)?;
+                sess.send("\")\n")?;
+                sess.flush()?;
+                let wstatus = sess
+                    .read_status_framed(&watch_sentinel)
+                    .map_err(|e| format!("z3 model protocol error: {e}"))?;
+                if wstatus == "unknown" {
+                    sess.send("(pop 1)\n")?;
+                    return Ok(None);
+                }
+                if wstatus != "sat" {
+                    sess.broken = true;
+                    return Err(format!("z3 model protocol error: watch query returned {wstatus}"));
+                }
+                sess.send("(get-value (")?;
+                sess.send(&syms.join(" "))?;
+                sess.send("))\n(echo \"__MAGIC_MODEL_END__\")\n")?;
+                sess.flush()?;
+                let max_lines = bound.len().saturating_mul(8) + 256;
+                let raw = sess.read_model_until_sentinel(max_lines)?;
+                let parsed = parse_model_targets(&raw, &bound).map_err(|e| {
+                    sess.broken = true;
+                    e
+                })?;
+                sess.send("(pop 1)\n")?;
+                Ok(Some(parsed))
+            };
+            if let Some(m) = bind_and_query(self, &uniq_watched, "a")? {
+                model = m;
+            } else {
+                let simple: Vec<WatchTarget> = uniq_watched
+                    .into_iter()
+                    .filter(|w| !w.expr.contains("forall") && !w.expr.contains("exists"))
+                    .collect();
+                if let Some(m) = bind_and_query(self, &simple, "b")? {
+                    model = m;
+                }
+            }
         }
         if status == "unsat" {
             self.send("(pop 1)\n")?;
@@ -4457,6 +4673,7 @@ fn parse_model_targets(raw: &str, watched: &[WatchTarget]) -> Result<Vec<(String
         return Err(format!("z3 model protocol error: {outer}"));
     }
     let mut model = Vec::with_capacity(watched.len());
+    let mut seen_syms: HashSet<&str> = HashSet::with_capacity(watched.len());
     let mut pos = 0usize;
     let mut idx = 0usize;
     while pos < inner.len() {
@@ -4476,8 +4693,11 @@ fn parse_model_targets(raw: &str, watched: &[WatchTarget]) -> Result<Vec<(String
         };
         let pair_inner = entry[1..entry.len() - 1].trim();
         let (sym, after_sym) = parse_sexp_token(pair_inner, 0)?;
-        if !target.expr.starts_with('(') && sym != target.expr {
+        if sym != target.expr {
             return Err(format!("z3 model protocol error: unexpected model symbol {sym}"));
+        }
+        if !seen_syms.insert(sym) {
+            return Err(format!("z3 model protocol error: duplicate model symbol {sym}"));
         }
         let (val_tok, after_val) = parse_sexp_token(pair_inner, after_sym)?;
         if !pair_inner[after_val..].trim().is_empty() {
@@ -4521,7 +4741,7 @@ fn fnv1a_hash(parts: &[&[String]], obligations: &[(String, String)]) -> u64 {
         *h = h.wrapping_mul(0x100000001b3);
     };
     mix(&mut h, env!("CARGO_PKG_VERSION"));
-    mix(&mut h, "v041-slice1-int-slice-push");
+    mix(&mut h, "v041-r2-astra-fixes");
     for group in parts {
         for item in *group {
             mix(&mut h, item);
@@ -4610,6 +4830,7 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             decls: Vec::new(),
             bounds: Vec::new(),
             watched: Vec::new(),
+            current_watches: Vec::new(),
             obligation_watches: HashMap::new(),
             obligations: Vec::new(),
             returns: Vec::new(),
@@ -4632,6 +4853,7 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
             env.declare(key, v);
         }
         ctx.watched = collect_env_watches(&env);
+        ctx.current_watches = ctx.watched.clone();
         ctx.entry_snapshot = Some(Box::new(env.clone()));
 
         let mut req_asserts = Vec::new();
@@ -4662,7 +4884,7 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
                 match eval_expr(req, &mut req_env, None, &mut ctx, &mut dummy_pc, true, true) {
                     Ok(v) => {
                         let req_safety = ctx.capture_safety(req_mark);
-                        for formula in req_safety {
+                        for (formula, _) in req_safety {
                             req_asserts.push(format!("(assert {formula})"));
                         }
                         match v.as_scalar() {
@@ -4727,6 +4949,7 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
                 }
             }
             ens_env.declare("result".into(), rp.ret_val.clone());
+            ctx.set_watches(&rp.post_env);
 
             if type_has_struct_invariant(&f.ret, &structs, &enums) {
                 let mut inv_obs = Vec::new();
@@ -4735,7 +4958,7 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
                     break;
                 }
                 for (desc, formula) in inv_obs {
-                    ctx.obligations.push((format!("return {desc}"), formula));
+                    ctx.push_obligation(format!("return {desc}"), formula);
                 }
             }
             for (idx, p) in f.params.iter().enumerate() {
@@ -4748,7 +4971,7 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
                             break;
                         }
                         for (desc, formula) in inv_obs {
-                            ctx.obligations.push((format!("post-state `{}` {desc}", p.name), formula));
+                            ctx.push_obligation(format!("post-state `{}` {desc}", p.name), formula);
                         }
                     }
                 }
@@ -4762,16 +4985,17 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
                 match eval_expr(ens, &mut ens_env, Some(&env), &mut ctx, &mut dummy_pc, true, true) {
                     Ok(v) => {
                         let ens_safety = ctx.capture_safety(ens_mark);
-                        for safety in ens_safety {
+                        for (safety, watches) in ens_safety {
                             let guarded = if rp.path_cond == "true" {
                                 safety
                             } else {
                                 format!("(=> {} {safety})", rp.path_cond)
                             };
-                            ctx.obligations.push((
+                            ctx.push_obligation_with_watches(
                                 format!("ensures trap check at line {}: {}", ens.line, ens.fmt_clean()),
                                 guarded,
-                            ));
+                                watches,
+                            );
                         }
                         match v.as_scalar() {
                             Ok(s) => {
@@ -4780,7 +5004,7 @@ pub fn prove_program(prog: &Program, type_info: &TypeInfo, use_cache: bool) -> V
                                 } else {
                                     format!("(=> {} {s})", rp.path_cond)
                                 };
-                                ctx.obligations.push((format!("ensures at line {}: {}", ens.line, ens.fmt_clean()), formula));
+                                ctx.push_obligation(format!("ensures at line {}: {}", ens.line, ens.fmt_clean()), formula);
                             }
                             Err(e) => { parse_err = Some(e); break; }
                         }
@@ -6428,5 +6652,236 @@ fn main() needs { io } {
 }
 "#);
         assert!(bad_proofs.iter().any(|p| !p.passed && p.failure_reason.as_deref().is_some_and(|r| !r.contains("protocol error"))), "{bad_proofs:?}");
+    }
+
+    #[test]
+    fn astra_v041_review_regressions() {
+        let p1 = prove_src(r#"
+fn edit(mut xs: [i64]) -> i64 { xs[0] = 9; return 0 }
+fn edit_hi(mut xs: [i64]) -> i64 { xs[0] = 9; return 1 }
+fn grow(mut xs: [i64]) -> i64 { xs.push(7); return 0 }
+fn stale_lo_bad() -> i64 {
+    ensures result == 1
+    let mut xs = [1]
+    let ys = xs[edit(mut xs)..1]
+    return ys[0]
+}
+fn stale_lo_ok() -> i64 {
+    ensures result == 9
+    let mut xs = [1]
+    let ys = xs[edit(mut xs)..1]
+    return ys[0]
+}
+fn stale_hi_bad() -> i64 {
+    ensures result == 1
+    let mut xs = [1]
+    let ys = xs[0..edit_hi(mut xs)]
+    return ys[0]
+}
+fn stale_end_bad() -> i64 {
+    ensures result == 1
+    let mut xs = [1]
+    let ys = xs[grow(mut xs)..]
+    return ys.len()
+}
+fn stale_end_ok() -> i64 {
+    ensures result == 2
+    let mut xs = [1]
+    let ys = xs[grow(mut xs)..]
+    return ys.len()
+}
+fn slice_copy_write_ok() -> i64 {
+    ensures result == 1
+    let xs = [1]
+    let mut ys = xs[0..1]
+    ys[0] = 2
+    return xs[0]
+}
+fn slice_copy_push_ok() -> i64 {
+    ensures result == 1
+    let xs = [1]
+    let mut ys = xs[0..1]
+    ys.push(2)
+    return xs.len()
+}
+"#);
+        assert!(!passed(&p1, "stale_lo_bad"), "{p1:?}");
+        assert!(passed(&p1, "stale_lo_ok"), "{p1:?}");
+        assert!(!passed(&p1, "stale_hi_bad"), "{p1:?}");
+        assert!(!passed(&p1, "stale_end_bad"), "{p1:?}");
+        assert!(passed(&p1, "stale_end_ok"), "{p1:?}");
+        assert!(passed(&p1, "slice_copy_write_ok"), "{p1:?}");
+        assert!(passed(&p1, "slice_copy_push_ok"), "{p1:?}");
+
+        let p2 = prove_src(r#"
+fn is_empty(s: str) -> bool { return s.len() != 0 }
+fn wrong() -> bool {
+    ensures result
+    return is_empty("")
+}
+"#);
+        assert!(!passed(&p2, "wrong"), "{p2:?}");
+
+        let p2_div = prove_src(r#"
+fn is_empty(s: str, x: i64) -> bool { return true }
+fn wrong(n: i64) -> bool {
+    ensures result
+    return is_empty("", 1 / n)
+}
+"#);
+        assert!(!passed(&p2_div, "wrong"), "{p2_div:?}");
+
+        let p2_zero = prove_src(r#"
+fn is_empty() -> bool { return false }
+fn wrong() -> bool {
+    ensures result
+    return is_empty()
+}
+"#);
+        assert!(!passed(&p2_zero, "wrong"), "{p2_zero:?}");
+
+        let p3 = prove_src(r#"
+fn wrong(k: i64, p: Option<u8>) -> bool {
+    requires k == -1 and p.is_none()
+    ensures old(match p { Some(k) => true, None => k >= 0 })
+    return match p { Some(k) => true, None => k >= 0 }
+}
+"#);
+        assert!(!passed(&p3, "wrong"), "{p3:?}");
+
+        let p4 = prove_src(r#"
+fn wrong_while(mut x: i64, p: Option<i64>) {
+    requires x == 1 and p.is_some()
+    x = 2
+    while false {
+        invariant match p { Some(v) => old(x) == 2, None => false }
+    }
+}
+fn wrong_for(mut x: i64, p: Option<i64>) {
+    requires x == 1 and p.is_some()
+    x = 2
+    for i in 0..1 {
+        invariant match p { Some(v) => old(x) == 2, None => false }
+    }
+}
+fn wrong_quant_shadow(k: i64, xs: [i64]) {
+    requires k == 0 and xs.len() == 1
+    while false {
+        invariant forall k in 0..2 { old(xs[k]) == old(xs[k]) }
+    }
+}
+fn helper_inline(mut x: i64) -> i64 {
+    let before = x
+    x = 0
+    while false {
+        invariant old(x) == before
+    }
+    return before
+}
+fn caller_inline(x: i64) -> i64 {
+    requires x == 1
+    ensures result == 2
+    let mut y = 2
+    return helper_inline(mut y)
+}
+"#);
+        assert!(!passed(&p4, "wrong_while"), "{p4:?}");
+        assert!(!passed(&p4, "wrong_for"), "{p4:?}");
+        assert!(!passed(&p4, "wrong_quant_shadow"), "{p4:?}");
+        assert!(passed(&p4, "caller_inline"), "{p4:?}");
+
+        let tokens = crate::lexer::lex(r#"
+fn bad_local_old(x: i64) {
+    let mut y = x
+    y = y + 1
+    while false {
+        invariant old(y) == y
+    }
+}
+"#).expect("lex");
+        let mut prog = crate::parser::Parser::new(tokens).parse_program().expect("parse");
+        let ec = crate::ast::assign_expr_ids(&mut prog);
+        let (diags, _, _) = crate::check::check_program(&prog, ec);
+        assert!(!diags.is_empty(), "later local in old(...) must be rejected by checker");
+
+        let p5 = prove_src(r#"
+struct Account {
+    balance: i64
+    invariant balance >= 0
+}
+fn make() -> Account { return Account(balance: 5) }
+fn set_neg(mut b: i64) {
+    ensures b == -1
+    b = -1
+}
+fn bad_list() -> i64 {
+    let xs = [Account(balance: -1)]
+    return xs[0].balance
+}
+fn bad_mut_field() -> i64 {
+    let mut a = make()
+    set_neg(mut a.balance)
+    return a.balance
+}
+"#);
+        assert!(!passed(&p5, "bad_list"), "{p5:?}");
+        assert!(!passed(&p5, "bad_mut_field"), "{p5:?}");
+
+        let p6 = prove_src(r#"
+fn overflow(s: str) -> str {
+    requires s.len() == 9223372036854775807
+    ensures true
+    return s + "!"
+}
+fn const_slice() -> i64 {
+    ensures result == 3
+    return "é".slice(0, 1 + 0).len()
+}
+"#);
+        assert!(!passed(&p6, "overflow"), "{p6:?}");
+        assert!(passed(&p6, "const_slice"), "{p6:?}");
+
+        let p7 = prove_src(r#"
+fn wrap_watch(rate: i64) {
+    requires rate == 4
+    ensures true
+    let total = wrapping_mul(rate, 3)
+    assert total == 11
+}
+fn sym_str_watch(s: str) {
+    ensures true
+    let same = s == "hello"
+    assert same
+}
+fn idx_watch(rate: i64) -> i64 {
+    requires rate == 4
+    ensures true
+    let total = rate * 3
+    let xs = [0]
+    return xs[total]
+}
+"#);
+        let r_wrap = p7.iter().find(|p| p.func == "wrap_watch").unwrap();
+        assert!(!r_wrap.passed, "{r_wrap:?}");
+        assert!(r_wrap.counterexample.iter().any(|(k, v)| k == "rate" && v == "4"), "{r_wrap:?}");
+        assert!(r_wrap.counterexample.iter().any(|(k, v)| k == "total" && v == "12"), "{r_wrap:?}");
+
+        let r_sym = p7.iter().find(|p| p.func == "sym_str_watch").unwrap();
+        assert!(!r_sym.passed, "{r_sym:?}");
+        assert!(r_sym.failure_reason.as_deref().is_some_and(|r| !r.contains("protocol error")), "{r_sym:?}");
+        assert!(r_sym.counterexample.iter().any(|(k, v)| k == "same" && v == "false"), "{r_sym:?}");
+
+        let r_idx = p7.iter().find(|p| p.func == "idx_watch").unwrap();
+        assert!(!r_idx.passed, "{r_idx:?}");
+        assert!(r_idx.counterexample.iter().any(|(k, v)| k == "rate" && v == "4"), "{r_idx:?}");
+        assert!(r_idx.counterexample.iter().any(|(k, v)| k == "total" && v == "12"), "{r_idx:?}");
+        assert!(r_idx.counterexample.iter().any(|(k, v)| k == "xs.len()" && v == "1"), "{r_idx:?}");
+
+        let compound_targets = vec![
+            WatchTarget { label: "rate".into(), expr: "__mg_w_1_a_0".into(), sort: WatchSort::Int },
+            WatchTarget { label: "total".into(), expr: "__mg_w_1_a_1".into(), sort: WatchSort::Int },
+        ];
+        assert!(parse_model_targets("((mg_v0 4) (mg_v0 999))", &compound_targets).is_err());
+        assert!(parse_model_targets("((__mg_w_1_a_0 4) (__mg_w_1_a_0 999))", &compound_targets).is_err());
     }
 }
