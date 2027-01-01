@@ -3664,7 +3664,7 @@ fn check_block_inner(
                             }
                             None => {
                                 err(diags, "unbound_name", stmt.line, ctx.func, format!("unknown variable `{name}`"));
-                                Type::Unknown
+                                Type::Error
                             }
                         }
                     }
@@ -5549,7 +5549,7 @@ fn check_callback(
                 (Type::Unknown, 0)
             } else {
                 err(diags, "unbound_name", cb.line, ctx.func, format!("unknown callback function `{fname}`"));
-                (Type::Unknown, 0)
+                (Type::Error, 0)
             }
         }
         _ => {
@@ -6178,7 +6178,7 @@ fn check_expr_inner(
                 return (Type::Enum(ename), 0);
             }
             err(diags, "unbound_name", expr.line, ctx.func, format!("unknown variable `{name}`"));
-            (Type::I64, 0)
+            (Type::Error, 0)
         }
         ExprKind::TypeRef(name, _) => {
             err(diags, "type_mismatch", expr.line, ctx.func, format!("unexpected type reference `{name}<...>` outside call or method receiver"));
@@ -6214,6 +6214,9 @@ fn check_expr_inner(
             }
             let (bty, breg) = check_expr(base, None, env, ctx, diags, info);
             check_temp_linear_borrow(base, &bty, env, ctx, diags, info, "field access");
+            if bty == Type::Error {
+                return (Type::Error, 0);
+            }
             if let Type::Id(_) = &bty {
                 if field == "index" || field == "gen" {
                     return (Type::I64, 0);
@@ -6280,6 +6283,7 @@ fn check_expr_inner(
                     let reg = if elem.is_scalar() { 0 } else { breg };
                     (Type::List(elem), reg)
                 }
+                Type::Error => (Type::Error, 0),
                 other => {
                     if other != Type::Unknown {
                         err(diags, "type_mismatch", expr.line, ctx.func, format!("cannot slice {}", other.display()));
@@ -6294,6 +6298,13 @@ fn check_expr_inner(
             }
             let idx_ctx = CheckCtx { in_place_target: false, ..*ctx };
             let (bty, breg) = check_expr(base, None, env, ctx, diags, info);
+            if bty == Type::Error {
+                let (ity, _) = check_expr(idx, None, env, &idx_ctx, diags, info);
+                if !ity.is_int() && ity != Type::Unknown && ity != Type::Error {
+                    err(diags, "type_mismatch", idx.line, ctx.func, format!("index must be integer, got {}", ity.display()));
+                }
+                return (Type::Error, breg);
+            }
             match bty {
                 Type::Table(elem) => {
                     let idx_hint = Type::Idx(elem.clone());
@@ -6773,6 +6784,9 @@ fn check_expr_inner(
                 }
             }
             let (bty, breg) = check_expr(base, None, env, ctx, diags, info);
+            if bty == Type::Error {
+                return (Type::Error, breg);
+            }
             if let Type::Struct(sname) | Type::Enum(sname) = &bty {
                 if let Some((mdef, mangled)) = info.mono.concrete_methods.get(&(sname.clone(), method.clone())).cloned() {
                     let has_self = mdef.params.first().is_some_and(|p| p.name == "self");
@@ -7655,6 +7669,9 @@ fn check_expr_inner(
                     return (target, 0);
                 }
                 let (ity, _) = check_expr(inner, expected, env, ctx, diags, info);
+                if ity == Type::Error {
+                    return (Type::Error, 0);
+                }
                 if !(ity.is_signed_int() || ity.is_float() || ity == Type::Unknown) {
                     err(diags, "type_mismatch", expr.line, ctx.func, format!("unary `-` expects signed integer or float, got {}", ity.display()));
                 }
@@ -7663,6 +7680,9 @@ fn check_expr_inner(
             }
             UnOp::Not => {
                 let (ity, _) = check_expr(inner, Some(&Type::Bool), env, ctx, diags, info);
+                if ity == Type::Error {
+                    return (Type::Error, 0);
+                }
                 if !ity.matches(&Type::Bool) {
                     err(diags, "type_mismatch", expr.line, ctx.func, format!("`not` expects bool, got {}", ity.display()));
                 }
@@ -7691,6 +7711,9 @@ fn check_expr_inner(
                     let (rt, _) = check_expr(r, r_hint, env, ctx, diags, info);
                     (lt, rt)
                 };
+                if lt == Type::Error || rt == Type::Error {
+                    return (Type::Error, 0);
+                }
                 if *op == BinOp::Add && (lt == Type::Str || rt == Type::Str) {
                     if !lt.matches(&Type::Str) || !rt.matches(&Type::Str) {
                         err(diags, "type_mismatch", expr.line, ctx.func, format!("string concatenation expects str and str, got {} and {}", lt.display(), rt.display()));
@@ -7732,6 +7755,9 @@ fn check_expr_inner(
                     let (rt, _) = check_expr(r, r_hint, env, ctx, diags, info);
                     (lt, rt)
                 };
+                if lt == Type::Error || rt == Type::Error {
+                    return (Type::Error, 0);
+                }
                 let ok = (lt.is_int() || lt == Type::Unknown)
                     && (rt.is_int() || rt == Type::Unknown)
                     && lt.matches(&rt);
@@ -7758,6 +7784,9 @@ fn check_expr_inner(
                     let (rt, _) = check_expr(r, r_hint, env, ctx, diags, info);
                     (lt, rt)
                 };
+                if lt == Type::Error || rt == Type::Error {
+                    return (Type::Error, 0);
+                }
                 if matches!(op, BinOp::Eq | BinOp::Ne) {
                     check_temp_linear_borrow(l, &lt, env, ctx, diags, info, "comparison");
                     check_temp_linear_borrow(r, &rt, env, ctx, diags, info, "comparison");
@@ -7807,6 +7836,9 @@ fn check_expr_inner(
                             parent.borrow_mut().insert(orig_id, merged);
                         }
                     }
+                }
+                if lt == Type::Error || rt == Type::Error {
+                    return (Type::Error, 0);
                 }
                 if !lt.matches(&Type::Bool) || !rt.matches(&Type::Bool) {
                     err(diags, "type_mismatch", expr.line, ctx.func, format!("logical op expects bool, got {} and {}", lt.display(), rt.display()));
@@ -7896,7 +7928,7 @@ fn check_expr_inner(
                 let (fty, freg) = check_expr(fexpr, hint, env, ctx, diags, info);
                 max_reg = max_reg.max(freg);
                 if let Some(def) = fdef {
-                    if !def.ty.matches(&fty) {
+                    if fty != Type::Error && !def.ty.matches(&fty) {
                         err(diags, "type_mismatch", fexpr.line, ctx.func, format!("field `{fname}` expects {}, got {}", def.ty.display(), fty.display()));
                     }
                     refine_var_type(fexpr, &def.ty, env, info);
@@ -10616,7 +10648,7 @@ fn check_expr_inner(
                 return (Type::I64, 0);
             } else {
                 err(diags, "unbound_name", expr.line, ctx.func, format!("unknown function `{name}`"));
-                return (Type::I64, 0);
+                return (Type::Error, 0);
             };
             check_call_args_against_params(name, &callee, None, args, expr.id, expr.line, env, ctx, diags, info)
             }
