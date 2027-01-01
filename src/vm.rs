@@ -1,3 +1,5 @@
+mod lexical_arena;
+mod simd;
 mod command;
 mod argon2;
 mod crypto;
@@ -261,6 +263,13 @@ pub enum Val {
     U64(u64),
     F32(f32),
     F64(f64),
+    SimdU8x16([u8; 16]),
+    SimdI64x4([i64; 4]),
+    SimdF32x4([f32; 4]),
+    SimdF64x2([f64; 2]),
+    Mask(u8, u16),
+    ArenaRef(lexical_arena::ArenaHandle),
+    ArenaList(lexical_arena::ArenaList),
     Bool(bool),
     Str(Text),
     StrBuf(Arc<Mutex<String>>),
@@ -396,6 +405,13 @@ impl Val {
             Val::U64(n) => text.push_str(&n.to_string()),
             Val::F32(n) => text.push_str(&n.to_string()),
             Val::F64(n) => text.push_str(&n.to_string()),
+            Val::SimdU8x16(x) => text.push_str(&format!("{x:?}")),
+            Val::SimdI64x4(x) => text.push_str(&format!("{x:?}")),
+            Val::SimdF32x4(x) => text.push_str(&format!("{x:?}")),
+            Val::SimdF64x2(x) => text.push_str(&format!("{x:?}")),
+            Val::Mask(_, bits) => text.push_str(&format!("{bits}")),
+            Val::ArenaRef(_) => text.push_str("<arena ref>"),
+            Val::ArenaList(_) => text.push_str("<arena list>"),
             Val::Bool(b) => text.push_str(&b.to_string()),
             Val::Str(s) => text.push_str(s),
             Val::StrBuf(sb) => text.push_str(&sb.lock().unwrap()),
@@ -524,7 +540,8 @@ pub struct Arena {
     pos: usize,
     peak_pos: usize,
     cap_limit: Option<usize>,
-    marks: Vec<usize>,
+    marks: Vec<(usize, usize)>,
+    slab: lexical_arena::Slab,
     heap_bytes: usize,
     live_fields: Option<Arc<AtomicUsize>>,
     resets: i64,
@@ -546,6 +563,7 @@ impl Arena {
             peak_pos: 0,
             cap_limit,
             marks: Vec::with_capacity(8),
+            slab: lexical_arena::Slab::default(),
             heap_bytes: 0,
             live_fields: cap_limit.map(|_| Arc::new(AtomicUsize::new(0))),
             resets: 0,
@@ -554,12 +572,48 @@ impl Arena {
     }
 
     pub fn enter(&mut self) {
-        self.marks.push(self.pos);
+        self.marks.push((self.pos, self.slab.mark()));
     }
 
     pub fn exit(&mut self) {
-        self.pos = self.marks.pop().unwrap_or_default();
+        let (pos, mark) = self.marks.pop().unwrap_or_default();
+        self.pos = pos;
+        self.slab.rewind(mark);
         self.resets += 1;
+    }
+
+    fn check_growth(&mut self, bytes: usize) -> Result<(), RuntimeTrap> {
+        let Some(limit) = self.cap_limit else {
+            return Ok(());
+        };
+        let used = self.pos + self.tracked_heap();
+        if bytes > limit.saturating_sub(used) {
+            return Err(RuntimeTrap::ArenaOom(format!(
+                "isolate memory limit exceeded (used={used} bytes, requested={bytes} bytes, limit={limit} bytes)"
+            )));
+        }
+        self.peak_pos = self.peak_pos.max(used + bytes);
+        Ok(())
+    }
+
+    fn charge_heap(&mut self, bytes: usize) -> Result<(), RuntimeTrap> {
+        if self.cap_limit.is_some() {
+            self.check_growth(bytes)?;
+            self.heap_bytes += bytes;
+        }
+        Ok(())
+    }
+
+    fn fields(&mut self, values: Vec<Val>) -> Result<Arc<Fields>, RuntimeTrap> {
+        let charge = if let Some(live) = self.live_fields.clone() {
+            let bytes = size_of::<Fields>() + values.capacity() * size_of::<Val>() + 2 * size_of::<usize>();
+            self.check_growth(bytes)?;
+            live.fetch_add(bytes, Ordering::Relaxed);
+            Some((live, bytes))
+        } else {
+            None
+        };
+        Ok(Arc::new(Fields { values, charge }))
     }
 
     fn tracked_heap(&self) -> usize {
@@ -592,7 +646,8 @@ impl Arena {
 pub struct TaskState {
     scopes: Vec<Arc<ScopeState>>,
     pos: usize,
-    marks: Vec<usize>,
+    marks: Vec<(usize, usize)>,
+    slab: lexical_arena::Slab,
 }
 
 fn frame_bytes(locals: usize) -> usize {
@@ -809,37 +864,15 @@ impl RuntimeCtx {
     }
 
     fn check_growth(&mut self, bytes: usize) -> Result<(), RuntimeTrap> {
-        let Some(limit) = self.arena.cap_limit else {
-            return Ok(());
-        };
-        let used = self.arena.pos + self.arena.tracked_heap();
-        if bytes > limit.saturating_sub(used) {
-            return Err(RuntimeTrap::ArenaOom(format!(
-                "isolate memory limit exceeded (used={used} bytes, requested={bytes} bytes, limit={limit} bytes)"
-            )));
-        }
-        self.arena.peak_pos = self.arena.peak_pos.max(used + bytes);
-        Ok(())
+        self.arena.check_growth(bytes)
     }
 
     fn charge_heap(&mut self, bytes: usize) -> Result<(), RuntimeTrap> {
-        if self.arena.cap_limit.is_some() {
-            self.check_growth(bytes)?;
-            self.arena.heap_bytes += bytes;
-        }
-        Ok(())
+        self.arena.charge_heap(bytes)
     }
 
     fn fields(&mut self, values: Vec<Val>) -> Result<Arc<Fields>, RuntimeTrap> {
-        let charge = if let Some(live) = self.arena.live_fields.clone() {
-            let bytes = size_of::<Fields>() + values.capacity() * size_of::<Val>() + 2 * size_of::<usize>();
-            self.check_growth(bytes)?;
-            live.fetch_add(bytes, Ordering::Relaxed);
-            Some((live, bytes))
-        } else {
-            None
-        };
-        Ok(Arc::new(Fields { values, charge }))
+        self.arena.fields(values)
     }
 
     fn reserve_string(&mut self, buf: &mut String, extra: usize) -> Result<(), RuntimeTrap> {
@@ -861,6 +894,7 @@ impl RuntimeCtx {
         std::mem::swap(&mut self.scopes, &mut task.scopes);
         std::mem::swap(&mut self.arena.pos, &mut task.pos);
         std::mem::swap(&mut self.arena.marks, &mut task.marks);
+        std::mem::swap(&mut self.arena.slab, &mut task.slab);
         self.arena.heap_bytes = used - self.arena.pos;
     }
 
@@ -1034,6 +1068,10 @@ pub enum Op {
     ListSum,
     Range(bool),
     BytesFromStr,
+    Simd(simd::SimdOp),
+    ArenaObject(Arc<lexical_arena::Layout>, Option<usize>),
+    ArenaList(Arc<lexical_arena::Layout>),
+    GetArenaField(Arc<lexical_arena::Layout>, usize),
     ArenaEnter,
     ArenaExit,
     ArenaBytes,
@@ -2036,6 +2074,7 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
 
     for f in &mir.funcs {
         let mut c = MirCompiler {
+            mir,
             func_index: &func_index,
             next_local: f.locals.len(),
             code: Vec::new(),
@@ -2071,6 +2110,7 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
     let mut tests = Vec::new();
     for t in &mir.tests {
         let mut c = MirCompiler {
+            mir,
             func_index: &func_index,
             next_local: t.locals.len(),
             code: Vec::new(),
@@ -2103,6 +2143,7 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
     let mut fuzzes = Vec::new();
     for fz in &mir.fuzzes {
         let mut c = MirCompiler {
+            mir,
             func_index: &func_index,
             next_local: fz.locals.len(),
             code: Vec::new(),
@@ -2165,6 +2206,7 @@ struct LoopPatch {
 }
 
 struct MirCompiler<'a> {
+    mir: &'a MirProgram,
     func_index: &'a HashMap<String, usize>,
     next_local: usize,
     code: Vec<Op>,
@@ -2630,7 +2672,13 @@ impl<'a> MirCompiler<'a> {
             }
             MirExprKind::FieldGet { base, field_idx, .. } => {
                 self.compile_expr(base);
-                self.code.push(Op::GetField(*field_idx));
+                if let Type::ArenaRef(ty) = &base.ty {
+                    let layout = lexical_arena::Layout::new(ty, self.mir);
+                    let (offset, field) = layout.into_field(*field_idx);
+                    self.code.push(Op::GetArenaField(Arc::new(field), offset));
+                } else {
+                    self.code.push(Op::GetField(*field_idx));
+                }
             }
             MirExprKind::Construct { fields, .. } => {
                 for f in fields {
@@ -2694,6 +2742,7 @@ impl<'a> MirCompiler<'a> {
                     self.code.push(Op::Load(*cap_slot));
                 }
                 let mut sub = MirCompiler {
+                    mir: self.mir,
                     func_index: self.func_index,
                     next_local: locals.len(),
                     code: Vec::new(),
@@ -2762,8 +2811,25 @@ impl<'a> MirCompiler<'a> {
                         return;
                     }
                 }
+                if name == "arena_object" {
+                    let layout = Arc::new(lexical_arena::Layout::new(&args[0].ty, self.mir));
+                    if let MirExprKind::Construct { fields, .. } = &args[0].kind {
+                        for field in fields {
+                            self.compile_expr(field);
+                        }
+                        self.code.push(Op::ArenaObject(layout, Some(fields.len())));
+                    } else {
+                        self.compile_expr(&args[0]);
+                        self.code.push(Op::ArenaObject(layout, None));
+                    }
+                    return;
+                }
                 for a in args {
                     self.compile_expr(a);
+                }
+                if let Some(op) = simd::SimdOp::lookup(name, &expr.ty) {
+                    self.code.push(Op::Simd(op));
+                    return;
                 }
                 if let Some(op) = ViewOp::lookup(name) {
                     self.code.push(Op::View(op));
@@ -2840,6 +2906,11 @@ impl<'a> MirCompiler<'a> {
                     "is_none" => self.code.push(Op::IsNone),
                     "range" => self.code.push(Op::Range(args.len() == 2)),
                     "bytes" => self.code.push(Op::BytesFromStr),
+                    "arena_list" => {
+                        let Type::List(ty) = &expr.ty else { unreachable!() };
+                        let layout = lexical_arena::Layout::new(ty, self.mir);
+                        self.code.push(Op::ArenaList(Arc::new(layout)));
+                    }
                     "arena_bytes" => self.code.push(Op::ArenaBytes),
                     "bytes_slice" => self.code.push(Op::Slice),
                     "find_byte" => self.code.push(Op::FindByte(args.len() == 3)),
@@ -3051,7 +3122,7 @@ fn val_eq(a: &Val, b: &Val, rt: &mut RuntimeCtx) -> Result<bool, RuntimeTrap> {
         rt.charge_fuel(1)?;
         if let (Val::View(a), Val::View(b)) = (&left, &right) {
             rt.charge_fuel(a.len().min(b.len()) as u64)?;
-            if !a.equal(b)? {
+            if !a.equal(b, &rt.arena)? {
                 return Ok(false);
             }
         } else if !compare_values(&left, &right, &mut pending) {
@@ -3768,9 +3839,17 @@ fn try_op(
             stack.push(Val::Struct(fields));
         }
         Op::GetField(idx) => {
-            let Val::Struct(fields) = pop(stack)? else { return Err(RuntimeTrap::error("expected struct")) };
-            let value = fields.values.get(*idx).ok_or_else(|| RuntimeTrap::error("invalid field access"))?;
-            stack.push(value.clone());
+            let value = match pop(stack)? {
+                Val::Struct(fields) => fields.values.get(*idx).cloned().ok_or_else(|| RuntimeTrap::error("invalid field access"))?,
+                _ => return Err(RuntimeTrap::error("expected struct")),
+            };
+            stack.push(value);
+        }
+        Op::GetArenaField(layout, offset) => {
+            let Val::ArenaRef(handle) = pop(stack)? else {
+                return Err(RuntimeTrap::error("expected arena reference"));
+            };
+            stack.push(rt.arena.read_field(handle, *offset, layout)?);
         }
         Op::SetField(idx) => {
             let Val::Struct(fields) = pop(stack)? else { return Err(RuntimeTrap::error("expected struct")) };
@@ -3877,6 +3956,23 @@ fn try_op(
             }
         }
         Op::View(op) => op.run(stack, rt)?,
+        Op::Simd(op) => op.run(stack, &mut rt.arena)?,
+        Op::ArenaObject(layout, Some(count)) => {
+            let start = stack.len().checked_sub(*count).ok_or_else(|| RuntimeTrap::error("missing operands"))?;
+            let value = rt.arena.object(layout, &stack[start..])?;
+            stack.truncate(start);
+            stack.push(value);
+        }
+        Op::ArenaObject(layout, None) => {
+            let Val::Struct(fields) = pop(stack)? else {
+                return Err(RuntimeTrap::error("expected struct"));
+            };
+            stack.push(rt.arena.object(layout, &fields.values)?);
+        }
+        Op::ArenaList(layout) => {
+            let cap = pop(stack)?.as_i64()?;
+            stack.push(rt.arena.new_list(cap, layout)?);
+        }
         Op::MakeArray(n) => {
             rt.charge_heap(n.saturating_mul(16))?;
             let start = stack.len().checked_sub(*n).ok_or_else(|| RuntimeTrap::error("missing operands"))?;
@@ -4082,8 +4178,11 @@ fn try_op(
         Op::ViewCheck => {
             let end = pop(stack)?.as_i64()?;
             let start = pop(stack)?.as_i64()?;
-            let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected list")) };
-            let len = items.lock().unwrap().len();
+            let len = match pop(stack)? {
+                Val::List(items) => items.lock().unwrap().len(),
+                Val::ArenaList(list) => list.len(&rt.arena),
+                _ => return Err(RuntimeTrap::error("expected list")),
+            };
             let len_i64 = len as i64;
             if start < 0 || start > len_i64 {
                 return Err(RuntimeTrap::invalid_access(start, len));
@@ -4104,11 +4203,14 @@ fn try_op(
                         None => return Err(RuntimeTrap::invalid_access(index, g.len())),
                     }
                 }
+                Val::ArenaList(list) => {
+                    stack.push(rt.arena.list_get(&list, index)?);
+                }
                 Val::Array(items) => {
                     let value = items.get(idx).ok_or_else(|| RuntimeTrap::invalid_access(index, items.len()))?;
                     stack.push(value.clone());
                 }
-                Val::View(view) => stack.push(Val::U8(view.get(index)?)),
+                Val::View(view) => stack.push(Val::U8(view.get(index, &rt.arena)?)),
                 Val::Bytes(data, range) => {
                     match data[range.clone()].get(idx) {
                         Some(&v) => stack.push(Val::Int(i64::from(v))),
@@ -4131,6 +4233,10 @@ fn try_op(
                     }
                     slots[idx] = val;
                 }
+                Val::ArenaList(list) => {
+                    let index = Arena::list_index(list, &rt.arena, index)?;
+                    list.write(&mut rt.arena, index, &val);
+                }
                 Val::Array(items) if matches!(op, Op::IndexReplace) => {
                     if idx >= items.len() {
                         return Err(RuntimeTrap::invalid_access(index, items.len()));
@@ -4149,19 +4255,8 @@ fn try_op(
         Op::ListSlice => {
             let end = pop(stack)?.as_i64()?;
             let start = pop(stack)?.as_i64()?;
-            let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected list")) };
-            let g = items.lock().unwrap();
-            let len = g.len() as i64;
-            if start < 0 || start > len {
-                return Err(RuntimeTrap::invalid_access(start, g.len()));
-            }
-            if end < start || end > len {
-                return Err(RuntimeTrap::invalid_access(end, g.len()));
-            }
-            let sliced = g[start as usize..end as usize].to_vec();
-            rt.charge_heap(sliced.len().saturating_mul(8))?;
-            rt.charge_fuel(sliced.len() as u64)?;
-            stack.push(Val::List(Arc::new(Mutex::new(sliced))));
+            let value = rt.list_slice(pop(stack)?, start, end)?;
+            stack.push(value);
         }
         Op::ArenaSlice(elem_bytes) => {
             let init = pop(stack)?;
@@ -4304,6 +4399,7 @@ fn try_op(
         Op::Len => {
             let n = match pop(stack)? {
                 Val::List(items) | Val::Table(items) => items.lock().unwrap().len() as i64,
+                Val::ArenaList(list) => list.len(&rt.arena) as i64,
                 Val::Map(map) => map.lock().unwrap().entries.len() as i64,
                 Val::Set(set) => set.lock().unwrap().len() as i64,
                 Val::Bytes(_, range) => range.len() as i64,
@@ -4315,44 +4411,57 @@ fn try_op(
         }
         Op::ListPush => {
             let val = pop(stack)?;
-            let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected list")) };
-            rt.charge_heap(16)?;
-            items.lock().unwrap().push(val);
+            match pop(stack)? {
+                Val::List(items) => {
+                    rt.charge_heap(16)?;
+                    items.lock().unwrap().push(val);
+                }
+                Val::ArenaList(list) => rt.arena.list_push(&list, &val)?,
+                _ => return Err(RuntimeTrap::error("expected list")),
+            }
             stack.push(Val::Void);
         }
         Op::ListPop => {
-            let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected list")) };
-            let popped = items.lock().unwrap().pop();
+            let popped = match pop(stack)? {
+                Val::List(items) => items.lock().unwrap().pop(),
+                Val::ArenaList(list) => rt.arena.list_pop(&list)?,
+                _ => return Err(RuntimeTrap::error("expected list")),
+            };
             stack.push(match popped {
                 Some(v) => Val::Some(Box::new(v)),
                 None => Val::None,
             });
         }
         Op::ListCopy => {
-            let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected list")) };
-            let cloned = items.lock().unwrap().clone();
+            let cloned = rt.list_snapshot(pop(stack)?)?;
             rt.charge_heap(cloned.len().saturating_mul(16))?;
             rt.charge_fuel(cloned.len() as u64)?;
             stack.push(Val::List(Arc::new(Mutex::new(cloned))));
         }
         Op::ListExtend => {
-            let Val::List(other) = pop(stack)? else { return Err(RuntimeTrap::error("expected list")) };
-            let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected list")) };
-            if Arc::ptr_eq(&items, &other) {
-                let mut g = items.lock().unwrap();
-                let n = g.len();
-                rt.charge_heap(n.saturating_mul(16))?;
-                rt.charge_fuel(n as u64)?;
-                g.reserve(n);
-                for i in 0..n {
-                    let v = g[i].clone();
-                    g.push(v);
-                }
-            } else {
-                let snap: Vec<Val> = other.lock().unwrap().clone();
-                rt.charge_heap(snap.len().saturating_mul(16))?;
-                rt.charge_fuel(snap.len() as u64)?;
-                items.lock().unwrap().extend(snap);
+            let other = pop(stack)?;
+            match pop(stack)? {
+                Val::ArenaList(list) => rt.extend_arena_list(&list, other)?,
+                Val::List(items) => match other {
+                    Val::List(other) if Arc::ptr_eq(&items, &other) => {
+                        let mut values = items.lock().unwrap();
+                        let n = values.len();
+                        rt.charge_heap(n.saturating_mul(16))?;
+                        rt.charge_fuel(n as u64)?;
+                        values.reserve(n);
+                        for i in 0..n {
+                            let value = values[i].clone();
+                            values.push(value);
+                        }
+                    }
+                    other => {
+                        let snapshot = rt.list_snapshot(other)?;
+                        rt.charge_heap(snapshot.len().saturating_mul(16))?;
+                        rt.charge_fuel(snapshot.len() as u64)?;
+                        items.lock().unwrap().extend(snapshot);
+                    }
+                },
+                _ => return Err(RuntimeTrap::error("expected list")),
             }
             stack.push(Val::Void);
         }

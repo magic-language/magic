@@ -1,12 +1,13 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
 
-use super::{RuntimeCtx, RuntimeTrap, Val, pop};
+use super::{Arena, RuntimeCtx, RuntimeTrap, Val, lexical_arena::ArenaList, pop};
 
 #[derive(Debug, Clone)]
 enum Owner {
     Bytes(Weak<Mutex<Vec<Val>>>),
     Text(Weak<str>),
+    ArenaBytes(ArenaList),
 }
 
 #[derive(Debug, Clone)]
@@ -20,13 +21,16 @@ impl View {
         Self { owner: Owner::Bytes(Arc::downgrade(owner)), span: 0..owner.lock().unwrap().len() }
     }
 
-    fn with_span<T>(&self, f: impl FnOnce(Span<'_>) -> T) -> Result<T, RuntimeTrap> {
+    pub(super) fn with_span<T>(&self, arena: &Arena, f: impl FnOnce(Span<'_>) -> T) -> Result<T, RuntimeTrap> {
         let expired = || RuntimeTrap::error("view owner is no longer live");
         match &self.owner {
             Owner::Bytes(owner) => {
                 let owner = owner.upgrade().ok_or_else(expired)?;
                 let bytes = owner.lock().unwrap();
                 Ok(f(Span::List(bytes.get(self.span.clone()).ok_or_else(expired)?)))
+            }
+            Owner::ArenaBytes(owner) => {
+                Ok(f(Span::Bytes(owner.byte_span(arena, self.span.clone()).ok_or_else(expired)?)))
             }
             Owner::Text(owner) => {
                 let owner = owner.upgrade().ok_or_else(expired)?;
@@ -43,16 +47,16 @@ impl View {
         self.span.len()
     }
 
-    pub(super) fn get(&self, index: i64) -> Result<u8, RuntimeTrap> {
-        self.with_span(|span| span.get(index as usize))?
+    pub(super) fn get(&self, index: i64, arena: &Arena) -> Result<u8, RuntimeTrap> {
+        self.with_span(arena, |span| span.get(index as usize))?
             .ok_or_else(|| RuntimeTrap::invalid_access(index, self.len()))
     }
 
-    pub(super) fn equal(&self, other: &Self) -> Result<bool, RuntimeTrap> {
-        Ok(self.len() == other.len() && self.matches(other, 0)?)
+    pub(super) fn equal(&self, other: &Self, arena: &Arena) -> Result<bool, RuntimeTrap> {
+        Ok(self.len() == other.len() && self.matches(other, 0, arena)?)
     }
 
-    fn matches(&self, other: &Self, at: usize) -> Result<bool, RuntimeTrap> {
+    fn matches(&self, other: &Self, at: usize, arena: &Arena) -> Result<bool, RuntimeTrap> {
         if let (Owner::Bytes(x), Owner::Bytes(y)) = (&self.owner, &other.owner)
             && Weak::ptr_eq(x, y)
         {
@@ -65,12 +69,12 @@ impl View {
             };
             return Ok(Span::List(left).starts_with(Span::List(right)));
         }
-        self.with_span(|left| other.with_span(|right| left.matches(right, at)))?
+        self.with_span(arena, |left| other.with_span(arena, |right| left.matches(right, at)))?
     }
 }
 
 #[derive(Clone, Copy)]
-enum Span<'a> {
+pub(super) enum Span<'a> {
     Bytes(&'a [u8]),
     List(&'a [Val]),
 }
@@ -83,7 +87,7 @@ impl Span<'_> {
         }
     }
 
-    fn get(self, at: usize) -> Option<u8> {
+    pub(super) fn get(self, at: usize) -> Option<u8> {
         match self {
             Self::Bytes(bytes) => bytes.get(at).copied(),
             Self::List(bytes) => match bytes.get(at) {
@@ -203,8 +207,15 @@ impl ViewOp {
         let some = |v| Val::Some(Box::new(v));
         let result = match self {
             Self::BorrowBytes => {
-                let Val::List(owner) = pop(stack)? else { return Err(RuntimeTrap::error("expected byte list")) };
-                Val::View(View::bytes(&owner))
+                let view = match pop(stack)? {
+                    Val::List(owner) => View::bytes(&owner),
+                    Val::ArenaList(owner) => {
+                        let span = 0..owner.len(&rt.arena);
+                        View { owner: Owner::ArenaBytes(owner), span }
+                    }
+                    _ => return Err(RuntimeTrap::error("expected byte list")),
+                };
+                Val::View(view)
             }
             Self::BorrowText => {
                 let Val::Str(owner) = pop(stack)? else { return Err(RuntimeTrap::error("expected text")) };
@@ -220,7 +231,7 @@ impl ViewOp {
                     return Err(RuntimeTrap::error("view slice out of bounds"));
                 }
                 let (lo, hi) = (lo as usize, hi as usize);
-                if text && !view.with_span(|span| span.boundary(lo) && span.boundary(hi))? {
+                if text && !view.with_span(&rt.arena, |span| span.boundary(lo) && span.boundary(hi))? {
                     return Err(RuntimeTrap::error("view slice must start and end at a UTF-8 boundary"));
                 }
                 Val::View(view.subview(lo, hi))
@@ -229,7 +240,7 @@ impl ViewOp {
                 let other = pop_view(stack)?;
                 let view = pop_view(stack)?;
                 let matched = if let Some(left) = view.len().checked_sub(other.len()) {
-                    view.matches(&other, if matches!(self, Self::EndsWith) { left } else { 0 })?
+                    view.matches(&other, if matches!(self, Self::EndsWith) { left } else { 0 }, &rt.arena)?
                 } else {
                     false
                 };
@@ -240,7 +251,7 @@ impl ViewOp {
                 let byte = pop(stack)?.as_i64()? as u8;
                 let view = pop_view(stack)?;
                 rt.charge_fuel(view.len().saturating_sub(start) as u64)?;
-                let found = view.with_span(|s| s.find(byte, start))?;
+                let found = view.with_span(&rt.arena, |s| s.find(byte, start))?;
                 Val::Int(found.map_or(-1, |i| i as i64))
             }
             Self::Split(text) => {
@@ -250,7 +261,7 @@ impl ViewOp {
                     Val::None
                 } else {
                     rt.charge_fuel(view.len() as u64)?;
-                    match view.with_span(|s| s.find(byte, 0))? {
+                    match view.with_span(&rt.arena, |s| s.find(byte, 0))? {
                         Some(at) => some(Val::Struct(rt.fields(vec![
                             Val::View(view.subview(0, at)), Val::View(view.subview(at + 1, view.len())),
                         ])?)),
@@ -261,23 +272,23 @@ impl ViewOp {
             Self::Parse => {
                 let view = pop_view(stack)?;
                 rt.charge_fuel(view.len() as u64)?;
-                view.with_span(|span| span.parse_i64())?.map_or(Val::None, |i| some(Val::Int(i)))
+                view.with_span(&rt.arena, |span| span.parse_i64())?.map_or(Val::None, |i| some(Val::Int(i)))
             }
             Self::Utf8 => {
                 let view = pop_view(stack)?;
                 rt.charge_fuel(view.len() as u64)?;
-                if view.with_span(|span| span.utf8())? { some(Val::View(view)) } else { Val::None }
+                if view.with_span(&rt.arena, |span| span.utf8())? { some(Val::View(view)) } else { Val::None }
             }
             Self::Owned(text) => {
                 let view = pop_view(stack)?;
                 if text {
                     rt.charge_heap(view.len())?;
-                    let bytes: Vec<_> = view.with_span(|s| (0..s.len()).map(|i| s.at(i)).collect())?;
+                    let bytes: Vec<_> = view.with_span(&rt.arena, |s| (0..s.len()).map(|i| s.at(i)).collect())?;
                     let string = String::from_utf8(bytes).map_err(|_| RuntimeTrap::error("invalid UTF-8 view"))?;
                     Val::Str(string.into())
                 } else {
                     rt.charge_heap(view.len().saturating_mul(16))?;
-                    let bytes = view.with_span(|s| (0..s.len()).map(|i| Val::U8(s.at(i))).collect())?;
+                    let bytes = view.with_span(&rt.arena, |s| (0..s.len()).map(|i| Val::U8(s.at(i))).collect())?;
                     Val::List(Arc::new(Mutex::new(bytes)))
                 }
             }
