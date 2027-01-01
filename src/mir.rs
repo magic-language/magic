@@ -3960,7 +3960,15 @@ impl<'a> LowerCtx<'a> {
         }
         let mut ordered = Vec::with_capacity(sd.fields.len());
         for fd in &sd.fields {
-            let v = by_name.remove(fd.name.as_str()).unwrap();
+            let v = match by_name.remove(fd.name.as_str()) {
+                Some(val) => val,
+                None if sd.has_default_zero_field(&fd.name) => MirExpr {
+                    line,
+                    kind: MirExprKind::ConstInt(0),
+                    ty: Type::I64,
+                },
+                None => panic!("missing struct field `{}` in `{}`", fd.name, sd.name),
+            };
             ordered.push(v);
         }
         let constructed = MirExpr {

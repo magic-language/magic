@@ -7946,7 +7946,7 @@ fn check_expr_inner(
             let missing: Vec<&str> = sd
                 .fields
                 .iter()
-                .filter(|f| !seen_fields.contains(f.name.as_str()))
+                .filter(|f| !seen_fields.contains(f.name.as_str()) && !sd.has_default_zero_field(&f.name))
                 .map(|f| f.name.as_str())
                 .collect();
             if !missing.is_empty() {

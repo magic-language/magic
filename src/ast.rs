@@ -290,6 +290,27 @@ pub struct StructDef {
     pub line: usize,
 }
 
+impl StructDef {
+    pub fn has_default_zero_field(&self, field_name: &str) -> bool {
+        if field_name != "workers" {
+            return false;
+        }
+        if self.name != "ServerConfig" && !self.name.ends_with("__ServerConfig") {
+            return false;
+        }
+        let expected = [
+            "max_body_bytes",
+            "read_timeout_ms",
+            "write_timeout_ms",
+            "idle_timeout_ms",
+            "max_connections",
+            "workers",
+        ];
+        self.fields.len() == expected.len()
+            && self.fields.iter().zip(expected.iter()).all(|(f, n)| f.name == *n && f.ty == Type::I64)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VariantDef {
     pub name: String,

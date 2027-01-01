@@ -1252,7 +1252,7 @@ fn http_read_available(mut stream: &TcpStream, buf: &mut [u8], reads: &mut u8) -
     }
 }
 
-fn parse_request_head(stream: &TcpStream, raw: &[u8], header_end: usize, max_body: usize) -> Result<HttpRequestHead, &'static str> {
+fn parse_request_head(stream: &TcpStream, raw: &[u8], header_end: usize, max_body: usize, defer_continue: bool) -> Result<HttpRequestHead, &'static str> {
     if header_end + 4 > MAX_HEADER_BYTES {
         send_http_parse_error(stream, "431 Request Header Fields Too Large");
         return Err("request headers too large");
@@ -1406,7 +1406,14 @@ fn parse_request_head(stream: &TcpStream, raw: &[u8], header_end: usize, max_bod
 
     let body_start = header_end + 4;
     let body_already = raw.len() > body_start;
-    let deferred = expects_100 && version == "HTTP/1.1" && !body_already && (has_te || content_len > 0);
+    let wants_100 = expects_100 && version == "HTTP/1.1" && !body_already && (has_te || content_len > 0);
+    let deferred = wants_100 && defer_continue;
+    if wants_100 && !defer_continue {
+        let mut s = stream;
+        if s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+            return Err("write failed");
+        }
+    }
 
     let http11 = version == "HTTP/1.1";
     let keep_alive = !wants_close && (http11 || wants_keep_alive);
@@ -1414,7 +1421,7 @@ fn parse_request_head(stream: &TcpStream, raw: &[u8], header_end: usize, max_bod
     Ok(HttpRequestHead { method, path, query, headers, keep_alive, http11, deferred, body })
 }
 
-fn parse_http_conn(srv_id: i64, mut socket: HttpSocket, ignore_empty_eof: bool) -> Result<HttpRequestProgress, &'static str> {
+fn parse_http_conn(srv_id: i64, mut socket: HttpSocket, ignore_empty_eof: bool, defer_continue: bool) -> Result<HttpRequestProgress, &'static str> {
     let stream = &socket.transport.stream;
     let config = socket.transport.config;
     let mut tmp = [0u8; 4096];
@@ -1452,7 +1459,7 @@ fn parse_http_conn(srv_id: i64, mut socket: HttpSocket, ignore_empty_eof: bool) 
                 Err(_) => return Err("read failed"),
             }
         };
-        socket.parsing = Some(parse_request_head(stream, &socket.pending, header_end, config.body)?);
+        socket.parsing = Some(parse_request_head(stream, &socket.pending, header_end, config.body, defer_continue)?);
         socket.pending.drain(..header_end + 4);
     }
     let head = socket.parsing.as_mut().unwrap();
@@ -1573,7 +1580,8 @@ fn http_accept_next(srv: i64, timeout: Option<Duration>, skip_bad: bool) -> Resu
     let listener = tables().lock().unwrap().listeners.get(&srv).cloned().ok_or("invalid server handle")?;
     let start = Instant::now();
     while let Some((socket, reused)) = listener.next_socket(timeout, start)? {
-        match parse_http_conn(srv, socket, reused || skip_bad || timeout.is_some()) {
+        let defer_continue = listener.idle.lock().unwrap().limit == 0;
+        match parse_http_conn(srv, socket, reused || skip_bad || timeout.is_some(), defer_continue) {
             Ok(HttpRequestProgress::Ready(id)) => return Ok(Some(id)),
             Ok(HttpRequestProgress::Waiting(socket)) => {
                 listener.park(socket, HttpSocketPhase::Parsing { reused }, false);
@@ -4014,7 +4022,7 @@ mod http_framing_tests {
             let mut rt = RuntimeCtx::new_host();
             for _ in 0..5 {
                 let (stream, _) = listener.accept().unwrap();
-                if let Ok(HttpRequestProgress::Ready(id)) = parse_http_conn(0, HttpSocket::new(stream), false) {
+                if let Ok(HttpRequestProgress::Ready(id)) = parse_http_conn(0, HttpSocket::new(stream), false, true) {
                     let path = match http_req_path(id, &rt) {
                         Val::Str(s) => s.to_string(),
                         _ => String::new(),

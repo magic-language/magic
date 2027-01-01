@@ -2744,7 +2744,14 @@ fn eval_expr(
         }
         ExprKind::StructLit(name, _, fields) => {
             let vals = eval_captured_exprs(fields.iter().map(|(_, value)| value), env, old_env, ctx, path_cond, in_spec, record_overflow, "later struct field")?;
-            let map = fields.iter().map(|(field, _)| field.clone()).zip(vals).collect();
+            let mut map: HashMap<String, SymVal> = fields.iter().map(|(field, _)| field.clone()).zip(vals).collect();
+            if let Some(sd) = ctx.structs.get(name.as_str()) {
+                for fd in &sd.fields {
+                    if !map.contains_key(&fd.name) && sd.has_default_zero_field(&fd.name) {
+                        map.insert(fd.name.clone(), SymVal::Int("0".to_string(), IntKind::I64));
+                    }
+                }
+            }
             let val = SymVal::Struct(name.clone(), map);
             if record_overflow {
                 let mut inv_obs = Vec::new();

@@ -1592,8 +1592,15 @@ static const char *mg_http_parse_headers(mg_http_conn *conn, bool ignore_empty_e
     conn->http11 = vstart[7] == '1';
     conn->keep_alive = !wants_close && (conn->http11 || wants_keep_alive);
     if (expects_100 && conn->http11 && have == 0u && (has_te || content_len > 0u)) {
-        conn->deferred = true;
-        conn->deferred_continue = true;
+        if (conn->server && __atomic_load_n(&conn->server->dispatch_limit, __ATOMIC_ACQUIRE) > 0) {
+            const char reply[] = "HTTP/1.1 100 Continue\r\n\r\n";
+            ssize_t n;
+            do { n = send(cfd, reply, sizeof(reply) - 1u, 0); } while (n < 0 && errno == EINTR);
+            if (n != (ssize_t)(sizeof(reply) - 1u)) return "write failed";
+        } else {
+            conn->deferred = true;
+            conn->deferred_continue = true;
+        }
     }
     if (has_te) {
         conn->raw = (char *)malloc(body_offset);
