@@ -2589,6 +2589,22 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             ExprKind::Binary(op, l, r) => {
+                if ty.is_simd() && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+                    let ml = self.lower_expr(l);
+                    let mark = self.pending_pre.len();
+                    let mr = self.lower_expr(r);
+                    let ml = self.guard_head_for(ml, mark, &mr);
+                    let name = match op {
+                        BinOp::Add => "simd_add",
+                        BinOp::Sub => "simd_sub",
+                        _ => "simd_mul",
+                    };
+                    return MirExpr {
+                        line: expr.line,
+                        kind: MirExprKind::Intrinsic { name: name.into(), args: vec![ml, mr] },
+                        ty,
+                    };
+                }
                 if matches!(op, BinOp::And | BinOp::Or | BinOp::Implies) {
                     let ml = self.lower_expr(l);
                     let saved_pre = std::mem::take(&mut self.pending_pre);
@@ -3130,9 +3146,83 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                 }
+                if let Some(_kind) = match &base.kind {
+                    ExprKind::Var(n) => SimdKind::from_name(n),
+                    ExprKind::TypeRef(n, _) => SimdKind::from_name(n),
+                    _ => None,
+                } && !matches!(&base.kind, ExprKind::Var(n) if self.env.contains_key(n))
+                {
+                    match method.as_str() {
+                        "splat" => {
+                            let v = self.lower_expr(&args[0].expr);
+                            return MirExpr { line: expr.line, kind: MirExprKind::Intrinsic { name: "simd_splat".into(), args: vec![v] }, ty };
+                        }
+                        "load" => {
+                            let (name, mut margs) = if let ExprKind::MethodCall(owner, wm, va) = &args[0].expr.kind
+                                && (wm == "view" || wm == "slice")
+                                && va.len() == 2
+                            {
+                                let b = self.lower_expr(owner);
+                                let l = self.lower_expr(&va[0].expr);
+                                let h = self.lower_expr(&va[1].expr);
+                                ("simd_load_window", vec![b, l, h])
+                            } else {
+                                let b = self.lower_expr(&args[0].expr);
+                                ("simd_load", vec![b])
+                            };
+                            let offset = self.lower_expr(&args[1].expr);
+                            margs.push(offset);
+                            return MirExpr { line: expr.line, kind: MirExprKind::Intrinsic { name: name.into(), args: margs }, ty };
+                        }
+                        _ => {}
+                    }
+                }
                 let mb = self.lower_expr(base);
                 let bty = mb.ty.clone();
                 match (&bty, method.as_str()) {
+                    (Type::Simd(_), "store") => {
+                        let mark = self.pending_pre.len();
+                        let (name, mut margs) = if let ExprKind::MethodCall(owner, wm, va) = &args[0].expr.kind
+                            && (wm == "view" || wm == "slice")
+                            && va.len() == 2
+                        {
+                            let b = self.lower_expr(owner);
+                            let l = self.lower_expr(&va[0].expr);
+                            let h = self.lower_expr(&va[1].expr);
+                            ("simd_store_window", vec![b, l, h])
+                        } else {
+                            let b = self.lower_expr(&args[0].expr);
+                            ("simd_store", vec![b])
+                        };
+                        let v = self.guard_head(mb, mark);
+                        let mut all = vec![v];
+                        all.append(&mut margs);
+                        let offset = self.lower_expr(&args[1].expr);
+                        all.push(offset);
+                        MirExpr { line: expr.line, kind: MirExprKind::Intrinsic { name: name.into(), args: all }, ty: Type::Void }
+                    }
+                    (Type::Simd(_), "extract") => {
+                        let (v, av) = self.seq_after(mb, &[&args[0].expr]);
+                        MirExpr { line: expr.line, kind: MirExprKind::Intrinsic { name: "simd_extract".into(), args: vec![v, av[0].clone()] }, ty }
+                    }
+                    (Type::Simd(_), "min" | "max" | "eq" | "lt") => {
+                        let (v, av) = self.seq_after(mb, &[&args[0].expr]);
+                        let name = match method.as_str() {
+                            "min" => "simd_min",
+                            "max" => "simd_max",
+                            "eq" => "simd_eq",
+                            _ => "simd_lt",
+                        };
+                        MirExpr { line: expr.line, kind: MirExprKind::Intrinsic { name: name.into(), args: vec![v, av[0].clone()] }, ty }
+                    }
+                    (Type::Mask(_), "movemask" | "any" | "all") => {
+                        let name = match method.as_str() {
+                            "movemask" => "simd_movemask",
+                            "any" => "simd_any",
+                            _ => "simd_all",
+                        };
+                        MirExpr { line: expr.line, kind: MirExprKind::Intrinsic { name: name.into(), args: vec![mb] }, ty }
+                    }
                     (Type::Pool(_), "insert") => {
                         let (mb, av) = self.seq_after(mb, &[&args[0].expr]);
                         let mut v = av[0].clone();

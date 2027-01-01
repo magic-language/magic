@@ -98,6 +98,9 @@ pub fn diagnostic_hint(code: &str, message: &str) -> Option<String> {
         "view_loop_only" => {
             Some("use `.view(start, end)` directly as the iterable in `for x in xs.view(start, end)`, or use `xs[start..end]` for a copied slice".into())
         }
+        "simd_type" => {
+            Some("use a matching vector shape and lane type such as `u8x16`, `i64x4`, `f32x4`, or `f64x2`, and keep masks, vectors, and scalars distinct".into())
+        }
         "cannot_mutate_viewed" => {
             Some("move the write after the view's block, or write to an independent owned copy".into())
         }
@@ -651,6 +654,161 @@ fn is_mutable_place(e: &Expr, env: &HashMap<String, VarState>) -> bool {
         ExprKind::Var(n) => env.get(n).is_some_and(|st| st.mutable),
         ExprKind::Field(b, _) | ExprKind::Index(b, _) => is_mutable_place(b, env),
         _ => false,
+    }
+}
+
+fn simd_view_window(e: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
+    if let ExprKind::MethodCall(owner, method, vargs) = &e.kind
+        && method == "view"
+        && vargs.len() == 2
+    {
+        Some((owner, &vargs[0].expr, &vargs[1].expr))
+    } else {
+        None
+    }
+}
+
+fn simd_bytes_subview(e: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
+    if let ExprKind::MethodCall(owner, method, vargs) = &e.kind
+        && method == "slice"
+        && vargs.len() == 2
+        && matches!(owner.kind, ExprKind::Call(..))
+    {
+        Some((owner, &vargs[0].expr, &vargs[1].expr))
+    } else {
+        None
+    }
+}
+
+fn check_simd_load_src(
+    src: &Expr,
+    kind: SimdKind,
+    env: &mut HashMap<String, VarState>,
+    ctx: &CheckCtx,
+    diags: &mut Vec<Diagnostic>,
+    info: &mut CheckInfo,
+) {
+    if let Some((owner, lo, hi)) = simd_view_window(src) {
+        let (oty, _) = check_expr(owner, None, env, ctx, diags, info);
+        if !matches!(&oty, Type::List(e) if **e == kind.lane()) && oty != Type::Unknown {
+            err(diags, "simd_type", src.line, ctx.func, format!("simd load window must be a `[{}]` window, got {}", kind.lane().display(), oty.display()));
+        }
+        for a in [lo, hi] {
+            let (at, _) = check_expr(a, Some(&Type::I64), env, ctx, diags, info);
+            if !at.matches(&Type::I64) {
+                err(diags, "simd_type", a.line, ctx.func, format!("simd load window bound must be i64, got {}", at.display()));
+            }
+        }
+        return;
+    }
+    if let Some((owner, lo, hi)) = simd_bytes_subview(src) {
+        let (oty, _) = check_expr(owner, None, env, ctx, diags, info);
+        if oty != Type::BytesView && oty != Type::Unknown {
+            err(diags, "simd_type", src.line, ctx.func, format!("simd load subview must come from a `BytesView`, got {}", oty.display()));
+        }
+        for a in [lo, hi] {
+            let (at, _) = check_expr(a, Some(&Type::I64), env, ctx, diags, info);
+            if !at.matches(&Type::I64) {
+                err(diags, "simd_type", a.line, ctx.func, format!("simd load subview bound must be i64, got {}", at.display()));
+            }
+        }
+        if kind != SimdKind::U8x16 {
+            err(diags, "simd_type", src.line, ctx.func, format!("only `u8x16` accepts a `BytesView` load source, got {}", kind.name()));
+        }
+        return;
+    }
+    let (sty, _) = check_expr(src, None, env, ctx, diags, info);
+    match &sty {
+        Type::List(e) if **e == kind.lane() => {}
+        Type::Unknown => {}
+        Type::BytesView if kind == SimdKind::U8x16 => {}
+        other => err(diags, "simd_type", src.line, ctx.func, format!("simd load source must be `[{}]`, got {}", kind.lane().display(), other.display())),
+    }
+}
+
+fn check_simd_store_target(
+    arg: &CallArg,
+    lane: &Type,
+    env: &mut HashMap<String, VarState>,
+    ctx: &CheckCtx,
+    diags: &mut Vec<Diagnostic>,
+    info: &mut CheckInfo,
+) {
+    if !arg.is_mut {
+        err(diags, "simd_type", arg.expr.line, ctx.func, "simd store destination must be marked `mut`");
+    }
+    if let Some((owner, lo, hi)) = simd_view_window(&arg.expr) {
+        let (oty, _) = check_expr(owner, None, env, ctx, diags, info);
+        if !matches!(&oty, Type::List(e) if **e == *lane) && oty != Type::Unknown {
+            err(diags, "simd_type", arg.expr.line, ctx.func, format!("simd store window must be a `[{}]` window, got {}", lane.display(), oty.display()));
+        } else if readonly_place(owner, env) {
+            err(diags, "readonly_mutation", arg.expr.line, ctx.func, "cannot store through a readonly window");
+        } else if !ctx.in_spec && !is_mutable_place(owner, env) {
+            err(diags, "cannot_mutate_borrow", arg.expr.line, ctx.func, "simd store window requires a mutable owner");
+        }
+        for a in [lo, hi] {
+            let (at, _) = check_expr(a, Some(&Type::I64), env, ctx, diags, info);
+            if !at.matches(&Type::I64) {
+                err(diags, "simd_type", a.line, ctx.func, format!("simd store window bound must be i64, got {}", at.display()));
+            }
+        }
+        return;
+    }
+    let (dty, _) = check_expr(&arg.expr, None, env, ctx, diags, info);
+    match &dty {
+        Type::List(e) if **e == *lane => {
+            if readonly_place(&arg.expr, env) {
+                err(diags, "readonly_mutation", arg.expr.line, ctx.func, "cannot store into a readonly slice");
+            } else if !ctx.in_spec && !is_mutable_place(&arg.expr, env) {
+                err(diags, "cannot_mutate_borrow", arg.expr.line, ctx.func, "simd store destination must be mutable");
+            }
+        }
+        Type::Unknown => {}
+        Type::BytesView => err(diags, "simd_type", arg.expr.line, ctx.func, "cannot store into a `BytesView`; byte views are read-only"),
+        other => err(diags, "simd_type", arg.expr.line, ctx.func, format!("simd store destination must be `[{}]`, got {}", lane.display(), other.display())),
+    }
+}
+
+fn check_simd_static(
+    expr: &Expr,
+    kind: SimdKind,
+    method: &str,
+    args: &[CallArg],
+    env: &mut HashMap<String, VarState>,
+    ctx: &CheckCtx,
+    diags: &mut Vec<Diagnostic>,
+    info: &mut CheckInfo,
+) -> (Type, usize) {
+    let vt = Type::Simd(kind);
+    match method {
+        "splat" => {
+            if args.len() != 1 {
+                err(diags, "arity_mismatch", expr.line, ctx.func, format!("`{}.splat(x)` takes 1 argument", kind.name()));
+                return (vt, 0);
+            }
+            let lane = kind.lane();
+            let (aty, _) = check_expr(&args[0].expr, Some(&lane), env, ctx, diags, info);
+            if aty != Type::Unknown && !lane.matches(&aty) {
+                err(diags, "simd_type", args[0].expr.line, ctx.func, format!("`{}.splat` expects lane {}, got {}", kind.name(), lane.display(), aty.display()));
+            }
+            (vt, 0)
+        }
+        "load" => {
+            if args.len() != 2 {
+                err(diags, "arity_mismatch", expr.line, ctx.func, format!("`{}.load(src, offset)` takes 2 arguments", kind.name()));
+                return (vt, 0);
+            }
+            check_simd_load_src(&args[0].expr, kind, env, ctx, diags, info);
+            let (ot, _) = check_expr(&args[1].expr, Some(&Type::I64), env, ctx, diags, info);
+            if !ot.matches(&Type::I64) {
+                err(diags, "simd_type", args[1].expr.line, ctx.func, format!("simd load offset must be i64, got {}", ot.display()));
+            }
+            (vt, 0)
+        }
+        _ => {
+            err(diags, "simd_type", expr.line, ctx.func, format!("{} has no associated function `{method}`", kind.name()));
+            (Type::Error, 0)
+        }
     }
 }
 
@@ -3170,9 +3328,14 @@ fn check_block_inner(
                 let (ty, region) = check_expr(expr, resolved_ann.as_ref(), env, ctx, diags, info);
                 let final_ty = if let Some(ann) = &resolved_ann {
                     if !ann.matches(&ty) {
+                        let code = if ann.is_simd() || ann.is_mask() || ty.is_simd() || ty.is_mask() {
+                            "simd_type"
+                        } else {
+                            "type_mismatch"
+                        };
                         err(
                             diags,
-                            "type_mismatch",
+                            code,
                             stmt.line,
                             ctx.func,
                             format!("cannot initialize `{name}: {}` with {}", ann.display(), ty.display()),
@@ -6356,6 +6519,12 @@ fn check_expr_inner(
             {
                 return systems::check_operation(effect, method, args, expr, env, ctx, diags, info);
             }
+            if let ExprKind::Var(sname) = &base.kind
+                && !env.contains_key(sname)
+                && let Some(kind) = SimdKind::from_name(sname)
+            {
+                return check_simd_static(expr, kind, method, args, env, ctx, diags, info);
+            }
             if let ExprKind::TypeRef(tname, targs) = &base.kind {
                 if tname == "Mutex" && method == "new" {
                     check_impure_spec_op("Mutex.new()", expr.line, ctx, diags);
@@ -7651,6 +7820,61 @@ fn check_expr_inner(
                     }
                     (Type::U64, 0)
                 }
+                (Type::Simd(kind), "store") => {
+                    if args.len() != 2 {
+                        err(diags, "arity_mismatch", expr.line, ctx.func, "`.store(mut dst, offset)` takes 2 arguments");
+                        return (Type::Void, 0);
+                    }
+                    check_simd_store_target(&args[0], &kind.lane(), env, ctx, diags, info);
+                    let (ot, _) = check_expr(&args[1].expr, Some(&Type::I64), env, ctx, diags, info);
+                    if !ot.matches(&Type::I64) {
+                        err(diags, "simd_type", args[1].expr.line, ctx.func, format!("simd store offset must be i64, got {}", ot.display()));
+                    }
+                    (Type::Void, 0)
+                }
+                (Type::Simd(kind), "extract") => {
+                    if args.len() != 1 {
+                        err(diags, "arity_mismatch", expr.line, ctx.func, "`.extract(i)` takes 1 argument");
+                        return (kind.lane(), 0);
+                    }
+                    let (it, _) = check_expr(&args[0].expr, Some(&Type::I64), env, ctx, diags, info);
+                    if !it.matches(&Type::I64) {
+                        err(diags, "simd_type", args[0].expr.line, ctx.func, format!("simd lane index must be i64, got {}", it.display()));
+                    }
+                    (kind.lane(), 0)
+                }
+                (Type::Simd(kind), "min" | "max" | "eq" | "lt") => {
+                    if args.len() != 1 {
+                        err(diags, "arity_mismatch", expr.line, ctx.func, format!("`.{method}(other)` takes 1 argument"));
+                    }
+                    let (ot, _) = check_expr(&args[0].expr, Some(&bty), env, ctx, diags, info);
+                    if ot != Type::Unknown && !bty.matches(&ot) {
+                        err(diags, "simd_type", args[0].expr.line, ctx.func, format!("simd `{method}` expects {}, got {}", bty.display(), ot.display()));
+                    }
+                    if method == "eq" || method == "lt" {
+                        (Type::Mask(kind.lanes() as u8), 0)
+                    } else {
+                        (bty.clone(), 0)
+                    }
+                }
+                (Type::Simd(_), _) => {
+                    err(diags, "simd_type", expr.line, ctx.func, format!("{} has no method `{method}`", bty.display()));
+                    (Type::I64, 0)
+                }
+                (Type::Mask(_), "movemask" | "any" | "all") => {
+                    if !args.is_empty() {
+                        err(diags, "arity_mismatch", expr.line, ctx.func, format!("`.{method}()` takes 0 arguments"));
+                    }
+                    if method == "movemask" {
+                        (Type::I64, 0)
+                    } else {
+                        (Type::Bool, 0)
+                    }
+                }
+                (Type::Mask(_), _) => {
+                    err(diags, "simd_type", expr.line, ctx.func, format!("{} has no method `{method}`", bty.display()));
+                    (Type::I64, 0)
+                }
                 _ => {
                     err(diags, "unknown_method", expr.line, ctx.func, format!("type {} has no method `{method}`", bty.display()));
                     (Type::I64, 0)
@@ -7713,6 +7937,17 @@ fn check_expr_inner(
                 };
                 if lt == Type::Error || rt == Type::Error {
                     return (Type::Error, 0);
+                }
+                if matches!(lt, Type::Simd(_)) || matches!(rt, Type::Simd(_)) || lt.is_mask() || rt.is_mask() {
+                    if !matches!(*op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+                        err(diags, "simd_type", expr.line, ctx.func, format!("simd does not support `{op:?}` on {} and {}", lt.display(), rt.display()));
+                        return (Type::Error, 0);
+                    }
+                    if lt != rt || !lt.is_simd() {
+                        err(diags, "simd_type", expr.line, ctx.func, format!("simd arithmetic requires matching vector types, got {} and {}", lt.display(), rt.display()));
+                        return (Type::Error, 0);
+                    }
+                    return (lt, 0);
                 }
                 if *op == BinOp::Add && (lt == Type::Str || rt == Type::Str) {
                     if !lt.matches(&Type::Str) || !rt.matches(&Type::Str) {

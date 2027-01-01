@@ -250,7 +250,8 @@ impl<'a> Codegen<'a> {
     ) -> bool {
         match ty {
             Type::Bool | Type::Void | Type::Str | Type::StrBuf => true,
-            Type::File | Type::Context | Type::BytesView | Type::StrView => self.target == Target::Native,
+            Type::File | Type::Context => self.target == Target::Native,
+            Type::BytesView | Type::StrView | Type::Simd(_) | Type::Mask(_) => true,
             Type::Array(t, _) => self.target == Target::Native && self.collect_support_deps(t, struct_idx, enum_idx, out),
             Type::Chan(inner) | Type::Mutex(inner) => {
                 self.target == Target::Native && self.collect_support_deps(inner, struct_idx, enum_idx, out)
@@ -743,7 +744,8 @@ impl<'a> Codegen<'a> {
     fn supports(&self, ty: &Type) -> bool {
         match ty {
             Type::Bool | Type::Void | Type::Str | Type::StrBuf => true,
-            Type::File | Type::Context | Type::BytesView | Type::StrView => self.target == Target::Native,
+            Type::File | Type::Context => self.target == Target::Native,
+            Type::BytesView | Type::StrView | Type::Simd(_) | Type::Mask(_) => true,
             Type::Array(t, _) => self.target == Target::Native && self.supports(t),
             Type::Chan(inner) | Type::Mutex(inner) => self.target == Target::Native && self.supports(inner),
             Type::List(t) | Type::Option(t) | Type::Pool(t) | Type::Id(t) | Type::Table(t) | Type::Idx(t) => self.supports(t),
@@ -765,7 +767,10 @@ impl<'a> Codegen<'a> {
             "now_ms" | "advance_clock" | "captured_output" if self.target == Target::WasmTest => true,
             "array_repeat" | "array_len" | "bytes_view" | "str_view" | "view_len" | "view_slice" | "text_view_slice"
             | "view_starts_with" | "view_ends_with" | "view_find_byte" | "view_split_once" | "text_view_split_once"
-            | "view_utf8" | "view_parse_i64" | "view_to_owned" | "text_view_to_owned" => self.target == Target::Native,
+            | "view_utf8" | "view_parse_i64" | "view_to_owned" | "text_view_to_owned" => true,
+            "simd_splat" | "simd_load" | "simd_load_window" | "simd_store" | "simd_store_window"
+            | "simd_extract" | "simd_add" | "simd_sub" | "simd_mul" | "simd_min" | "simd_max"
+            | "simd_eq" | "simd_lt" | "simd_movemask" | "simd_any" | "simd_all" => true,
             "clock_us" | "now_ms" | "sleep_ms" | "env_get" | "signal_should_stop"
             | "fs_open_write" | "fs_open_read" | "fs_open_rw" | "fs_pread"
             | "fs_pwrite" | "fs_size" | "fs_read_bytes" | "fs_write_bytes" | "fs_write_i64_buf"
