@@ -405,6 +405,7 @@ struct CheckCtx<'a> {
     moved_outer: Option<&'a std::cell::RefCell<HashMap<usize, bool>>>,
     loop_breaks: Option<&'a std::cell::RefCell<HashMap<usize, (Type, bool)>>>,
     in_place_target: bool,
+    old_env: Option<&'a HashMap<String, VarState>>,
 }
 
 fn check_visibility(callee_name: &str, callee: &FuncDef, line: usize, ctx: &CheckCtx, diags: &mut Vec<Diagnostic>) {
@@ -1287,6 +1288,7 @@ pub fn check_with_intrinsics(
             moved_outer: None,
             loop_breaks: None,
             in_place_target: false,
+            old_env: None,
         };
         for p in &t.providers {
             match p.name.as_str() {
@@ -1356,6 +1358,7 @@ pub fn check_with_intrinsics(
             moved_outer: None,
             loop_breaks: None,
             in_place_target: false,
+            old_env: None,
         };
         let first_test_diag = diags.len();
         let returned = check_block(&t.body, &mut env, &test_ctx, &mut diags, &mut info);
@@ -1463,6 +1466,7 @@ pub fn check_with_intrinsics(
             moved_outer: None,
             loop_breaks: None,
             in_place_target: false,
+            old_env: None,
         };
         let returned = check_block(&fz.body, &mut env, &fuzz_ctx, &mut diags, &mut info);
         check_unresolved_chans(&fuzz_label, &mut diags, &mut info);
@@ -1787,6 +1791,7 @@ fn check_struct_invariants(
         moved_outer: None,
             loop_breaks: None,
             in_place_target: false,
+            old_env: None,
     };
     for inv in &sd.invariants {
         let (ty, _) = check_expr(inv, Some(&Type::Bool), &mut env, &inv_ctx, diags, info);
@@ -2266,6 +2271,7 @@ fn check_func_def(
     }
 
     let ret_ty = info.resolve_ty(&f.ret, f.line, label, diags);
+    let entry_params = env.clone();
     let mut spec_env = env.clone();
     let req_ctx = CheckCtx {
         needs: &f.needs,
@@ -2287,6 +2293,7 @@ fn check_func_def(
         moved_outer: None,
             loop_breaks: None,
             in_place_target: false,
+            old_env: Some(&entry_params),
     };
     for req in &f.requires {
         let (ty, _) = check_expr(req, Some(&Type::Bool), &mut spec_env, &req_ctx, diags, info);
@@ -2343,6 +2350,7 @@ fn check_func_def(
         moved_outer: None,
             loop_breaks: None,
             in_place_target: false,
+            old_env: Some(&entry_params),
     };
     info.used_caps.clear();
     let returned = check_block(&f.body, &mut env, &body_ctx, diags, info);
@@ -2533,6 +2541,7 @@ fn check_struct_json_attrs(
         moved_outer: None,
             loop_breaks: None,
             in_place_target: false,
+            old_env: None,
     };
     for fd in &sd.fields {
         let wire = fd
@@ -4089,7 +4098,7 @@ fn check_block_inner(
                 };
                 let mut body_env = env.clone();
                 propagate_assigned_linear_depth(&mut body_env, &cond_env, loop_ctx.loop_depth);
-                let inv_ctx = CheckCtx { in_spec: true, in_ensures: false, ..*ctx };
+                let inv_ctx = CheckCtx { in_spec: true, in_ensures: true, ..*ctx };
                 let mut inv_env = body_env.clone();
                 for inv in invariants {
                     let (ity, _) = check_expr(inv, Some(&Type::Bool), &mut inv_env, &inv_ctx, diags, info);
@@ -4492,7 +4501,7 @@ fn check_block_inner(
                         binding_id: info.alloc_binding_id(),
                     },
                 );
-                let inv_ctx = CheckCtx { in_spec: true, in_ensures: false, ..*ctx };
+                let inv_ctx = CheckCtx { in_spec: true, in_ensures: true, ..*ctx };
                 let mut inv_env = body_env.clone();
                 for inv in invariants {
                     let (ity, _) = check_expr(inv, Some(&Type::Bool), &mut inv_env, &inv_ctx, diags, info);
@@ -11306,9 +11315,8 @@ fn check_expr_inner(
             if !ctx.in_ensures {
                 err(diags, "invalid_old", expr.line, ctx.func, "`old(...)` is only allowed inside `ensures` clauses");
             }
-            let mut old_env = env.clone();
-            old_env.remove("result");
-            let old_ctx = CheckCtx { in_ensures: false, ..*ctx };
+            let mut old_env = ctx.old_env.cloned().unwrap_or_default();
+            let old_ctx = CheckCtx { in_ensures: false, old_env: None, ..*ctx };
             check_expr(inner, expected, &mut old_env, &old_ctx, diags, info)
         }
         ExprKind::Quantifier { var, start, end, body, .. } => {
@@ -11344,36 +11352,43 @@ fn check_expr_inner(
             };
             let q_block_id = info.alloc_block_id();
             let q_moved = std::cell::RefCell::new(HashMap::new());
+            let q_var_state = VarState {
+                inferred_collection: None,
+                ty: elem_ty,
+                owned: false,
+                mutable: false,
+                moved: false,
+                linear: false,
+                region: 0,
+                scope_depth: ctx.arena_depth,
+                created_block_id: q_block_id,
+                live_loop_depth: ctx.loop_depth + 1,
+                deferred_moved: false,
+                scoped: false,
+                readonly: false,
+                assigned_linear_depth: 0,
+                binding_id: info.alloc_binding_id(),
+            };
+            let q_old_env = if ctx.in_spec {
+                ctx.old_env.map(|oe| {
+                    let mut m = oe.clone();
+                    m.insert(var.clone(), q_var_state.clone());
+                    m
+                })
+            } else {
+                ctx.old_env.cloned()
+            };
             let q_ctx = CheckCtx {
                 loop_depth: ctx.loop_depth + 1,
                 break_depth: 0,
                 block_id: q_block_id,
                 moved_outer: Some(&q_moved),
                 loop_breaks: None,
+                old_env: q_old_env.as_ref(),
                 ..*ctx
             };
             let mut q_env = env.clone();
-            insert_var(
-                &mut q_env,
-                var.clone(),
-                VarState {
-                    inferred_collection: None,
-                    ty: elem_ty,
-                    owned: false,
-                    mutable: false,
-                    moved: false,
-                    linear: false,
-                    region: 0,
-                    scope_depth: ctx.arena_depth,
-                    created_block_id: q_block_id,
-                    live_loop_depth: q_ctx.loop_depth,
-                deferred_moved: false,
-                scoped: false,
-                readonly: false,
-                assigned_linear_depth: 0,
-                    binding_id: info.alloc_binding_id(),
-                },
-            );
+            insert_var(&mut q_env, var.clone(), q_var_state);
             let (bty, _) = check_expr(body, Some(&Type::Bool), &mut q_env, &q_ctx, diags, info);
             check_loop_local_linear(&q_env, q_block_id, q_ctx.loop_depth, expr.line, ctx, "quantifier", diags, info);
             check_loop_refined_linear_overwrite(q_ctx.loop_depth, &q_env, expr.line, ctx, diags, info);
@@ -11768,7 +11783,29 @@ fn check_match_expr(
         let arm = &arms[idx];
         let (arm_block_id, arm_env) = &mut arm_envs[idx];
         let arm_moved = std::cell::RefCell::new(HashMap::new());
-        let arm_ctx = CheckCtx { block_id: *arm_block_id, moved_outer: Some(&arm_moved), ..*ctx };
+        let arm_old_env = if ctx.in_spec {
+            ctx.old_env.map(|oe| {
+                let mut m = oe.clone();
+                if let Pattern::Variant(_, _, binds) = &arm.pattern {
+                    for b in binds {
+                        if b != "_" {
+                            if let Some(st) = arm_env.get(b) {
+                                m.insert(b.clone(), st.clone());
+                            }
+                        }
+                    }
+                }
+                m
+            })
+        } else {
+            ctx.old_env.cloned()
+        };
+        let arm_ctx = CheckCtx {
+            block_id: *arm_block_id,
+            moved_outer: Some(&arm_moved),
+            old_env: arm_old_env.as_ref(),
+            ..*ctx
+        };
         let arm_ret = check_block(&arm.stmts, arm_env, &arm_ctx, diags, info);
         if !arm_ret {
             let (aty, areg) = if let Some(v) = &arm.value {
