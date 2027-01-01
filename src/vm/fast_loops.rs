@@ -608,7 +608,7 @@ fn eval_ops(
 }
 
 impl Region {
-    pub(crate) fn run(&self, locals: &mut [Val]) -> Result<(), RuntimeTrap> {
+    pub(crate) fn run(&self, locals: &mut [Val]) -> Result<bool, RuntimeTrap> {
         let mut scalars = [0i64; MAX_SCALARS];
         for (id, spec) in self.scalar_slots.iter().enumerate() {
             scalars[id] = spec
@@ -621,6 +621,9 @@ impl Region {
         let mut list_kinds: Vec<ListKind> = Vec::with_capacity(self.list_slots.len());
         for spec in self.list_slots.iter() {
             let Val::List(items) = &locals[spec.slot] else {
+                if matches!(locals[spec.slot], Val::ArenaList(_)) {
+                    return Ok(false);
+                }
                 return Err(RuntimeTrap::error("loop fast path type mismatch"));
             };
             if let Some(pos) = arcs.iter().position(|a| Arc::ptr_eq(a, items)) {
@@ -642,6 +645,6 @@ impl Region {
                 locals[spec.slot] = spec.kind.pack(scalars[id]);
             }
         }
-        outcome
+        outcome.map(|()| true)
     }
 }

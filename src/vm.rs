@@ -386,11 +386,17 @@ impl Val {
 
     pub fn display(&self, m: &BytecodeModule, limit: usize) -> Result<String, RuntimeTrap> {
         let mut text = String::new();
-        self.write_value(m, &mut text, limit, 0)?;
+        self.write_value(m, None, &mut text, limit, 0)?;
         Ok(text)
     }
 
-    fn write_value(&self, m: &BytecodeModule, text: &mut String, limit: usize, depth: usize) -> Result<(), RuntimeTrap> {
+    fn display_in_arena(&self, m: &BytecodeModule, arena: &mut Arena, limit: usize) -> Result<String, RuntimeTrap> {
+        let mut text = String::new();
+        self.write_value(m, Some(arena), &mut text, limit, 0)?;
+        Ok(text)
+    }
+
+    fn write_value(&self, m: &BytecodeModule, mut arena: Option<&mut Arena>, text: &mut String, limit: usize, depth: usize) -> Result<(), RuntimeTrap> {
         if depth >= DISPLAY_DEPTH_LIMIT {
             return Err(RuntimeTrap::error("cyclic or deeply nested value"));
         }
@@ -411,7 +417,23 @@ impl Val {
             Val::SimdF64x2(x) => text.push_str(&format!("{x:?}")),
             Val::Mask(_, bits) => text.push_str(&format!("{bits}")),
             Val::ArenaRef(_) => text.push_str("<arena ref>"),
-            Val::ArenaList(_) => text.push_str("<arena list>"),
+            Val::ArenaList(list) => {
+                if let Some(a) = arena.as_deref_mut() {
+                    let len = list.len(a);
+                    let mut values = Vec::with_capacity(len);
+                    for i in 0..len {
+                        values.push(a.list_get(list, i as i64)?);
+                    }
+                    text.push('[');
+                    for (i, v) in values.iter().enumerate() {
+                        if i > 0 { text.push_str(", "); }
+                        v.write_value(m, Some(a), text, limit, depth + 1)?;
+                    }
+                    text.push(']');
+                } else {
+                    text.push_str("<arena list>");
+                }
+            }
             Val::Bool(b) => text.push_str(&b.to_string()),
             Val::Str(s) => text.push_str(s),
             Val::StrBuf(sb) => text.push_str(&sb.lock().unwrap()),
@@ -427,7 +449,7 @@ impl Val {
                     text.push('(');
                     for (i, field) in fields.values.iter().enumerate() {
                         if i > 0 { text.push_str(", "); }
-                        field.write_value(m, text, limit, depth + 1)?;
+                        field.write_value(m, arena.as_deref_mut(), text, limit, depth + 1)?;
                     }
                     text.push(')');
                 }
@@ -438,7 +460,7 @@ impl Val {
                     Val::Err(_) => "Err(",
                     _ => "Some(",
                 });
-                v.write_value(m, text, limit, depth + 1)?;
+                v.write_value(m, arena.as_deref_mut(), text, limit, depth + 1)?;
                 text.push(')');
             }
             Val::None => text.push_str("None"),
@@ -447,7 +469,7 @@ impl Val {
                 text.push('[');
                 for (i, v) in values.iter().enumerate() {
                     if i > 0 { text.push_str(", "); }
-                    v.write_value(m, text, limit, depth + 1)?;
+                    v.write_value(m, arena.as_deref_mut(), text, limit, depth + 1)?;
                 }
                 text.push(']');
             }
@@ -455,7 +477,7 @@ impl Val {
                 text.push('[');
                 for (i, value) in values.iter().enumerate() {
                     if i > 0 { text.push_str(", "); }
-                    value.write_value(m, text, limit, depth + 1)?;
+                    value.write_value(m, arena.as_deref_mut(), text, limit, depth + 1)?;
                 }
                 text.push(']');
             }
@@ -465,9 +487,9 @@ impl Val {
                 text.push('{');
                 for (i, (k, v)) in entries.iter().enumerate() {
                     if i > 0 { text.push_str(", "); }
-                    k.to_val().write_value(m, text, limit, depth + 1)?;
+                    k.to_val().write_value(m, arena.as_deref_mut(), text, limit, depth + 1)?;
                     text.push_str(": ");
-                    v.write_value(m, text, limit, depth + 1)?;
+                    v.write_value(m, arena.as_deref_mut(), text, limit, depth + 1)?;
                 }
                 text.push('}');
             }
@@ -476,7 +498,7 @@ impl Val {
                 text.push('{');
                 for (i, k) in items.iter().enumerate() {
                     if i > 0 { text.push_str(", "); }
-                    k.to_val().write_value(m, text, limit, depth + 1)?;
+                    k.to_val().write_value(m, arena.as_deref_mut(), text, limit, depth + 1)?;
                 }
                 text.push('}');
             }
@@ -490,7 +512,7 @@ impl Val {
                 text.push_str("Table[");
                 for (i, v) in values.iter().enumerate() {
                     if i > 0 { text.push_str(", "); }
-                    v.write_value(m, text, limit, depth + 1)?;
+                    v.write_value(m, arena.as_deref_mut(), text, limit, depth + 1)?;
                 }
                 text.push(']');
             }
@@ -3125,6 +3147,21 @@ fn val_eq(a: &Val, b: &Val, rt: &mut RuntimeCtx) -> Result<bool, RuntimeTrap> {
             if !a.equal(b, &rt.arena)? {
                 return Ok(false);
             }
+        } else if matches!(
+            (&left, &right),
+            (Val::ArenaList(_), Val::ArenaList(_))
+                | (Val::ArenaList(_), Val::List(_))
+                | (Val::List(_), Val::ArenaList(_))
+        ) {
+            let lv = rt.list_snapshot(left)?;
+            let rv = rt.list_snapshot(right)?;
+            if lv.len() != rv.len() {
+                return Ok(false);
+            }
+            rt.charge_fuel(lv.len() as u64)?;
+            for (l, r) in lv.into_iter().zip(rv).rev() {
+                pending.push((l, r));
+            }
         } else if !compare_values(&left, &right, &mut pending) {
             return Ok(false);
         }
@@ -3145,6 +3182,7 @@ fn compare_values(a: &Val, b: &Val, pending: &mut Vec<(Val, Val)>) -> bool {
         (Val::F32(x), Val::F32(y)) => x == y,
         (Val::F64(x), Val::F64(y)) => x == y,
         (Val::Bool(x), Val::Bool(y)) => x == y,
+        (Val::ArenaRef(x), Val::ArenaRef(y)) => x == y,
         (Val::Str(x), Val::Str(y)) => x == y,
         (Val::Bytes(a, x), Val::Bytes(b, y)) => a[x.clone()] == b[y.clone()],
         (Val::Enum(e1, v1, _), Val::Enum(e2, v2, _)) if e1 != e2 || v1 != v2 => false,
@@ -3372,11 +3410,10 @@ fn exec_isolate_map_with(
 ) -> Result<Option<usize>, RuntimeTrap> {
     let cb = pop(stack)?;
     let workers = pop(stack)?.as_i64()?;
-    let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected list")) };
+    let snapshot: Vec<Val> = rt.list_snapshot(pop(stack)?)?;
     if workers < 1 {
         return Err(RuntimeTrap::RuntimeError("workers must be >= 1".into()));
     }
-    let snapshot: Vec<Val> = items.lock().unwrap().clone();
     let mut out = Vec::with_capacity(snapshot.len());
     for x in snapshot {
         rt.charge_fuel(1)?;
@@ -3398,8 +3435,7 @@ fn exec_list_callback(
     rt: &mut RuntimeCtx,
 ) -> Result<Option<usize>, RuntimeTrap> {
     let cb = pop(stack)?;
-    let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected list")) };
-    let snapshot = items.lock().unwrap().clone();
+    let snapshot = rt.list_snapshot(pop(stack)?)?;
     let mut out = Vec::new();
     for x in snapshot {
         rt.charge_fuel(1)?;
@@ -4496,11 +4532,10 @@ fn try_op(
             stack.push(Val::F64(f64::from_bits(b)));
         }
         Op::ListSum => {
-            let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected list")) };
-            let g = items.lock().unwrap();
-            rt.charge_fuel(g.len() as u64)?;
-            rt.charge_fuel(g.len() as u64)?;
-            let total = g.iter().try_fold(0i64, |a, b| {
+            let items = rt.list_snapshot(pop(stack)?)?;
+            rt.charge_fuel(items.len() as u64)?;
+            rt.charge_fuel(items.len() as u64)?;
+            let total = items.iter().try_fold(0i64, |a, b| {
                 a.checked_add(b.as_i64()?).ok_or_else(|| RuntimeTrap::error("integer overflow in `sum`"))
             })?;
             stack.push(Val::Int(total));
@@ -4573,6 +4608,21 @@ fn try_op(
                         Err(_) => stack.push(Val::Err(Box::new(Val::Str("invalid utf-8".into())))),
                     }
                 }
+                Val::ArenaList(list) => {
+                    let len = list.len(&rt.arena);
+                    let mut bytes = Vec::with_capacity(len);
+                    for i in 0..len {
+                        let Val::U8(b) = rt.arena.list_get(&list, i as i64)? else {
+                            return Err(RuntimeTrap::error("expected [u8]"));
+                        };
+                        bytes.push(b);
+                    }
+                    rt.charge_heap(bytes.len())?;
+                    match String::from_utf8(bytes) {
+                        Ok(s) => stack.push(Val::Ok(Box::new(Val::Str(s.into())))),
+                        Err(_) => stack.push(Val::Err(Box::new(Val::Str("invalid utf-8".into())))),
+                    }
+                }
                 _ => return Err(RuntimeTrap::error("expected [u8]")),
             }
         }
@@ -4636,16 +4686,14 @@ fn try_op(
         }
         Op::ParallelMap => {
             let cb = pop(stack)?;
-            let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected list")) };
-            let snapshot: Vec<Val> = items.lock().unwrap().clone();
+            let snapshot: Vec<Val> = rt.list_snapshot(pop(stack)?)?;
             let vals = sched::parallel_map_vm(m, &snapshot, &cb)?;
             stack.push(Val::List(Arc::new(Mutex::new(vals))));
         }
         Op::ParallelMapWith => {
             let cb = pop(stack)?;
             let workers = pop(stack)?.as_i64()?;
-            let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected list")) };
-            let snapshot: Vec<Val> = items.lock().unwrap().clone();
+            let snapshot: Vec<Val> = rt.list_snapshot(pop(stack)?)?;
             let vals = sched::parallel_map_with_vm(m, &snapshot, workers, &cb)?;
             stack.push(Val::List(Arc::new(Mutex::new(vals))));
         }
@@ -4896,7 +4944,8 @@ fn try_op(
         }
         Op::ToStr => {
             let v = pop(stack)?;
-            let text = v.display(m, rt.arena.cap_limit.unwrap_or(usize::MAX))?;
+            let limit = rt.arena.cap_limit.unwrap_or(usize::MAX);
+            let text = v.display_in_arena(m, &mut rt.arena, limit)?;
             rt.charge_heap(text.len())?;
             stack.push(Val::Str(text.into()));
         }
@@ -6152,9 +6201,10 @@ fn try_op(
             let items: Vec<Val> = stack.drain(start..).collect();
             if rt.captured_output.is_some() || allow_io {
                 let mut text = String::new();
+                let limit = rt.arena.cap_limit.unwrap_or(usize::MAX);
                 for (i, value) in items.iter().enumerate() {
                     if i > 0 { text.push(' '); }
-                    value.write_value(m, &mut text, rt.arena.cap_limit.unwrap_or(usize::MAX), 0)?;
+                    value.write_value(m, Some(&mut rt.arena), &mut text, limit, 0)?;
                 }
                 if rt.captured_output.is_some() {
                     rt.charge_heap(text.len())?;
@@ -6611,10 +6661,11 @@ fn exec_func_ctx_muts(
             && let Some(region) = chunk.loops().and_then(|table| table.region(ip))
         {
             match region.run(&mut locals) {
-                Ok(()) => {
+                Ok(true) => {
                     ip = region.exit;
                     continue;
                 }
+                Ok(false) => {}
                 Err(err) => {
                     rt.trap = Some(err);
                     break;

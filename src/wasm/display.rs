@@ -440,6 +440,18 @@ pub(super) fn build(
             w.runtime.call(&mut w.code, "append_unsigned");
             w.text(")");
         }
+        Type::ArenaRef(inner) => {
+            if let Type::Struct(name) = inner.as_ref() {
+                w.text("(");
+                for (i, (_, field)) in structs[name.as_str()].fields.iter().enumerate() {
+                    if i > 0 {
+                        w.text(", ");
+                    }
+                    w.field(field, VALUE, struct_field_offset(name, i, structs, enums));
+                }
+                w.text(")");
+            }
+        }
         Type::Struct(name) => {
             w.text("(");
             for (i, (_, field)) in structs[name.as_str()].fields.iter().enumerate() {

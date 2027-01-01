@@ -595,6 +595,16 @@ impl<'a> Codegen<'a> {
                 }
                 args.iter().find_map(|a| self.explain_expr(mir, fn_name, a, seen))
             }
+            MirExprKind::Intrinsic { name, args } if name == "list_extend" => {
+                if !matches!((&args[0].ty, &args[1].ty), (Type::List(a), Type::List(b)) if a == b) {
+                    return Some(format!(
+                        "`{fn_name}` uses unsupported call `list_extend` with mismatched element types `{}` and `{}`",
+                        args[0].ty.display(),
+                        args[1].ty.display()
+                    ));
+                }
+                args.iter().find_map(|a| self.explain_expr(mir, fn_name, a, seen))
+            }
             MirExprKind::Intrinsic { name, args } if name == "parallel_map_with" && self.target == Target::Native => {
                 if args.len() != 3 {
                     return Some(format!("`{fn_name}` uses unsupported call `parallel_map_with`"));

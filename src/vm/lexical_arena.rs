@@ -8,6 +8,7 @@ use crate::mir::MirProgram;
 use super::{Arena, RuntimeCtx, RuntimeTrap, Val};
 
 const WORD: usize = size_of::<usize>();
+const LEXICAL_ARENA_CAP: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArenaHandle(usize);
@@ -304,6 +305,9 @@ impl Arena {
     fn reserve_lexical(&mut self, size: usize) -> Result<ArenaHandle, RuntimeTrap> {
         let start = self.slab.end;
         let end = start.checked_add(size).ok_or_else(out_of_memory)?;
+        if end > LEXICAL_ARENA_CAP {
+            return Err(out_of_memory());
+        }
         let pos = self.pos;
         let peak = self.peak_pos;
         self.charge(size, 1).map_err(|_| out_of_memory())?;
