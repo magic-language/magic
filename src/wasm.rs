@@ -13,6 +13,7 @@ mod runtime;
 mod display;
 mod json_codec;
 mod collections;
+mod kernels;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod examples;
 
@@ -126,7 +127,7 @@ fn is_payload_enum(name: &str, enums: &HashMap<&str, &MirEnum>) -> bool {
 
 fn is_mem_type(ty: &Type, enums: &HashMap<&str, &MirEnum>) -> bool {
     match ty {
-        Type::Struct(_) | Type::Option(_) | Type::Result(..) => true,
+        Type::Struct(_) | Type::Option(_) | Type::Result(..) | Type::Simd(_) => true,
         Type::Enum(name) => is_payload_enum(name, enums),
         _ => false,
     }
@@ -139,7 +140,8 @@ fn is_unsigned_int(ty: &Type) -> bool {
 fn scalar_val_type(ty: &Type) -> ValType {
     match ty {
         Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 | Type::Bool | Type::Void
-        | Type::Struct(_) | Type::Option(_) | Type::Result(..) | Type::Enum(_) | Type::Pool(_) | Type::Idx(_) => ValType::I32,
+        | Type::Struct(_) | Type::Option(_) | Type::Result(..) | Type::Enum(_) | Type::Pool(_) | Type::Idx(_)
+        | Type::ArenaRef(_) | Type::Simd(_) | Type::Mask(_) => ValType::I32,
         Type::F32 => ValType::F32,
         Type::F64 => ValType::F64,
         _ => ValType::I64,
@@ -209,12 +211,13 @@ fn type_layout(
     match ty {
         Type::I8 | Type::U8 | Type::Bool | Type::Void => (1, 1),
         Type::I16 | Type::U16 => (2, 2),
-        Type::I32 | Type::U32 | Type::F32 | Type::Pool(_) | Type::Idx(_) => (4, 4),
+        Type::I32 | Type::U32 | Type::F32 | Type::Pool(_) | Type::Idx(_) | Type::ArenaRef(_) | Type::Mask(_) => (4, 4),
+        Type::Simd(kind) => (kind.byte_size() as u32, kind.lane().elem_byte_size() as u32),
         Type::Enum(name) => {
             let (sz, al, _) = enum_layout(name, structs, enums);
             (sz, al)
         }
-        Type::I64 | Type::U64 | Type::F64 | Type::Id(_) | Type::List(_) => (8, 8),
+        Type::I64 | Type::U64 | Type::F64 | Type::Id(_) | Type::List(_) | Type::BytesView | Type::StrView => (8, 8),
         Type::Struct(name) => {
             let Some(sd) = structs.get(name.as_str()) else {
                 return (8, 8);
@@ -472,6 +475,7 @@ struct Features {
     print: bool,
     arena: bool,
     pool_heap: bool,
+    bounded_elements: HashSet<Type>,
 }
 
 fn scan_features(
@@ -547,6 +551,14 @@ fn scan_features(
                 }
                 match name.as_str() {
                     "host_log" => features.host_log = true,
+                    "arena_object" => features.arena = true,
+                    "arena_list" => {
+                        features.arena = true;
+                        if let Type::List(elem) = &e.ty {
+                            features.bounded_elements.insert(elem.as_ref().clone());
+                        }
+                    }
+                    "view_to_owned" | "text_view_to_owned" => features.pool_heap = true,
                     "print" => {
                         features.print = true;
                         features.pool_heap = true;
@@ -799,7 +811,7 @@ fn emit_load_scalar_at(c: &mut Vec<u8>, ty: &Type, offset: u32) {
         Type::U8 | Type::Bool | Type::Void => emit_load_op(c, 0x2d, 0, offset),
         Type::I16 => emit_load_op(c, 0x2e, 1, offset),
         Type::U16 => emit_load_op(c, 0x2f, 1, offset),
-        Type::I32 | Type::U32 | Type::Enum(_) | Type::Pool(_) | Type::Idx(_) => emit_load_op(c, 0x28, 2, offset),
+        Type::I32 | Type::U32 | Type::Enum(_) | Type::Pool(_) | Type::Idx(_) | Type::ArenaRef(_) | Type::Mask(_) => emit_load_op(c, 0x28, 2, offset),
         Type::I64 | Type::U64 | Type::Id(_) | Type::List(_) => emit_load_op(c, 0x29, 3, offset),
         Type::F32 => emit_load_op(c, 0x2a, 2, offset),
         Type::F64 => emit_load_op(c, 0x2b, 3, offset),
@@ -811,7 +823,7 @@ fn emit_store_scalar_at(c: &mut Vec<u8>, ty: &Type, offset: u32) {
     match ty {
         Type::I8 | Type::U8 | Type::Bool | Type::Void => emit_store_op(c, 0x3a, 0, offset),
         Type::I16 | Type::U16 => emit_store_op(c, 0x3b, 1, offset),
-        Type::I32 | Type::U32 | Type::Enum(_) | Type::Pool(_) | Type::Idx(_) => emit_store_op(c, 0x36, 2, offset),
+        Type::I32 | Type::U32 | Type::Enum(_) | Type::Pool(_) | Type::Idx(_) | Type::ArenaRef(_) | Type::Mask(_) => emit_store_op(c, 0x36, 2, offset),
         Type::I64 | Type::U64 | Type::Id(_) | Type::List(_) => emit_store_op(c, 0x37, 3, offset),
         Type::F32 => emit_store_op(c, 0x38, 2, offset),
         Type::F64 => emit_store_op(c, 0x39, 3, offset),
@@ -1035,6 +1047,15 @@ fn build_checked_integer_fn(ty: &Type, op: BinOp, types: &mut TypeRegistry) -> D
                 c.push(0x50);
                 c.push(0x45);
                 c.extend_from_slice(&[0x04, 0x40]);
+                if signed {
+                    emit_local_get(c, 2);
+                    emit_i64_const(c, i64::MIN);
+                    c.push(0x51);
+                    emit_local_get(c, 1);
+                    emit_i64_const(c, -1);
+                    c.extend_from_slice(&[0x51, 0x71]);
+                    emit_trap_if(c);
+                }
                 emit_local_get(c, 2);
                 emit_local_get(c, 1);
                 c.push(if signed { 0x7f } else { 0x80 });
@@ -2284,8 +2305,8 @@ impl<'a> FuncEmitter<'a> {
             }
             return;
         }
-        if *ty == Type::Str || self.runtime.shared_list(ty) {
-            self.library_call(if *ty == Type::Str { "text_equal" } else { "list_equal" });
+        if *ty == Type::Str || ty.is_view() {
+            self.library_call("text_equal");
             if negate {
                 self.code.push(0x45);
             }
@@ -2577,7 +2598,7 @@ impl<'a> FuncEmitter<'a> {
             self.code.push(0xa7);
             return;
         }
-        if check == Check::Proven {
+        if check == Check::Proven && !slice.ty.is_view() {
             self.code.push(0xa7);
             self.emit_expr(idx);
             if scalar_val_type(&idx.ty) == ValType::I64 {
@@ -2674,7 +2695,11 @@ impl<'a> FuncEmitter<'a> {
                 LocalLoc::FrameSlot(off) => self.emit_frame_addr(off),
             },
             MirExprKind::FieldGet { base, field_idx, .. } => {
-                let Type::Struct(sname) = &base.ty else { panic!("field get on non-struct") };
+                let base_ty = match &base.ty {
+                    Type::ArenaRef(inner) => inner.as_ref(),
+                    ty => ty,
+                };
+                let Type::Struct(sname) = base_ty else { panic!("field get on non-struct") };
                 let foff = struct_field_offset(sname, *field_idx, self.structs, self.enums);
                 self.emit_expr(base);
                 if is_mem_type(&expr.ty, self.enums) {
@@ -2967,7 +2992,7 @@ impl<'a> FuncEmitter<'a> {
                 }
             }
             MirExprKind::BinOp { op, lhs, rhs, check } => {
-                if matches!(op, BinOp::Eq | BinOp::Ne) && matches!(lhs.ty, Type::List(_)) {
+                if matches!(op, BinOp::Eq | BinOp::Ne) && (matches!(lhs.ty, Type::List(_)) || lhs.ty.is_view()) {
                     self.emit_expr(lhs);
                     self.emit_expr(rhs);
                     self.emit_scalar_eq(&lhs.ty, *op == BinOp::Ne);
@@ -3272,6 +3297,13 @@ impl<'a> FuncEmitter<'a> {
                     emit_trap_if(&mut self.code);
                 }
                 _ if self.internal => self.emit_primitive(name, args),
+                "arena_object" => self.emit_arena_object(&args[0]),
+                "arena_list" => self.emit_arena_list(&expr.ty, &args[0]),
+                _ if name.starts_with("simd_") => self.emit_simd(name, args, &expr.ty),
+                "bytes_view" | "str_view" | "str_as_bytes" => self.emit_span(&args[0], 1),
+                _ if name != "view_check" && (name.starts_with("view_") || name.starts_with("text_view_")) => {
+                    self.emit_byte_view(name, args, &expr.ty);
+                }
                 "list_push" => self.emit_list_write(&args[0], None, &args[1]),
                 "list_pop" => self.emit_list_pop(&args[0], &expr.ty),
                 "list_copy" => {
@@ -3759,8 +3791,13 @@ fn emit_wasm_bytes(
     let eligible = &codegen.eligible;
     let func_map: HashMap<&str, &MirFunc> = mir.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
     let reassigned_mut_scalars = compute_reassigned_mut_scalars(mir, eligible, enums);
-    let growing = mir.growing_elements();
+    let mut growing = mir.growing_elements();
     let (mut features, pool_elems) = scan_features(mir, eligible);
+    for elem in &features.bounded_elements {
+        if !growing.contains(elem) {
+            growing.push(elem.clone());
+        }
+    }
     features.pool_heap |= !growing.is_empty();
     #[cfg(test)]
     if only_entry.is_some() {

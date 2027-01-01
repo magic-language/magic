@@ -299,6 +299,10 @@ fn reserve(b: i64, extra: i64) -> i64 {
     let n = load_word(b)
     let p = load_word(b + 8)
     let cap = load_word(b + 16)
+    if cap < 0 {
+        assert extra <= -1 - cap - n
+        return p + n
+    }
     if n + extra <= cap {
         return p + n
     }
@@ -1195,4 +1199,70 @@ fn rt_table_copy(t: i64, width: i64) -> i64 {
 
 fn rt_view_check(n: i64, start: i64, stop: i64) {
     assert start >= 0 and start <= n and stop >= start and stop <= n
+}
+
+fn rt_byte_view_slice(view: i64, lo: i64, hi: i64, text: bool) -> i64 {
+    let n = length(view)
+    rt_view_check(n, lo, hi)
+    let p = address(view)
+    if text {
+        assert lo == n or not continuation(load_byte(p + lo))
+        assert hi == n or not continuation(load_byte(p + hi))
+    }
+    return span(p + lo, hi - lo)
+}
+
+fn rt_byte_view_suffix(view: i64, suffix: i64) -> bool {
+    let at = length(view) - length(suffix)
+    return at >= 0 and text_equal(span(address(view) + at, length(suffix)), suffix)
+}
+
+fn rt_byte_view_find(view: i64, value: i64, start: i64) -> i64 {
+    if start < 0 {
+        return -1
+    }
+    return text_find_byte(view, value, start)
+}
+
+fn rt_byte_view_split(view: i64, value: i64, text: bool) -> i64 {
+    if text and value > 127 {
+        return -1
+    }
+    return text_find_byte(view, value, 0)
+}
+
+fn rt_byte_view_utf8(view: i64) -> Option<i64> {
+    if rt_valid_utf8(address(view), length(view)) {
+        return Some(view)
+    }
+    return None
+}
+
+fn rt_byte_view_parse(view: i64) -> Option<i64> {
+    let n = length(view)
+    let first = text_byte(view, 0)
+    let negative = first == 45
+    let mut i = 0
+    if negative or first == 43 {
+        i = 1
+    }
+    if i == n {
+        return None
+    }
+    let mut value = 0
+    while i < n {
+        let digit = text_byte(view, i) - 48
+        if digit < 0 or digit > 9 or value < -922337203685477580 {
+            return None
+        }
+        if value == -922337203685477580 and (digit > 8 or digit == 8 and not negative) {
+            return None
+        }
+        value = value * 10 - digit
+        i = i + 1
+    }
+    if negative {
+        return Some(value)
+    }
+    return Some(-value)
 }
