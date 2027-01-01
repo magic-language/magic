@@ -34,7 +34,6 @@ extern void __tsan_switch_to_fiber(void *fiber, unsigned flags);
 #define MG_FIBER_NATIVE 1
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
-#include <sys/mman.h>
 extern void mg_ctx_switch(void **save_sp, void *new_sp);
 __asm__(".text\n"
         ".local mg_ctx_switch\n"
@@ -411,15 +410,7 @@ static void mg_fiber_arena_release(uint8_t *arena) {
 }
 #endif
 
-static uint8_t *mg_fiber_arena_new(void) {
-#if defined(MG_FIBER_NATIVE)
-    uint8_t *p = NULL;
-    pthread_mutex_lock(&mg_arena_pool.mu);
-    if (mg_arena_pool.len > 0) {
-        p = mg_arena_pool.items[--mg_arena_pool.len];
-    }
-    pthread_mutex_unlock(&mg_arena_pool.mu);
-    if (p) return p;
+static uint8_t *mg_arena_map(void) {
     void *raw = mmap(NULL, (size_t)MG_ARENA_CAP, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS
 #if defined(MAP_NORESERVE)
@@ -429,11 +420,19 @@ static uint8_t *mg_fiber_arena_new(void) {
                      -1, 0);
     if (__builtin_expect(raw == MAP_FAILED, 0)) mg_panic("out of memory");
     return (uint8_t *)raw;
-#else
-    uint8_t *p = (uint8_t *)malloc((size_t)MG_ARENA_CAP);
-    if (__builtin_expect(!p, 0)) mg_panic("out of memory");
-    return p;
+}
+
+static uint8_t *mg_fiber_arena_new(void) {
+#if defined(MG_FIBER_NATIVE)
+    uint8_t *p = NULL;
+    pthread_mutex_lock(&mg_arena_pool.mu);
+    if (mg_arena_pool.len > 0) {
+        p = mg_arena_pool.items[--mg_arena_pool.len];
+    }
+    pthread_mutex_unlock(&mg_arena_pool.mu);
+    if (p) return p;
 #endif
+    return mg_arena_map();
 }
 
 static void mg_arena_release(mg_buffer **chain) {
@@ -1063,7 +1062,7 @@ static void *mg_fiber_thread_main(void *raw) {
     mg_arena_release(&mg_growth);
     mg_growth = NULL;
     if (mg_arena_buf) {
-        free(mg_arena_buf);
+        munmap(mg_arena_buf, (size_t)MG_ARENA_CAP);
         mg_arena_buf = NULL;
         mg_arena_pos = 0;
     }

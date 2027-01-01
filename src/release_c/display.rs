@@ -17,7 +17,7 @@ fn register(ctx: &CEmitCtx, ty: &CType) {
                 }
             }
         }
-        CType::Slice(inner) | CType::Array(inner, _) | CType::Set(inner) | CType::Table(inner) | CType::Option(inner) => register(ctx, inner),
+        CType::ArenaRef(inner) | CType::Slice(inner) | CType::Array(inner, _) | CType::Set(inner) | CType::Table(inner) | CType::Option(inner) => register(ctx, inner),
         CType::Map(k, v) | CType::Result(k, v) => {
             register(ctx, k);
             register(ctx, v);
@@ -183,6 +183,7 @@ fn emit_body(c: &mut String, ctx: &CEmitCtx, ty: &CType) {
             let _ = writeln!(c, "    }}\n    mg_release_sl_{km}(items);");
             c.push_str(&literal("}"));
         }
+        CType::ArenaRef(inner) => c.push_str(&field(inner, "*v")),
         CType::Void => c.push_str(&literal("void")),
     }
 }

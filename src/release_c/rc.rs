@@ -881,7 +881,8 @@ pub(super) fn emit_pure_place_lval(e: &MirExpr, f: &MirFunc, ctx: &CEmitCtx) -> 
                     return format!("mg_l_{id}->mg_f_{field_name}");
                 }
             }
-            format!("({}).mg_f_{field_name}", emit_pure_place_lval(base, f, ctx))
+            let access = if matches!(base.ty, Type::ArenaRef(_)) { "->" } else { "." };
+            format!("({}){access}mg_f_{field_name}", emit_pure_place_lval(base, f, ctx))
         }
         _ => unreachable!(),
     }
