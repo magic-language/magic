@@ -296,7 +296,7 @@ impl Flow<'_> {
                             let mut refs = self.expr(body, effects);
                             self.block = parent;
                             self.bindings = outer;
-                            if matches!(name.as_str(), "parallel_map" | "parallel_sum") {
+                            if matches!(name.as_str(), "parallel_map" | "parallel_map_with" | "parallel_sum") {
                                 refs.extend(captures.iter().flat_map(|(id, _)| self.local(*id)));
                             }
                             refs
@@ -344,7 +344,7 @@ impl Flow<'_> {
                         return refs;
                     }
                     ("send" | "chan_send", [_, v]) | ("chan_send_ctx", [_, _, v]) | ("mutex_new", [v]) => self.sink(Publish, v, e.line),
-                    ("parallel_map" | "parallel_sum", _) => {
+                    ("parallel_map" | "parallel_map_with" | "parallel_sum", _) => {
                         for values in &inputs {
                             self.sink(Publish, values, e.line);
                         }

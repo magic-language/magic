@@ -46,14 +46,18 @@ struct ServerConfig {
     write_timeout_ms: i64
     idle_timeout_ms: i64
     max_connections: i64
+    workers: i64
 }
 
 fn default_config() -> ServerConfig {
-    return ServerConfig(max_body_bytes: 16777216, read_timeout_ms: 10000, write_timeout_ms: 5000, idle_timeout_ms: 30000, max_connections: 1024)
+    return ServerConfig(max_body_bytes: 16777216, read_timeout_ms: 10000, write_timeout_ms: 5000, idle_timeout_ms: 30000, max_connections: 1024, workers: 0)
 }
 
 fn listen_with(addr: str, config: ServerConfig) -> Result<i64, str> needs { net } {
-    return http_listen_config(addr, config.max_body_bytes, config.read_timeout_ms, config.write_timeout_ms, config.idle_timeout_ms, config.max_connections)
+    if config.workers < 0 or config.workers > 256 {
+        return Err("invalid workers")
+    }
+    return http_listen_config(addr, config.max_body_bytes, config.read_timeout_ms, config.write_timeout_ms, config.idle_timeout_ms, config.max_connections, config.workers)
 }
 
 fn shutdown(srv: i64, grace_ms: i64) -> Result<bool, str> needs { net } {

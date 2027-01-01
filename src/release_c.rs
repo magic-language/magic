@@ -746,6 +746,18 @@ fn fmt_c_float(x: f64, is_f32: bool) -> String {
     }
 }
 
+#[derive(Clone)]
+struct PmapSite<'a> {
+    id: usize,
+    expr_ptr: *const MirExpr,
+    elem: CType,
+    ret: CType,
+    callee: Option<String>,
+    captures: Vec<(usize, Type, CType)>,
+    lambda: Option<&'a MirExpr>,
+    source_file: Option<String>,
+}
+
 struct CEmitCtx<'a> {
     commands: RefCell<BTreeSet<CommandOp>>,
     displayed: RefCell<BTreeSet<CType>>,
@@ -766,6 +778,7 @@ struct CEmitCtx<'a> {
     single_threaded_release: bool,
     small_slices: bool,
     loop_access: RefCell<Option<loops::Access>>,
+    pmap_sites: HashMap<*const MirExpr, usize>,
     func_file: HashMap<&'a str, String>,
     structs: &'a HashMap<&'a str, &'a MirStruct>,
     enums: &'a HashMap<&'a str, &'a MirEnum>,
@@ -1892,6 +1905,79 @@ fn emit_raw_expr(
                 (sequence(init, format!("mg_println_strbuf(&{buf})")), CType::Void)
             }
             "clock_us" => ("mg_clock_us()".into(), CType::I64),
+            "sched_workers" => ("mg_sched_workers()".into(), CType::I64),
+            "parallel_map_with" => {
+                let site_id = ctx.pmap_sites[&(e as *const MirExpr)];
+                let Type::List(ref elem_mir) = args[0].ty else { unreachable!() };
+                let Type::List(ref ret_mir) = e.ty else { unreachable!() };
+                let elem = CType::from_mir(elem_mir);
+                let ret = CType::from_mir(ret_mir);
+                let em = elem.mangle();
+                let rm = ret.mangle();
+                let edecl = elem.c_decl();
+                let rdecl = ret.c_decl();
+                let id = *next_id;
+                *next_id += 1;
+                let mut init = String::new();
+                let (xs, _) = emit_borrowed(&args[0], f, ctx, &mut init, next_id, true);
+                let (ws, _) = emit_expr(&args[1], f, ctx, next_id);
+                let _ = write!(init, "int64_t mg_pw_{id} = (int64_t)({ws}); ");
+                let mut cap_vals = Vec::new();
+                if let MirExprKind::Lambda { captures, .. } = &args[2].kind {
+                    for (cap_local, cap_ty) in captures {
+                        let cap_cty = CType::from_mir(cap_ty);
+                        let lval = ctx.local_value(f, *cap_local);
+                        if ctx.needs_rc(&cap_cty) {
+                            let cid = *next_id;
+                            *next_id += 1;
+                            let retained = ctx.retain(&cap_cty, &lval);
+                            let _ = write!(
+                                init,
+                                "{} mg_pcv_{cid}{} = {retained}; ",
+                                cap_cty.c_decl(),
+                                ctx.drop_attr(&cap_cty)
+                            );
+                            cap_vals.push(format!("mg_pcv_{cid}"));
+                        } else {
+                            cap_vals.push(lval);
+                        }
+                    }
+                }
+                let _ = write!(init, "if (mg_pw_{id} < INT64_C(1)) mg_panic(\"workers must be >= 1\"); ");
+                if ctx.growing.contains(&elem) {
+                    let _ = write!(
+                        init,
+                        "mg_list_{em} *mg_pl_{id} = ({xs}).shared; int64_t mg_pn_{id} = mg_pl_{id} ? mg_pl_{id}->len : INT64_C(0); const {edecl} *mg_pd_{id} = mg_pl_{id} ? mg_pl_{id}->data : NULL; "
+                    );
+                } else {
+                    let _ = write!(
+                        init,
+                        "int64_t mg_pn_{id} = ({xs}).len; const {edecl} *mg_pd_{id} = ({xs}).data; "
+                    );
+                }
+                let file = ctx.file_sym(f);
+                let line = e.line;
+                if ctx.growing.contains(&ret) {
+                    let _ = write!(
+                        init,
+                        "{rdecl} *mg_pod_{id} = mg_pn_{id} > 0 ? ({rdecl} *)calloc((size_t)mg_pn_{id}, sizeof({rdecl})) : NULL; if (mg_pn_{id} > 0 && !mg_pod_{id}) mg_panic(\"out of memory\"); mg_slice_{rm} mg_pout_{id} = mg_list_{rm}_new(mg_pod_{id}, mg_pn_{id}, false, {file}, INT64_C({line})); "
+                    );
+                } else {
+                    let _ = write!(
+                        init,
+                        "mg_slhdr_{rm} *mg_ph_{id} = mg_pn_{id} > 0 ? mg_slhdr_{rm}_alloc(mg_pn_{id}) : NULL; {rdecl} *mg_pod_{id} = mg_ph_{id} ? mg_ph_{id}->data : NULL; mg_slice_{rm} mg_pout_{id} = (mg_slice_{rm}){{ mg_pod_{id}, mg_pn_{id}, mg_ph_{id} }}; "
+                    );
+                }
+                let mut ctx_fields = format!("INT64_C(0), mg_pn_{id}, mg_pd_{id}, mg_pod_{id}");
+                for cv in &cap_vals {
+                    let _ = write!(ctx_fields, ", {cv}");
+                }
+                let _ = write!(
+                    init,
+                    "if (mg_pn_{id} > 0) {{ mg_pmap_ctx_{site_id} mg_pc_{id} = {{ {ctx_fields} }}; int64_t mg_pt_{id} = mg_pw_{id} < mg_pn_{id} ? mg_pw_{id} : mg_pn_{id}; if (mg_pt_{id} > INT64_C(256)) mg_pt_{id} = INT64_C(256); if (mg_pt_{id} <= INT64_C(1)) {{ mg_pmap_worker_{site_id}(&mg_pc_{id}); }} else {{ pthread_t mg_tids_{id}[256]; int64_t mg_spawned_{id} = INT64_C(0); for (int64_t mg_ti_{id} = INT64_C(1); mg_ti_{id} < mg_pt_{id}; ++mg_ti_{id}) {{ if (pthread_create(&mg_tids_{id}[mg_spawned_{id}], NULL, mg_pmap_worker_{site_id}, &mg_pc_{id}) == 0) ++mg_spawned_{id}; }} mg_pmap_worker_{site_id}(&mg_pc_{id}); for (int64_t mg_ti_{id} = INT64_C(0); mg_ti_{id} < mg_spawned_{id}; ++mg_ti_{id}) pthread_join(mg_tids_{id}[mg_ti_{id}], NULL); }} }} "
+                );
+                (sequence(init, format!("mg_pout_{id}")), CType::Slice(Box::new(ret)))
+            }
             "runtime_stats" => {
                 ctx.uses_telemetry.set(true);
                 ("mg_runtime_stats_json()".into(), CType::Str)
@@ -5000,6 +5086,163 @@ fn collect_spawned_stmts<'a>(stmts: &'a [MirStmt], out: &mut BTreeSet<&'a str>, 
     }
 }
 
+fn collect_pmap_stmts<'a>(stmts: &'a [MirStmt], src_file: &Option<String>, out: &mut Vec<PmapSite<'a>>) {
+    for s in stmts {
+        match s {
+            MirStmt::Assign { expr, .. } | MirStmt::Expr(expr) | MirStmt::Assert { cond: expr, .. }
+            | MirStmt::Return { val: Some(expr), .. } => collect_pmap_expr(expr, src_file, out),
+            MirStmt::PlaceSet { place, val, .. } => {
+                collect_pmap_place(place, src_file, out);
+                collect_pmap_expr(val, src_file, out);
+            }
+            MirStmt::SliceSet { slice, idx, val, .. } => {
+                collect_pmap_expr(slice, src_file, out);
+                collect_pmap_expr(idx, src_file, out);
+                collect_pmap_expr(val, src_file, out);
+            }
+            MirStmt::If { cond, then_body, else_body } => {
+                collect_pmap_expr(cond, src_file, out);
+                collect_pmap_stmts(then_body, src_file, out);
+                collect_pmap_stmts(else_body, src_file, out);
+            }
+            MirStmt::While { cond, step, body } => {
+                collect_pmap_expr(cond, src_file, out);
+                collect_pmap_stmts(step, src_file, out);
+                collect_pmap_stmts(body, src_file, out);
+            }
+            MirStmt::Match { scrutinee, arms } => {
+                collect_pmap_expr(scrutinee, src_file, out);
+                for a in arms {
+                    collect_pmap_stmts(&a.body, src_file, out);
+                }
+            }
+            MirStmt::ArenaScope { body } | MirStmt::TaskScope { body } | MirStmt::LockScope { body, .. } => {
+                collect_pmap_stmts(body, src_file, out);
+            }
+            MirStmt::Spawn { args, .. } => {
+                for a in args {
+                    collect_pmap_expr(a, src_file, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_pmap_place<'a>(place: &'a MirPlace, src_file: &Option<String>, out: &mut Vec<PmapSite<'a>>) {
+    match place {
+        MirPlace::Local(_) => {}
+        MirPlace::Field(base, ..) => collect_pmap_place(base, src_file, out),
+        MirPlace::Index(base, idx, ..) => {
+            collect_pmap_place(base, src_file, out);
+            collect_pmap_expr(idx, src_file, out);
+        }
+    }
+}
+
+fn collect_pmap_expr<'a>(e: &'a MirExpr, src_file: &Option<String>, out: &mut Vec<PmapSite<'a>>) {
+    match &e.kind {
+        MirExprKind::Intrinsic { name, args } if name == "parallel_map_with" && args.len() == 3 => {
+            if let (Type::List(el), Type::List(rt)) = (&args[0].ty, &e.ty) {
+                let elem = CType::from_mir(el);
+                let ret = CType::from_mir(rt);
+                let (callee, captures, lambda) = match &args[2].kind {
+                    MirExprKind::FnRef(n) => (Some(n.clone()), Vec::new(), None),
+                    MirExprKind::Lambda { captures, .. } => (
+                        None,
+                        captures.iter().map(|(id, ty)| (*id, ty.clone(), CType::from_mir(ty))).collect(),
+                        Some(&args[2]),
+                    ),
+                    _ => (None, Vec::new(), None),
+                };
+                out.push(PmapSite {
+                    id: out.len(),
+                    expr_ptr: e as *const MirExpr,
+                    elem,
+                    ret,
+                    callee,
+                    captures,
+                    lambda,
+                    source_file: src_file.clone(),
+                });
+            }
+            for a in args {
+                collect_pmap_expr(a, src_file, out);
+            }
+        }
+        MirExprKind::UnaryOp { expr, .. }
+        | MirExprKind::Cast { expr, .. }
+        | MirExprKind::FieldGet { base: expr, .. }
+        | MirExprKind::SliceLen { slice: expr }
+        | MirExprKind::PoolLen { pool: expr }
+        | MirExprKind::PoolCap { pool: expr }
+        | MirExprKind::IdIndex { id: expr }
+        | MirExprKind::IdGen { id: expr }
+        | MirExprKind::Try { expr, .. }
+        | MirExprKind::DeepClone(expr) => collect_pmap_expr(expr, src_file, out),
+        MirExprKind::PoolNew { cap, .. } => collect_pmap_expr(cap, src_file, out),
+        MirExprKind::BinOp { lhs, rhs, .. }
+        | MirExprKind::SliceGet { slice: lhs, idx: rhs, .. }
+        | MirExprKind::SliceAlloc { len: lhs, init: rhs, .. }
+        | MirExprKind::PoolInsert { pool: lhs, val: rhs }
+        | MirExprKind::PoolGet { pool: lhs, id: rhs }
+        | MirExprKind::PoolRemove { pool: lhs, id: rhs } => {
+            collect_pmap_expr(lhs, src_file, out);
+            collect_pmap_expr(rhs, src_file, out);
+        }
+        MirExprKind::PoolSet { pool, id, val } => {
+            collect_pmap_expr(pool, src_file, out);
+            collect_pmap_expr(id, src_file, out);
+            collect_pmap_expr(val, src_file, out);
+        }
+        MirExprKind::If { cond, then_expr, else_expr } => {
+            collect_pmap_expr(cond, src_file, out);
+            collect_pmap_expr(then_expr, src_file, out);
+            collect_pmap_expr(else_expr, src_file, out);
+        }
+        MirExprKind::Construct { fields, .. }
+        | MirExprKind::ConstructEnum { fields, .. }
+        | MirExprKind::ListLit(fields)
+        | MirExprKind::Interp(fields)
+        | MirExprKind::Intrinsic { args: fields, .. } => {
+            for f in fields {
+                collect_pmap_expr(f, src_file, out);
+            }
+        }
+        MirExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_pmap_expr(k, src_file, out);
+                collect_pmap_expr(v, src_file, out);
+            }
+        }
+        MirExprKind::ConstructWrapper { payload, .. } => {
+            if let Some(p) = payload {
+                collect_pmap_expr(p, src_file, out);
+            }
+        }
+        MirExprKind::Call { args, .. } => {
+            for a in args {
+                collect_pmap_expr(&a.expr, src_file, out);
+            }
+        }
+        MirExprKind::Lambda { pre, body, .. } => {
+            collect_pmap_stmts(pre, src_file, out);
+            collect_pmap_expr(body, src_file, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_pmap_sites<'a>(mir: &'a MirProgram, eligible: &HashSet<&str>) -> Vec<PmapSite<'a>> {
+    let mut sites = Vec::new();
+    for f in &mir.funcs {
+        if eligible.contains(f.name.as_str()) {
+            collect_pmap_stmts(&f.body, &f.source_file, &mut sites);
+        }
+    }
+    sites
+}
+
 fn emit_c_numeric_helpers(c: &mut String) {
     c.push_str(
         "static inline uint32_t mg_f32_to_bits(float v) { uint32_t b; memcpy(&b, &v, sizeof(b)); return b; }\n\
@@ -6401,6 +6644,7 @@ fn emit_c_str_and_clock_helpers(c: &mut String) {
     c.push_str("static inline int64_t mg_clock_us(void) {\n    struct timespec ts;\n    clock_gettime(CLOCK_MONOTONIC, &ts);\n    return (int64_t)ts.tv_sec * INT64_C(1000000) + (int64_t)(ts.tv_nsec / 1000L);\n}\n");
     c.push_str("static inline int64_t mg_now_ms(void) {\n    struct timespec ts;\n    clock_gettime(CLOCK_REALTIME, &ts);\n    return (int64_t)ts.tv_sec * INT64_C(1000) + (int64_t)(ts.tv_nsec / 1000000L);\n}\n");
     c.push_str("static inline void mg_sleep_ms_blocking(int64_t ms) {\n    if (ms <= 0) return;\n    struct timespec req;\n    req.tv_sec = (time_t)(ms / INT64_C(1000));\n    req.tv_nsec = (long)((ms % INT64_C(1000)) * INT64_C(1000000));\n    struct timespec rem;\n    while (nanosleep(&req, &rem) < 0 && errno == EINTR) req = rem;\n}\n");
+    emit_sched_workers(c);
 }
 
 fn emit_c_fs_helpers_decls(c: &mut String) {
@@ -6735,6 +6979,30 @@ fn emit_c_str_and_sys_helpers(c: &mut String) {
     emit_c_fs_helpers_impl(c, false);
 }
 
+fn emit_sched_workers(c: &mut String) {
+    c.push_str(
+        "#if defined(__linux__)\n\
+#include <sched.h>\n\
+#endif\n\
+static __attribute__((unused)) int64_t mg_sched_workers(void) {\n\
+    const char *env = getenv(\"MAGIC_THREADS\");\n\
+    if (env && *env) {\n\
+        long v = strtol(env, NULL, 10);\n\
+        if (v >= 1 && v <= 256) return (int64_t)v;\n\
+    }\n\
+    long n = 0;\n\
+#if defined(__linux__)\n\
+    cpu_set_t set;\n\
+    CPU_ZERO(&set);\n\
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) n = (long)CPU_COUNT(&set);\n\
+#endif\n\
+    if (n < 1) n = sysconf(_SC_NPROCESSORS_ONLN);\n\
+    if (n < 1) n = 1;\n\
+    if (n > 256) n = 256;\n\
+    return (int64_t)n;\n\
+}\n\n",
+    );
+}
 fn emit_context_decls(c: &mut String, uses_threads: bool) {
     c.push_str("typedef struct mg_context mg_context;\n");
     c.push_str("extern mg_context *mg_retain_context(mg_context *ctx);\nextern void mg_release_context(mg_context *ctx);\n");
@@ -7527,6 +7795,105 @@ fn emit_spawn_entry_fn(out: &mut String, sname: &str, sf: &MirFunc, ctx: &CEmitC
     out.push_str("    return NULL;\n}\n\n");
 }
 
+fn emit_pmap_decl(out: &mut String, site: &PmapSite, external: bool) {
+    let id = site.id;
+    let edecl = site.elem.c_decl();
+    let rdecl = site.ret.c_decl();
+    let _ = writeln!(out, "typedef struct {{ int64_t next; int64_t len; const {edecl} *items; {rdecl} *out;");
+    for (i, (_, _, ty)) in site.captures.iter().enumerate() {
+        let _ = writeln!(out, "    {} cap_{i};", ty.c_decl());
+    }
+    let _ = writeln!(out, "}} mg_pmap_ctx_{id};");
+    let qual = if external { "extern " } else { "static " };
+    let _ = writeln!(out, "{qual}void *mg_pmap_worker_{id}(void *raw);");
+}
+
+fn emit_pmap_worker(
+    out: &mut String,
+    site: &PmapSite,
+    ctx: &CEmitCtx,
+    external: bool,
+) {
+    let id = site.id;
+    let edecl = site.elem.c_decl();
+    let rdecl = site.ret.c_decl();
+    if let Some(lambda_expr) = site.lambda
+        && let MirExprKind::Lambda { captures, locals, pre, body } = &lambda_expr.kind
+    {
+        let mut params = Vec::new();
+        let mut mir_params = Vec::new();
+        let mut borrowed = HashSet::new();
+        for (i, (_, cty, c_cty)) in site.captures.iter().enumerate() {
+            params.push(format!("{} mg_l_{i}", c_cty.c_decl()));
+            mir_params.push(crate::mir::MirParam {
+                name: format!("c{i}"),
+                ty: cty.clone(),
+                local: i,
+                is_mut: false,
+                access: crate::ast::ParamAccess::default(),
+            });
+            borrowed.insert(i);
+        }
+        let item_idx = captures.len();
+        params.push(format!("{edecl} mg_l_{item_idx}"));
+        mir_params.push(crate::mir::MirParam {
+            name: "item".into(),
+            ty: locals[item_idx].ty.clone(),
+            local: item_idx,
+            is_mut: false,
+            access: crate::ast::ParamAccess::default(),
+        });
+        borrowed.insert(item_idx);
+        let synth = MirFunc {
+            name: format!("__mg_pmap_lambda_{id}"),
+            is_priv: true,
+            params: mir_params,
+            ret: body.ty.clone(),
+            needs: Vec::new(),
+            locals: locals.clone(),
+            body: Vec::new(),
+            growing_elements: Vec::new(),
+            source_file: site.source_file.clone(),
+            line: lambda_expr.line,
+            extern_c: None,
+        };
+        let ret_decl = if site.ret == CType::Void { "void".into() } else { rdecl.clone() };
+        let _ = writeln!(out, "static {ret_decl} mg_pmap_lambda_{id}({}) {{", params.join(", "));
+        let mut next_id = 0usize;
+        emit_stmts(pre, &synth, ctx, &borrowed, None, 4, &mut next_id, out);
+        let (bs, _) = emit_raw_expr(body, &synth, ctx, &mut next_id);
+        if site.ret == CType::Void {
+            let _ = writeln!(out, "    (void)({bs});");
+        } else {
+            let _ = writeln!(out, "    return {bs};");
+        }
+        let _ = writeln!(out, "}}\n");
+    }
+    let qual = if external { "" } else { "static " };
+    let _ = writeln!(out, "{qual}void *mg_pmap_worker_{id}(void *raw) {{");
+    let _ = writeln!(out, "    mg_pmap_ctx_{id} *ctx = (mg_pmap_ctx_{id} *)raw;");
+    let _ = writeln!(out, "    for (;;) {{");
+    let _ = writeln!(out, "        int64_t idx = __atomic_fetch_add(&ctx->next, INT64_C(1), __ATOMIC_RELAXED);");
+    let _ = writeln!(out, "        if (idx >= ctx->len) break;");
+    let mut args = Vec::new();
+    for i in 0..site.captures.len() {
+        args.push(format!("ctx->cap_{i}"));
+    }
+    args.push("ctx->items[idx]".into());
+    let call = match &site.callee {
+        Some(cf) => format!("mg_fn_{cf}({})", args.join(", ")),
+        None => format!("mg_pmap_lambda_{id}({})", args.join(", ")),
+    };
+    if site.ret == CType::Void {
+        let _ = writeln!(out, "        {call};");
+    } else {
+        let _ = writeln!(out, "        ctx->out[idx] = {call};");
+    }
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    return NULL;");
+    let _ = writeln!(out, "}}\n");
+}
+
 fn emit_c_source(
     raw_mir: &MirProgram,
     proved_funcs: &HashSet<String>,
@@ -7606,9 +7973,11 @@ fn emit_c_source(
             collect_spawned_stmts(&f.body, &mut spawned_funcs, &mut has_task_scope);
         }
     }
+    let pmap_list = collect_pmap_sites(mir, &eligible);
+    let pmap_sites: HashMap<*const MirExpr, usize> = pmap_list.iter().map(|s| (s.expr_ptr, s.id)).collect();
     let has_chan = compound_types.iter().any(|t| matches!(t, CType::Chan(_)));
     let has_mutex = compound_types.iter().any(|t| matches!(t, CType::Mutex(_)));
-    let uses_threads = has_task_scope || has_chan || has_mutex || lib_mode;
+    let uses_threads = has_task_scope || has_chan || has_mutex || !pmap_list.is_empty() || lib_mode;
     let single_threaded_release = release && !uses_threads;
     let small_slices = single_threaded_release && heap_slices.iter()
         .any(|elem| *elem != CType::U8 && !growing.contains(elem));
@@ -7638,6 +8007,7 @@ fn emit_c_source(
         single_threaded_release,
         small_slices,
         loop_access: RefCell::default(),
+        pmap_sites,
         func_file,
         structs: &structs,
         enums: &enums,
@@ -7717,6 +8087,10 @@ fn emit_c_source(
             let sf = func_map[*sname];
             let idx = (fnv1a_64(sname.as_bytes()) as usize) % k;
             emit_spawn_entry_fn(&mut shard_bodies[idx], sname, sf, &ctx, true);
+        }
+        for site in &pmap_list {
+            let idx = site.id % k;
+            emit_pmap_worker(&mut shard_bodies[idx], site, &ctx, true);
         }
 
         let commands = ctx.commands.borrow();
@@ -7799,6 +8173,9 @@ fn emit_c_source(
                 let _ = writeln!(magic_hdr, "}} mg_spawn_args_{sname};");
             }
             let _ = writeln!(magic_hdr, "extern void *mg_spawn_entry_{sname}(void *raw);");
+        }
+        for site in &pmap_list {
+            emit_pmap_decl(&mut magic_hdr, site, true);
         }
         magic_hdr.push('\n');
         display::emit_prototypes(&ctx, &mut magic_hdr, true);
@@ -7900,6 +8277,9 @@ fn emit_c_source(
     for sname in &spawned_funcs {
         let sf = func_map[*sname];
         emit_spawn_entry_fn(&mut functions, sname, sf, &ctx, false);
+    }
+    for site in &pmap_list {
+        emit_pmap_worker(&mut functions, site, &ctx, false);
     }
 
     let mut c = String::with_capacity(8192);
@@ -8027,6 +8407,9 @@ fn emit_c_source(
             let _ = writeln!(c, "}} mg_spawn_args_{sname};");
         }
         let _ = writeln!(c, "static void *mg_spawn_entry_{sname}(void *raw);");
+    }
+    for site in &pmap_list {
+        emit_pmap_decl(&mut c, site, false);
     }
     c.push('\n');
 

@@ -2047,6 +2047,22 @@ impl<'a> Analyzer<'a> {
             return AbsVal::default();
         }
 
+        if fname == "parallel_map_with" && args.len() == 3 {
+            let lval = self.eval_expr(&args[0].expr, env);
+            let lty = self.ap.type_info.expr_type(args[0].expr.id).clone();
+            let elem_ty = self
+                .ap
+                .elem_type_of(&lty)
+                .cloned()
+                .unwrap_or(Type::Unknown);
+            let elem_val = self.project_index(&lval, &elem_ty);
+            let _ = self.eval_expr(&args[1].expr, env);
+            let cb_ret = self.eval_callback(&args[2].expr, &elem_val, env);
+            let own = self.alloc_fresh(expr_id, ret_ty);
+            self.store_into_direct(&own, &cb_ret);
+            return own;
+        }
+
         let mut arg_vals = Vec::with_capacity(args.len());
         for a in args {
             arg_vals.push(self.eval_expr(&a.expr, env));

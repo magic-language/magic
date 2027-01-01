@@ -460,7 +460,7 @@ pub(crate) fn is_builtin_call(name: &str) -> bool {
             | "arena_pos" | "arena_resets" | "arena_heap_allocs" | "sched_executed" | "sched_stolen" | "sched_workers" | "cpu_threads" | "clock_us"
             | "bytes_view" | "str_view"
             | "runtime_stats"
-            | "chan" | "chan_new" | "mutex_new" | "send" | "recv" | "recv_timeout" | "parallel_map" | "parallel_sum"
+            | "chan" | "chan_new" | "mutex_new" | "send" | "recv" | "recv_timeout" | "parallel_map" | "parallel_sum" | "parallel_map_with"
     )
 }
 
@@ -8011,7 +8011,7 @@ fn check_expr_inner(
                         | "now_ms" | "sleep_ms" | "advance_clock" | "clock_us" | "runtime_stats"
                         | "arena_bytes" | "arena_pos" | "arena_resets" | "arena_heap_allocs"
                         | "sched_executed" | "sched_stolen" | "sched_workers" | "cpu_threads"
-                        | "chan" | "chan_new" | "mutex_new" | "send" | "recv" | "parallel_map" | "parallel_sum"
+                        | "chan" | "chan_new" | "mutex_new" | "send" | "recv" | "parallel_map" | "parallel_sum" | "parallel_map_with"
                         | "fuzz_int" | "fuzz_slice"
                 )
             {
@@ -9094,7 +9094,7 @@ fn check_expr_inner(
                 }
                 "http_listen_config" | "http_shutdown" => {
                     let parameters: &[Type] = if name == "http_listen_config" {
-                        &[Type::Str, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64]
+                        &[Type::Str, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64]
                     } else {
                         &[Type::I64, Type::I64]
                     };
@@ -10476,6 +10476,38 @@ fn check_expr_inner(
                         return (Type::List(Box::new(out_ty)), 0);
                     }
                     err(diags, "type_mismatch", args[0].expr.line, ctx.func, format!("`parallel_map` expects a list, got {}", lty.display()));
+                    return (Type::List(Box::new(Type::Unknown)), 0);
+                }
+                "parallel_map_with" => {
+                    if !ctx.in_spec && !has_cap(ctx.needs, "par", info) {
+                        err(diags, "missing_capability", expr.line, ctx.func, "`parallel_map_with` requires `needs { par }` on enclosing function");
+                    }
+                    if args.len() != 3 {
+                        err(diags, "arity_mismatch", expr.line, ctx.func, "`parallel_map_with(xs, workers, f)` expects 3 arguments");
+                        return (Type::List(Box::new(Type::Unknown)), 0);
+                    }
+                    let (lty, lreg) = check_expr(&args[0].expr, None, env, ctx, diags, info);
+                    if lreg > 0 {
+                        err(diags, "arena_escape", args[0].expr.line, ctx.func, "cannot pass arena-allocated list to `parallel_map_with`");
+                    }
+                    let (wty, _) = check_expr(&args[1].expr, Some(&Type::I64), env, ctx, diags, info);
+                    if !wty.matches(&Type::I64) {
+                        err(diags, "type_mismatch", args[1].expr.line, ctx.func, format!("`parallel_map_with` workers expects i64, got {}", wty.display()));
+                    }
+                    if let Type::List(elem) = lty {
+                        let (out_ty, _) = check_callback(&args[2].expr, &elem, true, env, ctx, diags, info);
+                        if !ctx.in_spec && is_linear(&out_ty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                            err(
+                                diags,
+                                "linear_in_collection",
+                                expr.line,
+                                ctx.func,
+                                format!("cannot store linear type {} in list `[{}]`", out_ty.display(), out_ty.display()),
+                            );
+                        }
+                        return (Type::List(Box::new(out_ty)), 0);
+                    }
+                    err(diags, "type_mismatch", args[0].expr.line, ctx.func, format!("`parallel_map_with` expects a list, got {}", lty.display()));
                     return (Type::List(Box::new(Type::Unknown)), 0);
                 }
                 "parallel_sum" => {

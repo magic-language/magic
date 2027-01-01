@@ -1055,6 +1055,7 @@ pub enum Op {
     Spawn(usize, usize),
     ParallelMap,
     ParallelSum,
+    ParallelMapWith,
     SchedExecuted,
     SchedStolen,
     SchedWorkers,
@@ -2811,6 +2812,7 @@ impl<'a> MirCompiler<'a> {
                     "recv_timeout" => self.code.push(Op::RecvTimeout),
                     "parallel_map" => self.code.push(Op::ParallelMap),
                     "parallel_sum" => self.code.push(Op::ParallelSum),
+                    "parallel_map_with" => self.code.push(Op::ParallelMapWith),
                     "sched_executed" => self.code.push(Op::SchedExecuted),
                     "sched_stolen" => self.code.push(Op::SchedStolen),
                     "sched_workers" => self.code.push(Op::SchedWorkers),
@@ -3216,6 +3218,7 @@ fn exec_common_op(
         Op::ListMap | Op::ListFilter | Op::ListAny => exec_list_callback(op, m, stack, allow_io, rt),
         Op::ParallelMap if rt.fuel_limit.is_some() => exec_list_callback(op, m, stack, false, rt),
         Op::ParallelSum if rt.fuel_limit.is_some() => exec_isolate_sum(m, stack, rt),
+        Op::ParallelMapWith if rt.fuel_limit.is_some() => exec_isolate_map_with(m, stack, rt),
         _ => try_op(op, m, locals, stack, allow_io, rt),
     };
     match result {
@@ -3244,6 +3247,31 @@ fn exec_isolate_sum(
         sum = sum.checked_add(v.as_i64()?).ok_or_else(|| RuntimeTrap::error("integer overflow in `parallel_sum`"))?;
     }
     stack.push(Val::Int(sum));
+    Ok(None)
+}
+
+fn exec_isolate_map_with(
+    m: &Arc<BytecodeModule>,
+    stack: &mut Vec<Val>,
+    rt: &mut RuntimeCtx,
+) -> Result<Option<usize>, RuntimeTrap> {
+    let cb = pop(stack)?;
+    let workers = pop(stack)?.as_i64()?;
+    let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected list")) };
+    if workers < 1 {
+        return Err(RuntimeTrap::RuntimeError("workers must be >= 1".into()));
+    }
+    let snapshot: Vec<Val> = items.lock().unwrap().clone();
+    let mut out = Vec::with_capacity(snapshot.len());
+    for x in snapshot {
+        rt.charge_fuel(1)?;
+        let v = call_callback(m, &cb, x, false, rt);
+        if rt.trap.is_some() {
+            return Ok(None);
+        }
+        out.push(v);
+    }
+    stack.push(Val::List(Arc::new(Mutex::new(out))));
     Ok(None)
 }
 
@@ -4460,6 +4488,14 @@ fn try_op(
             let vals = sched::parallel_map_vm(m, &snapshot, &cb)?;
             stack.push(Val::List(Arc::new(Mutex::new(vals))));
         }
+        Op::ParallelMapWith => {
+            let cb = pop(stack)?;
+            let workers = pop(stack)?.as_i64()?;
+            let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected list")) };
+            let snapshot: Vec<Val> = items.lock().unwrap().clone();
+            let vals = sched::parallel_map_with_vm(m, &snapshot, workers, &cb)?;
+            stack.push(Val::List(Arc::new(Mutex::new(vals))));
+        }
         Op::ParallelSum => {
             let cb = pop(stack)?;
             let n = pop(stack)?.as_i64()?;
@@ -4474,7 +4510,7 @@ fn try_op(
             stack.push(Val::Int(n));
         }
         Op::SchedWorkers => {
-            let n = rt.sched.as_ref().map_or(0, |s| s.stats_workers());
+            let n = rt.sched.as_ref().map_or_else(sched::scheduler_width, |s| s.stats_workers());
             stack.push(Val::Int(n));
         }
         Op::CpuThreads => stack.push(Val::Int(sched::cpu_threads() as i64)),
