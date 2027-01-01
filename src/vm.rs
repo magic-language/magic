@@ -1141,6 +1141,7 @@ pub enum Op {
     HttpAcceptTimeout,
     HttpNext,
     HttpListenConfig,
+    HttpServeStart,
     HttpShutdown,
     HttpReqMethod,
     HttpReqPath,
@@ -2905,6 +2906,7 @@ impl<'a> MirCompiler<'a> {
                     }
                     "http_next" => self.code.push(Op::HttpNext),
                     "http_listen_config" => self.code.push(Op::HttpListenConfig),
+                    "http_serve_start" => self.code.push(Op::HttpServeStart),
                     "http_shutdown" => self.code.push(Op::HttpShutdown),
                     "http_req_method" => self.code.push(Op::HttpReqMethod),
                     "http_req_path" => self.code.push(Op::HttpReqPath),
@@ -5254,13 +5256,19 @@ fn try_op(
             stack.push(net::http_next(srv));
         }
         Op::HttpListenConfig => {
+            let workers = pop(stack)?.as_i64()?;
             let max_connections = pop(stack)?.as_i64()?;
             let idle = pop(stack)?.as_i64()?;
             let write = pop(stack)?.as_i64()?;
             let read = pop(stack)?.as_i64()?;
             let max_body = pop(stack)?.as_i64()?;
             let addr = pop(stack)?;
-            stack.push(net::http_listen_config(addr.as_str()?, [max_body, read, write, idle, max_connections]));
+            stack.push(net::http_listen_config(addr.as_str()?, [max_body, read, write, idle, max_connections], workers));
+        }
+        Op::HttpServeStart => {
+            let workers = pop(stack)?.as_i64()?;
+            let srv = pop(stack)?.as_i64()?;
+            stack.push(net::http_serve_start(srv, workers));
         }
         Op::HttpShutdown => {
             let grace = pop(stack)?.as_i64()?;

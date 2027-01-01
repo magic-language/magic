@@ -130,7 +130,7 @@ priv fn serve_producer(srv: i64, ch: chan<Option<Request>>, wait_ms: i64, shard:
 
 fn serve(srv: i64, ch: chan<Option<Request>>, workers: i64, poll_ms: i64) -> Result<i64, str> needs { net, io, async } {
     let wait_ms = if poll_ms > 0 { poll_ms } else { 50 }
-    let limit = if workers > 0 { workers } else { 1 }
+    let limit = http_serve_start(srv, workers)?
     let producers = http_shards(srv)
     let results: chan<i64> = chan(producers)
     if producers == 1 {

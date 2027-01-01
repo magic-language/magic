@@ -2943,6 +2943,20 @@ fn emit_raw_expr(
                 }
                 (sequence(init, format!("mg_reply_{id}")), ty)
             }
+            "http_serve_start" => {
+                ctx.uses_net.set(true);
+                let id = *next_id;
+                *next_id += 1;
+                let ty = CType::from_mir(&e.ty);
+                let mut init = format!("{} mg_reply_{id} = {{ 0 }}; ", ty.c_decl());
+                let mut params = Vec::new();
+                for arg in args.iter() {
+                    params.push(emit_borrowed(arg, f, ctx, &mut init, next_id, false).0);
+                }
+                let joined = params.join(", ");
+                let _ = write!(init, "const char *mg_err_{id} = mg_net_http_serve_start({joined}, &mg_reply_{id}.val); mg_reply_{id}.is_ok = !mg_err_{id}; if (mg_err_{id}) mg_reply_{id}.err = mg_str_from_cstr(mg_err_{id}); ");
+                (sequence(init, format!("mg_reply_{id}")), ty)
+            }
             "http_listen" => {
                 ctx.uses_net.set(true);
                 let id = *next_id;
@@ -7145,7 +7159,8 @@ extern const char *mg_net_tcp_connect_ctx(mg_context *ctx, mg_str addr, int64_t 
 extern const char *mg_net_tcp_read_ctx_raw(mg_context *ctx, int64_t conn, int64_t max_bytes, uint8_t **data, int64_t *len);\n\
 extern mg_context *mg_net_http_req_context(int64_t conn);\n\
 extern bool mg_net_http_request_ctx(mg_context *ctx, mg_str method, mg_str url, const mg_str *hkeys, const mg_str *hvals, int64_t hcount, mg_str body, int64_t timeout_ms, int64_t *out_status, mg_str **out_rkeys, mg_str **out_rvals, int64_t *out_rcount, mg_str *out_body, mg_str *out_err);\n\
-extern const char *mg_net_http_listen_config(mg_str addr, int64_t body, int64_t read, int64_t write, int64_t idle, int64_t connections, int64_t *out);\n\
+extern const char *mg_net_http_listen_config(mg_str addr, int64_t body, int64_t read, int64_t write, int64_t idle, int64_t connections, int64_t workers, int64_t *out);\n\
+extern const char *mg_net_http_serve_start(int64_t srv_id, int64_t workers, int64_t *out);\n\
 extern const char *mg_net_http_shutdown(int64_t srv_id, int64_t grace);\n\
 extern const char *mg_net_http_next(int64_t srv_id, int64_t *out);\n\
 extern const char *mg_net_http_listen(mg_str addr, int64_t *out);\n\

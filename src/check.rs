@@ -442,7 +442,7 @@ pub(crate) fn is_builtin_call(name: &str) -> bool {
             | "tcp_listen" | "tcp_local_port" | "tcp_accept" | "tcp_connect" | "tcp_read" | "tcp_close" | "tcp_write" | "tcp_set_timeout"
             | "http_respond" | "http_respond_bytes" | "http_respond_full" | "http_req_upgrade"
             | "http_listen" | "http_local_port" | "http_shards" | "http_accept" | "http_accept_timeout" | "http_close"
-            | "http_next" | "http_listen_config" | "http_shutdown" | "http_dispatch_request"
+            | "http_next" | "http_listen_config" | "http_shutdown" | "http_dispatch_request" | "http_serve_start"
             | "ctx_background" | "ctx_with_cancel" | "ctx_with_timeout" | "ctx_cancel" | "ctx_is_done" | "ctx_err"
             | "ctx_remaining_ms" | "sleep_ctx" | "chan_recv_ctx" | "chan_send_ctx"
             | "http_request_ctx" | "http_request_ctx_bytes" | "tcp_connect_ctx" | "tcp_read_ctx" | "http_req_context"
@@ -8003,7 +8003,7 @@ fn check_expr_inner(
                         | "ctx_with_cancel" | "ctx_with_timeout" | "ctx_cancel" | "ctx_is_done" | "ctx_err"
                         | "ctx_remaining_ms" | "sleep_ctx" | "chan_recv_ctx" | "chan_send_ctx"
                         | "http_request_ctx" | "http_request_ctx_bytes" | "tcp_connect_ctx" | "tcp_read_ctx" | "http_req_context"
-                        | "http_next" | "http_listen_config" | "http_shutdown" | "http_dispatch_request"
+                        | "http_next" | "http_listen_config" | "http_shutdown" | "http_dispatch_request" | "http_serve_start"
                         | "http_accept" | "http_accept_timeout" | "http_shards" | "http_close" | "http_stream_start" | "http_stream_start_keep_alive" | "http_stream_write" | "http_stream_write_bytes" | "http_stream_end" | "http_stream_finish"
                         | "http_get" | "http_post" | "http_request" | "http_request_timeout"
                         | "http_client_open" | "http_client_open_bytes" | "http_client_read" | "http_client_close"
@@ -9129,6 +9129,27 @@ fn check_expr_inner(
                         }
                     }
                     return (Type::I64, 0);
+                }
+                "http_serve_start" => {
+                    if !ctx.in_spec && !has_cap(ctx.needs, "net", info) {
+                        err(diags, "missing_capability", expr.line, ctx.func, "http_serve_start requires needs { net }");
+                    }
+                    if ctx.current_file != Some("std/http.mg") {
+                        err(diags, "private_function", expr.line, ctx.func, "http_serve_start is internal to std/http");
+                    }
+                    if args.len() != 2 {
+                        err(diags, "arity_mismatch", expr.line, ctx.func, "http_serve_start expects two arguments");
+                    } else {
+                        let (srv, _) = check_expr(&args[0].expr, Some(&Type::I64), env, ctx, diags, info);
+                        if !srv.matches(&Type::I64) {
+                            err(diags, "type_mismatch", expr.line, ctx.func, "http_serve_start server expects i64");
+                        }
+                        let (workers, _) = check_expr(&args[1].expr, Some(&Type::I64), env, ctx, diags, info);
+                        if !workers.matches(&Type::I64) {
+                            err(diags, "type_mismatch", expr.line, ctx.func, "http_serve_start workers expects i64");
+                        }
+                    }
+                    return (Type::Result(Box::new(Type::I64), Box::new(Type::Str)), 0);
                 }
                 "http_accept_timeout" => {
                     if !ctx.in_spec && !has_cap(ctx.needs, "net", info) {
