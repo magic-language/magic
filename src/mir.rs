@@ -191,6 +191,77 @@ pub enum Check {
     FoldedRemainder,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
+pub enum ProofOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    SliceGet,
+    SliceSet,
+    IndexPlace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
+pub struct ProofSite {
+    pub func: String,
+    pub expr_id: usize,
+    pub stmt_line: usize,
+    pub op: ProofOp,
+    pub occurrence: u32,
+    pub width_bits: u8,
+    pub signed: bool,
+}
+
+#[allow(dead_code)]
+impl ProofSite {
+    pub fn new(
+        func: String,
+        expr_id: usize,
+        stmt_line: usize,
+        op: ProofOp,
+        occurrence: u32,
+        width_bits: u8,
+        signed: bool,
+    ) -> ProofSite {
+        ProofSite { func, expr_id, stmt_line, op, occurrence, width_bits, signed }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct ProofFacts {
+    pub sites: HashSet<ProofSite>,
+}
+
+#[allow(dead_code)]
+impl ProofFacts {
+    pub fn empty() -> ProofFacts {
+        ProofFacts { sites: HashSet::new() }
+    }
+
+    pub fn insert(&mut self, site: ProofSite) {
+        self.sites.insert(site);
+    }
+
+    pub fn contains(&self, site: &ProofSite) -> bool {
+        self.sites.contains(site)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sites.is_empty()
+    }
+}
+
+#[allow(dead_code)]
+pub fn int_type_width_signed(ty: &Type) -> Option<(u8, bool)> {
+    let bits = ty.int_bit_width()?;
+    Some((bits as u8, ty.is_signed_int()))
+}
+
 #[derive(Debug, Clone)]
 pub enum MirStmt {
     Assign { dst: usize, is_decl: bool, expr: MirExpr },
@@ -350,9 +421,13 @@ struct LowerCtx<'a> {
     loop_defer_depths: Vec<usize>,
     active_invariants: Vec<String>,
     pending_pre: Vec<MirStmt>,
+    facts: &'a ProofFacts,
+    current_func: String,
+    site_occurrence: HashMap<(usize, usize, ProofOp), u32>,
 }
 
 impl<'a> LowerCtx<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         structs: &'a HashMap<&'a str, &'a StructDef>,
         enums: &'a HashMap<&'a str, &'a EnumDef>,
@@ -365,6 +440,8 @@ impl<'a> LowerCtx<'a> {
         inv_helper_names: &'a mut HashMap<String, String>,
         ret_ty: Type,
         in_test: bool,
+        facts: &'a ProofFacts,
+        current_func: String,
     ) -> Self {
         let ret_ty = lower_tuple_type(&ret_ty, tuple_structs, tuple_order);
         Self {
@@ -391,6 +468,45 @@ impl<'a> LowerCtx<'a> {
             loop_defer_depths: Vec::new(),
             active_invariants: Vec::new(),
             pending_pre: Vec::new(),
+            facts,
+            current_func,
+            site_occurrence: HashMap::new(),
+        }
+    }
+
+    fn site_check(&mut self, expr_id: usize, stmt_line: usize, op: ProofOp, ws: Option<(u8, bool)>) -> Check {
+        if self.facts.is_empty() {
+            return Check::Runtime;
+        }
+        let Some((width_bits, signed)) = ws else {
+            return Check::Runtime;
+        };
+        let counter = self.site_occurrence.entry((expr_id, stmt_line, op)).or_insert(0);
+        let occurrence = *counter;
+        *counter += 1;
+        let site = ProofSite::new(self.current_func.clone(), expr_id, stmt_line, op, occurrence, width_bits, signed);
+        if self.facts.contains(&site) {
+            Check::Proven
+        } else {
+            Check::Runtime
+        }
+    }
+
+    fn proof_op(op: BinOp) -> Option<ProofOp> {
+        match op {
+            BinOp::Add => Some(ProofOp::Add),
+            BinOp::Sub => Some(ProofOp::Sub),
+            BinOp::Mul => Some(ProofOp::Mul),
+            BinOp::Div => Some(ProofOp::Div),
+            BinOp::Mod => Some(ProofOp::Mod),
+            _ => None,
+        }
+    }
+
+    fn binop_check(&mut self, expr_id: usize, stmt_line: usize, op: BinOp, ty: &Type) -> Check {
+        match Self::proof_op(op) {
+            Some(proof_op) => self.site_check(expr_id, stmt_line, proof_op, int_type_width_signed(ty)),
+            None => Check::Runtime,
         }
     }
 
@@ -1034,6 +1150,8 @@ impl<'a> LowerCtx<'a> {
                     self.inv_helper_names,
                     Type::Void,
                     false,
+                    self.facts,
+                    hname.clone(),
                 );
                 let param_local = helper_ctx.alloc_local("v".into(), lowered_ty.clone(), true, false);
                 let mut hbody = Vec::new();
@@ -1542,7 +1660,8 @@ impl<'a> LowerCtx<'a> {
                     {
                         val = self.maybe_deep_clone(val);
                     }
-                    out.push(MirStmt::SliceSet { check: Check::Runtime, slice, idx: idx_m, val });
+                    let idx_check = self.site_check(s.line, s.line, ProofOp::SliceSet, Some((64, true)));
+                    out.push(MirStmt::SliceSet { check: idx_check, slice, idx: idx_m, val });
                     if let Some(ref p) = place_for_inv {
                         self.emit_place_chain_invariant_asserts(p, s.line, &mut out);
                     }
@@ -1556,10 +1675,11 @@ impl<'a> LowerCtx<'a> {
                         let rhs_m = self.lower_expr(rhs);
                         let lhs_val = self.guard_head_for(lhs_init, mark, &rhs_m);
                         self.flush_pre(&mut out);
+                        let op_check = self.binop_check(0, s.line, *op, &vty);
                         let combined = MirExpr {
                             line: s.line,
                             kind: MirExprKind::BinOp {
-                                check: Check::Runtime,
+                                check: op_check,
                                 op: *op,
                                 lhs: Box::new(lhs_val),
                                 rhs: Box::new(rhs_m),
@@ -1593,10 +1713,11 @@ impl<'a> LowerCtx<'a> {
                             self.pending_pre.extend(tail);
                         }
                         self.flush_pre(&mut out);
+                        let op_check = self.binop_check(0, s.line, *op, &fty);
                         let combined = MirExpr {
                             line: s.line,
                             kind: MirExprKind::BinOp {
-                                check: Check::Runtime,
+                                check: op_check,
                                 op: *op,
                                 lhs: Box::new(cur_val),
                                 rhs: Box::new(rhs_m),
@@ -1615,14 +1736,16 @@ impl<'a> LowerCtx<'a> {
                             let index = self.lower_expr(idx);
                             let index = self.materialize_val(index);
                             let ty = self.lower_ty(elem);
-                            let place = MirPlace::Index(Box::new(base_place), Box::new(index), ty.clone(), Check::Runtime);
+                            let idx_check = self.site_check(idx.id, s.line, ProofOp::IndexPlace, Some((64, true)));
+                            let place = MirPlace::Index(Box::new(base_place), Box::new(index), ty.clone(), idx_check);
                             let lhs = self.place_to_expr(&place);
                             let lhs = self.materialize_val(lhs);
                             let rhs = self.lower_expr(rhs);
                             self.flush_pre(&mut out);
+                            let op_check = self.binop_check(0, s.line, *op, &ty);
                             let val = MirExpr {
                                 line: s.line, ty,
-                                kind: MirExprKind::BinOp { op: *op, lhs: Box::new(lhs), rhs: Box::new(rhs), check: Check::Runtime },
+                                kind: MirExprKind::BinOp { op: *op, lhs: Box::new(lhs), rhs: Box::new(rhs), check: op_check },
                             };
                             out.push(MirStmt::PlaceSet { place, val });
                             continue;
@@ -1656,10 +1779,11 @@ impl<'a> LowerCtx<'a> {
                         let idx_id = self.alloc_temp(idx_ty.clone());
                         out.push(MirStmt::Assign { dst: slice_id, is_decl: true, expr: slice_m });
                         out.push(MirStmt::Assign { dst: idx_id, is_decl: true, expr: idx_m });
+                        let get_check = self.site_check(idx.id, s.line, ProofOp::SliceGet, Some((64, true)));
                         let cur = MirExpr {
                             line: s.line,
                             kind: MirExprKind::SliceGet {
-                                check: Check::Runtime,
+                                check: get_check,
                                 slice: Box::new(MirExpr { line: s.line, kind: MirExprKind::Local(slice_id), ty: slice_ty.clone() }),
                                 idx: Box::new(MirExpr { line: s.line, kind: MirExprKind::Local(idx_id), ty: idx_ty.clone() }),
                             },
@@ -1669,18 +1793,20 @@ impl<'a> LowerCtx<'a> {
                         let rhs_m = self.lower_expr(rhs);
                         let cur_val = self.guard_head_for(cur, mark_rhs, &rhs_m);
                         self.flush_pre(&mut out);
+                        let op_check = self.binop_check(0, s.line, *op, &elem_ty);
                         let combined = MirExpr {
                             line: s.line,
                             kind: MirExprKind::BinOp {
-                                check: Check::Runtime,
+                                check: op_check,
                                 op: *op,
                                 lhs: Box::new(cur_val),
                                 rhs: Box::new(rhs_m),
                             },
                             ty: elem_ty,
                         };
+                        let set_check = self.site_check(idx.id, s.line, ProofOp::SliceSet, Some((64, true)));
                         out.push(MirStmt::SliceSet {
-                            check: Check::Runtime,
+                            check: set_check,
                             slice: MirExpr { line: s.line, kind: MirExprKind::Local(slice_id), ty: slice_ty },
                             idx: MirExpr { line: s.line, kind: MirExprKind::Local(idx_id), ty: idx_ty },
                             val: combined,
@@ -2360,6 +2486,8 @@ impl<'a> LowerCtx<'a> {
                     self.inv_helper_names,
                     Type::Void,
                     false,
+                    self.facts,
+                    self.current_func.clone(),
                 );
                 for cname in &free_names {
                     let outer_id = self.env[cname];
@@ -2505,9 +2633,10 @@ impl<'a> LowerCtx<'a> {
                 let mark = self.pending_pre.len();
                 let mi = self.lower_expr(idx);
                 let mb = self.guard_head_for(mb, mark, &mi);
+                let check = self.site_check(expr.id, expr.line, ProofOp::SliceGet, Some((64, true)));
                 MirExpr {
                     line: expr.line,
-                    kind: MirExprKind::SliceGet { check: Check::Runtime, slice: Box::new(mb), idx: Box::new(mi) },
+                    kind: MirExprKind::SliceGet { check, slice: Box::new(mb), idx: Box::new(mi) },
                     ty,
                 }
             }
@@ -2618,9 +2747,10 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     (ml, mr)
                 };
+                let check = self.binop_check(expr.id, expr.line, *op, &ty);
                 MirExpr {
                     line: expr.line,
-                    kind: MirExprKind::BinOp { check: Check::Runtime, op: *op, lhs: Box::new(ml), rhs: Box::new(mr) },
+                    kind: MirExprKind::BinOp { check, op: *op, lhs: Box::new(ml), rhs: Box::new(mr) },
                     ty,
                 }
             }
@@ -4418,6 +4548,7 @@ fn lower_func(
     tuple_order: &mut Vec<String>,
     inv_helpers: &mut Vec<MirFunc>,
     inv_helper_names: &mut HashMap<String, String>,
+    facts: &ProofFacts,
 ) -> MirFunc {
     let mut ctx = LowerCtx::new(
         structs,
@@ -4431,6 +4562,8 @@ fn lower_func(
         inv_helper_names,
         f.ret.clone(),
         false,
+        facts,
+        name.clone(),
     );
     let mut params = Vec::with_capacity(f.params.len());
     for p in &f.params {
@@ -4555,6 +4688,10 @@ fn lower_json_default(
 }
 
 pub fn lower_program(prog: &Program, type_info: &TypeInfo) -> MirProgram {
+    lower_program_with_facts(prog, type_info, &ProofFacts::empty())
+}
+
+pub fn lower_program_with_facts(prog: &Program, type_info: &TypeInfo, facts: &ProofFacts) -> MirProgram {
     let structs_map: HashMap<&str, &StructDef> = prog.structs.iter().map(|s| (s.name.as_str(), s)).collect();
     let enums_map: HashMap<&str, &EnumDef> = prog.enums.iter().map(|e| (e.name.as_str(), e)).collect();
     let enum_index: HashMap<&str, usize> = prog.enums.iter().enumerate().map(|(i, e)| (e.name.as_str(), i)).collect();
@@ -4646,6 +4783,7 @@ pub fn lower_program(prog: &Program, type_info: &TypeInfo) -> MirProgram {
                 &mut tuple_order,
                 &mut inv_helpers,
                 &mut inv_helper_names,
+                facts,
             )
         })
         .collect();
@@ -4666,6 +4804,8 @@ pub fn lower_program(prog: &Program, type_info: &TypeInfo) -> MirProgram {
                 &mut inv_helper_names,
                 Type::Void,
                 true,
+                facts,
+                t.name.clone(),
             );
             let mut body = Vec::new();
             let fake_clock_ms = t
@@ -4728,6 +4868,8 @@ pub fn lower_program(prog: &Program, type_info: &TypeInfo) -> MirProgram {
                 &mut inv_helper_names,
                 Type::Void,
                 false,
+                facts,
+                fz.name.clone(),
             );
             let mut params = Vec::with_capacity(fz.params.len());
             for p in &fz.params {
