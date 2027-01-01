@@ -403,6 +403,9 @@ struct mg_http_conn {
 
 typedef struct mg_tcp_socket {
     int fd;
+    char *pending;
+    size_t pending_len;
+    size_t pending_pos;
     int64_t timeout_ms;
     uint64_t refs;
     bool listener;
@@ -767,6 +770,7 @@ static const char *mg_http_reason(int64_t status) {
         case 201: return "Created";
         case 202: return "Accepted";
         case 204: return "No Content";
+        case 206: return "Partial Content";
         case 301: return "Moved Permanently";
         case 302: return "Found";
         case 304: return "Not Modified";
@@ -835,6 +839,7 @@ static bool mg_net_parse_usize(const char *s, size_t len, size_t *out) {
 static void mg_net_tcp_release(mg_tcp_socket *socket) {
     if (__atomic_sub_fetch(&socket->refs, 1u, __ATOMIC_ACQ_REL) == 0u) {
         mg_net_close_fd(socket->fd);
+        free(socket->pending);
         free(socket);
     }
 }
@@ -970,13 +975,31 @@ static int64_t mg_net_tcp_deadline(const mg_tcp_socket *socket) {
     return ms > 0 ? mg_net_after_ms(ms) : 0;
 }
 
-static const char *mg_net_tcp_receive(mg_context *ctx, int fd, void *buf, size_t want,
-        int64_t deadline, int flags, size_t *got) {
+static size_t mg_tcp_read_pending(mg_tcp_socket *socket, void *buf, size_t want) {
+    size_t pos = __atomic_load_n(&socket->pending_pos, __ATOMIC_RELAXED);
+    while (pos < socket->pending_len) {
+        size_t available = socket->pending_len - pos;
+        size_t take = want < available ? want : available;
+        size_t next = pos + take;
+        if (__atomic_compare_exchange_n(&socket->pending_pos, &pos, next, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            memcpy(buf, socket->pending + pos, take);
+            return take;
+        }
+    }
+    return 0;
+}
+
+static const char *mg_net_tcp_receive(mg_context *ctx, mg_tcp_socket *socket, void *buf, size_t want,
+        int64_t deadline, size_t *got) {
     for (;;) {
         if (ctx) mg_context_lock();
         const char *error = mg_context_error_locked(ctx);
         int64_t left = deadline == 0 ? 60000 : deadline - mg_net_mono_ms();
-        ssize_t n = !error && left > 0 ? recv(fd, buf, want, flags) : -1;
+        ssize_t n = -1;
+        if (!error && left > 0) {
+            size_t buffered = socket->pending_len ? mg_tcp_read_pending(socket, buf, want) : 0;
+            n = buffered ? (ssize_t)buffered : recv(socket->fd, buf, want, 0);
+        }
         int io_error = errno;
         if (ctx) mg_context_unlock();
         if (error) return error;
@@ -987,7 +1010,7 @@ static const char *mg_net_tcp_receive(mg_context *ctx, int fd, void *buf, size_t
         }
         if (io_error == EINTR) continue;
         if (io_error != EAGAIN && io_error != EWOULDBLOCK) return "read failed";
-        (void)mg_net_await(fd, 0, mg_net_wait_slice(ctx, left));
+        (void)mg_net_await(socket->fd, 0, mg_net_wait_slice(ctx, left));
     }
 }
 
@@ -1006,7 +1029,7 @@ MG_API const char *mg_net_tcp_read_ctx_raw(mg_context *ctx, int64_t conn_id, int
             error = "out of memory";
         } else {
             size_t got = 0;
-            error = mg_net_tcp_receive(ctx, socket->fd, buf, want, mg_net_tcp_deadline(socket), 0, &got);
+            error = mg_net_tcp_receive(ctx, socket, buf, want, mg_net_tcp_deadline(socket), &got);
             if (!error && got > 0) {
                 *out_data = buf;
                 *out_len = (int64_t)got;
@@ -1427,7 +1450,7 @@ static const char *mg_http_parse_headers(mg_http_conn *conn, bool ignore_empty_e
         conn->body_in_raw = true;
         conn->body_received = content_len;
         size_t extra = have - content_len;
-        if (conn->keep_alive && extra &&
+        if (extra &&
             !mg_net_buf_append(&conn->pending, &conn->pending_len, &conn->pending_cap, raw + body_offset + content_len, extra)) return "read failed";
     } else if (have) {
         conn->body = (uint8_t *)malloc(have);
@@ -1501,7 +1524,7 @@ static const char *mg_http_parse_body(mg_http_conn *c, bool *waiting, unsigned *
                         c->chunk_pos += len + 2u;
                         c->trailer_bytes += len + 2u;
                         if (len) continue;
-                        size_t extra = c->keep_alive ? c->pending_len - c->chunk_pos : 0u;
+                        size_t extra = c->pending_len - c->chunk_pos;
                         if (extra) memmove(c->pending, c->pending + c->chunk_pos, extra);
                         else {
                             free(c->pending);
@@ -1657,13 +1680,17 @@ static void mg_http_cancel_context(mg_http_conn *c, bool detach) {
     }
 }
 
-static void mg_http_finish_locked(mg_http_conn *c, bool reuse) {
-    mg_http_srv *srv = c->server;
+static void mg_http_unlink_locked(mg_http_conn *c) {
     mg_http_cancel_context(c, true);
-    reuse = reuse && c->handle;
     if (c->handle) (void)mg_pool_take(&mg_http_conns, c->handle);
     *c->prev = c->next;
     if (c->next) c->next->prev = c->prev;
+}
+
+static void mg_http_finish_locked(mg_http_conn *c, bool reuse) {
+    mg_http_srv *srv = c->server;
+    reuse = reuse && c->handle;
+    mg_http_unlink_locked(c);
     if (!reuse || !mg_http_idle_park(srv, c)) {
         (void)shutdown(c->fd, SHUT_RDWR);
         mg_net_close_fd(c->fd);
@@ -2254,7 +2281,7 @@ MG_API mg_str mg_net_tcp_read_text(int64_t conn) {
         size_t want = target - len;
         if (want > sizeof(chunk)) want = sizeof(chunk);
         size_t got = 0;
-        if (mg_net_tcp_receive(NULL, socket->fd, chunk, want, deadline, 0, &got) || got == 0) break;
+        if (mg_net_tcp_receive(NULL, socket, chunk, want, deadline, &got) || got == 0) break;
         size_t start = len > 3u ? len - 3u : 0u;
         if (!mg_net_buf_append(&buf, &len, &cap, chunk, got)) break;
         if (!has_head) {
@@ -2353,6 +2380,67 @@ MG_API const char *mg_net_http_respond_headers(
     return NULL;
 }
 
+MG_API const char *mg_net_http_req_upgrade(int64_t id, const mg_str *keys, const mg_str *values, int64_t count, int64_t *out) {
+    char *head = NULL;
+    size_t len = 0, cap = 0;
+    const char status[] = "HTTP/1.1 101 Switching Protocols\r\n";
+    bool ok = mg_net_buf_append(&head, &len, &cap, status, sizeof(status) - 1u);
+    for (int64_t i = 0; ok && i < count; ++i) {
+        const char *key = mg_str_ptr(&keys[i]), *value = mg_str_ptr(&values[i]);
+        size_t key_len = (size_t)mg_str_len(keys[i]), value_len = (size_t)mg_str_len(values[i]);
+        if (!mg_net_validate_header_name(key, key_len) || mg_net_has_ctl(value, value_len)) {
+            free(head);
+            return "invalid header";
+        }
+        if (mg_net_ieq(key, key_len, "content-length", 14u) || mg_net_ieq(key, key_len, "transfer-encoding", 17u)) continue;
+        ok = mg_net_buf_append(&head, &len, &cap, key, key_len)
+            && mg_net_buf_append(&head, &len, &cap, ": ", 2u)
+            && mg_net_buf_append(&head, &len, &cap, value, value_len)
+            && mg_net_buf_append(&head, &len, &cap, "\r\n", 2u);
+    }
+    if (!ok || !mg_net_buf_append(&head, &len, &cap, "\r\n", 2u)) {
+        free(head);
+        return "out of memory";
+    }
+    const char *error = NULL;
+    mg_http_conn *c = mg_http_claim(id, false, &error, "invalid connection handle");
+    if (!c) {
+        free(head);
+        return error;
+    }
+    mg_tcp_socket *socket = (mg_tcp_socket *)calloc(1u, sizeof(*socket));
+    error = socket ? mg_http_write(c, head, len, NULL, 0, NULL, 0) : "out of memory";
+    free(head);
+
+    mg_net_lock();
+    if (!error && (!c->handle || mg_net_shutting_down)) error = "invalid connection handle";
+    if (!error && !mg_pool_put(&mg_tcp_sockets, socket, out)) error = "connection table full";
+    if (error) {
+        free(socket);
+        mg_http_finish_locked(c, false);
+    } else {
+        mg_http_srv *srv = c->server;
+#if defined(__linux__)
+        if (c->watched) (void)epoll_ctl(srv->ready, EPOLL_CTL_DEL, c->fd, NULL);
+#endif
+        mg_http_unlink_locked(c);
+        --srv->admitted;
+        *socket = (mg_tcp_socket){
+            .fd = c->fd,
+            .pending = c->pending,
+            .pending_len = c->pending_len,
+            .timeout_ms = (int64_t)MG_NET_IO_TIMEOUT_SEC * INT64_C(1000),
+            .refs = 1u,
+        };
+        c->fd = -1;
+        c->pending = NULL;
+        mg_http_srv_release(srv);
+        mg_http_conn_release(c);
+    }
+    mg_net_unlock();
+    return error;
+}
+
 static const char *mg_http_stream_start(int64_t id, int64_t status, mg_str ct, bool keep_alive) {
     const char *type = mg_str_ptr(&ct);
     size_t type_len = (size_t)mg_str_len(ct);
@@ -2396,15 +2484,17 @@ MG_API const char *mg_net_http_stream_start_keep_alive(int64_t id, int64_t statu
     return mg_http_stream_start(id, status, ct, true);
 }
 
-MG_API const char *mg_net_http_stream_write(int64_t id, mg_str chunk, int64_t *out) {
+static const char *mg_http_stream_write(int64_t id, const void *data, size_t len, bool detect_disconnect, int64_t *out) {
     const char *error = NULL;
     mg_http_conn *c = mg_http_claim(id, true, &error, "stream not started");
     if (!c) return error;
-    size_t len = (size_t)mg_str_len(chunk);
     if (len && !c->stream_suppress_body) {
-        char prefix[32];
-        int n = snprintf(prefix, sizeof(prefix), "%zx\r\n", len);
-        error = mg_http_write(c, prefix, (size_t)n, mg_str_ptr(&chunk), len, "\r\n", 2u);
+        if (detect_disconnect && mg_context_peer_closed(c->fd)) error = "write failed";
+        else {
+            char prefix[32];
+            int n = snprintf(prefix, sizeof(prefix), "%zx\r\n", len);
+            error = mg_http_write(c, prefix, (size_t)n, data, len, "\r\n", 2u);
+        }
     }
     mg_net_lock();
     if (error || !c->handle) mg_http_finish_locked(c, false);
@@ -2412,6 +2502,14 @@ MG_API const char *mg_net_http_stream_write(int64_t id, mg_str chunk, int64_t *o
     mg_net_unlock();
     if (!error) *out = (int64_t)len;
     return error;
+}
+
+MG_API const char *mg_net_http_stream_write(int64_t id, mg_str chunk, int64_t *out) {
+    return mg_http_stream_write(id, mg_str_ptr(&chunk), (size_t)mg_str_len(chunk), false, out);
+}
+
+MG_API const char *mg_net_http_stream_write_bytes(int64_t id, const uint8_t *data, int64_t len, int64_t *out) {
+    return mg_http_stream_write(id, data, len > 0 ? (size_t)len : 0u, true, out);
 }
 
 MG_API void mg_net_http_stream_end(int64_t id) {
@@ -2425,7 +2523,12 @@ MG_API void mg_net_http_stream_end(int64_t id) {
         return;
     }
     error = c->stream_suppress_body ? NULL : mg_http_write(c, "0\r\n\r\n", 5u, NULL, 0, NULL, 0);
-    mg_http_finish_response(c, !error && c->stream_reuse);
+    bool reuse = !error && c->stream_reuse;
+    if (reuse && c->pending_len == 0 && mg_context_peer_closed(c->fd)) {
+        char next;
+        reuse = recv(c->fd, &next, 1u, MSG_PEEK | MSG_DONTWAIT) > 0;
+    }
+    mg_http_finish_response(c, reuse);
 }
 
 MG_API void mg_net_http_close(int64_t handle) {

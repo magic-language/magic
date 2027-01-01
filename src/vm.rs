@@ -1,4 +1,5 @@
 mod command;
+mod argon2;
 mod crypto;
 mod json;
 mod net;
@@ -1147,8 +1148,10 @@ pub enum Op {
     HttpRespondText,
     HttpRespondBytes,
     HttpRespondHeaders,
+    HttpReqUpgrade,
     HttpStreamStart(bool),
     HttpStreamWrite,
+    HttpStreamWriteBytes,
     HttpStreamEnd,
     HttpClose,
     HttpGet,
@@ -1171,6 +1174,9 @@ pub enum Op {
     JsonDecode(Box<Type>),
     Sha256Bytes,
     Sha256Hex,
+    Sha512Bytes,
+    Sha512Hex,
+    Argon2id { extended: bool, verify: bool },
     HmacSha256,
     HmacSha256Hex,
     ConstTimeEq,
@@ -1198,6 +1204,8 @@ pub enum Op {
     ExecRun,
     ExternUnsupported(String),
     ExecRunEx,
+    ExecRunCtx,
+    ProcExecKill,
     ExecSpawn,
     ExecKill,
     ExecWait,
@@ -2226,10 +2234,12 @@ impl<'a> MirCompiler<'a> {
                     "http_respond_text" => self.code.push(Op::HttpRespondText),
                     "http_respond_bytes" => self.code.push(Op::HttpRespondBytes),
                     "http_respond_full" => self.code.push(Op::HttpRespondHeaders),
+                    "http_req_upgrade" => self.code.push(Op::HttpReqUpgrade),
                     "http_stream_start" => self.code.push(Op::HttpStreamStart(false)),
                     "http_stream_start_keep_alive" => self.code.push(Op::HttpStreamStart(true)),
                     "http_stream_write" => self.code.push(Op::HttpStreamWrite),
-                    "http_stream_end" => self.code.push(Op::HttpStreamEnd),
+                    "http_stream_write_bytes" => self.code.push(Op::HttpStreamWriteBytes),
+                    "http_stream_end" | "http_stream_finish" => self.code.push(Op::HttpStreamEnd),
                     "http_close" => self.code.push(Op::HttpClose),
                     "http_get" => self.code.push(Op::HttpGet),
                     "http_post" => self.code.push(Op::HttpPost),
@@ -2257,6 +2267,11 @@ impl<'a> MirCompiler<'a> {
                     }
                     "sha256_bytes" => self.code.push(Op::Sha256Bytes),
                     "sha256_hex" => self.code.push(Op::Sha256Hex),
+                    "sha512_bytes" => self.code.push(Op::Sha512Bytes),
+                    "sha512_hex" => self.code.push(Op::Sha512Hex),
+                    "argon2id_hash" | "argon2id_hash_ex" | "argon2id_verify" => self.code.push(Op::Argon2id {
+                        extended: name == "argon2id_hash_ex", verify: name == "argon2id_verify",
+                    }),
                     "hmac_sha256" => self.code.push(Op::HmacSha256),
                     "hmac_sha256_hex" => self.code.push(Op::HmacSha256Hex),
                     "const_time_eq" => self.code.push(Op::ConstTimeEq),
@@ -2283,6 +2298,8 @@ impl<'a> MirCompiler<'a> {
                     "fs_write_atomic" => self.code.push(Op::FsWriteAtomic),
                     "exec_run" => self.code.push(Op::ExecRun),
                     "exec_run_ex" => self.code.push(Op::ExecRunEx),
+                    "exec_run_ctx" => self.code.push(Op::ExecRunCtx),
+                    "proc_exec_kill" => self.code.push(Op::ProcExecKill),
                     "exec_spawn" => self.code.push(Op::ExecSpawn),
                     "exec_kill" => self.code.push(Op::ExecKill),
                     "exec_wait" => self.code.push(Op::ExecWait),
@@ -2479,6 +2496,22 @@ fn extract_u8_list(items: &Arc<Mutex<Vec<Val>>>) -> Result<Vec<u8>, RuntimeTrap>
         out.push(b);
     }
     Ok(out)
+}
+
+fn pop_http_headers(stack: &mut Vec<Val>) -> Result<Vec<(String, String)>, RuntimeTrap> {
+    let Val::Map(headers) = pop(stack)? else { return Err(RuntimeTrap::error("expected map")) };
+    let headers = headers.lock().unwrap();
+    let mut out = Vec::with_capacity(headers.entries.len());
+    for (key, value) in headers.iter() {
+        let MapKey::Str(key) = key else { return Err(RuntimeTrap::error("expected Map<str, str>")) };
+        out.push((key.to_string(), value.as_str()?.to_string()));
+    }
+    Ok(out)
+}
+
+fn pop_u8_list(stack: &mut Vec<Val>) -> Result<Vec<u8>, RuntimeTrap> {
+    let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected [u8]")) };
+    extract_u8_list(&items)
 }
 
 fn make_u8_list(raw: &[u8], rt: &mut RuntimeCtx) -> Result<Val, RuntimeTrap> {
@@ -4582,28 +4615,16 @@ fn try_op(
         }
         Op::HttpRespondHeaders => {
             let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected [u8]")) };
-            let Val::Map(hmap) = pop(stack)? else { return Err(RuntimeTrap::error("expected map")) };
+            let headers = pop_http_headers(stack)?;
             let status = pop(stack)?.as_i64()?;
             let conn = pop(stack)?.as_i64()?;
-            let headers: Vec<(String, String)> = {
-                let g = hmap.lock().unwrap();
-                let mut out = Vec::with_capacity(g.entries.len());
-                for (k, v) in g.iter() {
-                    let MapKey::Str(ks) = k else { return Err(RuntimeTrap::error("expected Map<str, str>")) };
-                    out.push((ks.to_string(), v.as_str()?.to_string()));
-                }
-                out
-            };
-            let raw: Vec<u8> = {
-                let g = items.lock().unwrap();
-                let mut buf = Vec::with_capacity(g.len());
-                for item in g.iter() {
-                    let Val::U8(b) = *item else { return Err(RuntimeTrap::error("expected [u8]")) };
-                    buf.push(b);
-                }
-                buf
-            };
+            let raw = extract_u8_list(&items)?;
             stack.push(net::http_respond_with_headers(conn, status, &headers, &raw));
+        }
+        Op::HttpReqUpgrade => {
+            let headers = pop_http_headers(stack)?;
+            let conn = pop(stack)?.as_i64()?;
+            stack.push(net::http_req_upgrade(conn, &headers, &rt.tcp));
         }
         Op::HttpStreamStart(keep_alive) => {
             let ct = pop(stack)?;
@@ -4614,7 +4635,13 @@ fn try_op(
         Op::HttpStreamWrite => {
             let chunk = pop(stack)?;
             let conn = pop(stack)?.as_i64()?;
-            stack.push(net::http_stream_write(conn, chunk.as_str()?));
+            stack.push(net::http_stream_write(conn, chunk.as_str()?.as_bytes(), false));
+        }
+        Op::HttpStreamWriteBytes => {
+            let Val::List(items) = pop(stack)? else { return Err(RuntimeTrap::error("expected [u8]")) };
+            let conn = pop(stack)?.as_i64()?;
+            let bytes = extract_u8_list(&items)?;
+            stack.push(net::http_stream_write(conn, &bytes, true));
         }
         Op::HttpStreamEnd => {
             let conn = pop(stack)?.as_i64()?;
@@ -4753,6 +4780,68 @@ fn try_op(
             let hex = crypto::hex_encode(&crypto::sha256_raw(bytes));
             rt.charge_heap(hex.len())?;
             stack.push(Val::Str(hex.into()));
+        }
+        Op::Sha512Bytes => {
+            let raw = pop_u8_list(stack)?;
+            rt.charge_fuel(raw.len() as u64)?;
+            stack.push(make_u8_list(&crypto::sha512_raw(&raw), rt)?);
+        }
+        Op::Sha512Hex => {
+            let value = pop(stack)?;
+            let bytes = value.as_str()?.as_bytes();
+            rt.charge_fuel(bytes.len() as u64)?;
+            let hex = crypto::hex_encode(&crypto::sha512_raw(bytes));
+            rt.charge_heap(hex.len())?;
+            stack.push(Val::Str(hex.into()));
+        }
+        Op::Argon2id { extended, verify } => {
+            let (expected, tag_len) = if *verify {
+                let expected = pop_u8_list(stack)?;
+                let len = expected.len() as i64;
+                (Some(expected), len)
+            } else {
+                (None, pop(stack)?.as_i64()?)
+            };
+            let lanes = pop(stack)?.as_i64()?;
+            let passes = pop(stack)?.as_i64()?;
+            let memory = pop(stack)?.as_i64()?;
+            let (secret, ad) = if *extended {
+                let ad = pop_u8_list(stack)?;
+                (pop_u8_list(stack)?, ad)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let salt = pop_u8_list(stack)?;
+            let password = pop(stack)?;
+            let inputs = [password.as_str()?.as_bytes(), salt.as_slice(), secret.as_slice(), ad.as_slice()];
+            let output = match argon2::Params::new(memory, passes, lanes, tag_len, inputs) {
+                Ok(params) => {
+                    if let Some(bytes) = params.allocation() {
+                        rt.charge_fuel(params.work())?;
+                        rt.check_growth(bytes)?;
+                        params.hash(inputs)
+                    } else {
+                        Err("out of memory")
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            let result = match output {
+                Ok(mut tag) => {
+                    let value = if let Some(expected) = expected {
+                        let equal = crypto::const_time_eq(&tag, &expected);
+                        for byte in &mut tag {
+                            unsafe { std::ptr::write_volatile(byte, 0) };
+                        }
+                        Val::Bool(equal)
+                    } else {
+                        make_u8_list(&tag, rt)?
+                    };
+                    Ok(value)
+                }
+                Err(error) => Err(error),
+            };
+            stack.push(context_result(result));
         }
         Op::HmacSha256 => {
             let Val::List(msg_items) = pop(stack)? else { return Err(RuntimeTrap::error("expected [u8]")) };
@@ -5002,8 +5091,8 @@ fn try_op(
                 "cannot call `extern \"C\"` function `{name}` on the VM; build natively with `magic build --dev` or `magic build --release`"
             )));
         }
-        Op::ExecRunEx => {
-            let timeout_ms = pop(stack)?.as_i64()?;
+        Op::ExecRunEx | Op::ExecRunCtx => {
+            let timeout_ms = if matches!(op, Op::ExecRunEx) { Some(pop(stack)?.as_i64()?) } else { None };
             let stdin_val = pop(stack)?;
             let Val::Map(env_map) = pop(stack)? else { return Err(RuntimeTrap::error("expected map")) };
             let cwd_val = pop(stack)?;
@@ -5029,7 +5118,12 @@ fn try_op(
                 }
                 out
             };
-            match crypto::exec_run_ex(cmd, &args, cwd, &env_pairs, stdin_text, timeout_ms) {
+            let output = if let Some(timeout_ms) = timeout_ms {
+                crypto::exec_run_ex(cmd, &args, cwd, &env_pairs, stdin_text, timeout_ms)
+            } else {
+                crypto::exec_run_ctx(&pop_context(stack)?, cmd, &args, cwd, &env_pairs, stdin_text)
+            };
+            match output {
                 Ok((code, stdout_s, stderr_s)) => {
                     rt.charge_heap(stdout_s.len().saturating_add(stderr_s.len()))?;
                     let tup = Val::Struct(rt.fields(vec![
@@ -5077,6 +5171,10 @@ fn try_op(
         Op::ExecKill => {
             let handle = pop(stack)?.as_i64()?;
             stack.push(Val::Bool(crypto::exec_kill(handle)));
+        }
+        Op::ProcExecKill => {
+            let handle = pop(stack)?.as_i64()?;
+            stack.push(Val::Ok(Box::new(Val::Bool(crypto::proc_exec_kill(handle)))));
         }
         Op::ExecWait => {
             let max_bytes = pop(stack)?.as_i64()?;

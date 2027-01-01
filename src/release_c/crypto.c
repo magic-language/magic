@@ -563,6 +563,20 @@ static void mg_sha512_final(mg_sha512_ctx *ctx, uint8_t out[64]) {
     }
 }
 
+MG_API void mg_sha512_raw(const uint8_t *data, int64_t len, uint8_t out[64]) {
+    mg_sha512_ctx hash;
+    mg_sha512_init(&hash);
+    if (len > 0) mg_sha512_update(&hash, data, (size_t)len);
+    mg_sha512_final(&hash, out);
+}
+
+MG_API mg_str mg_sha512_hex_str(mg_str input) {
+    uint8_t digest[64];
+    mg_sha512_raw((const uint8_t *)mg_str_ptr(&input), mg_str_len(input), digest);
+    return mg_hex_encode_raw(digest, sizeof(digest));
+}
+
+
 typedef int64_t mg_ed_gf[16];
 
 static const mg_ed_gf mg_ed_gf0 = { 0 };

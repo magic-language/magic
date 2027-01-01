@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use std::io::Write;
 
 use crate::pkg::Sha256;
+use crate::sched::Context;
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
@@ -20,6 +21,12 @@ pub fn sha256_raw(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(data);
     h.finalize()
+}
+
+pub fn sha512_raw(data: &[u8]) -> [u8; 64] {
+    let mut hash = Sha512::new();
+    hash.update(data);
+    hash.finalize()
 }
 
 pub fn hmac_sha256_raw(key: &[u8], msg: &[u8]) -> [u8; 32] {
@@ -530,10 +537,34 @@ mod unix_exec {
         stdin_off: usize,
         killed: bool,
         waiting: bool,
-        exited: bool,
+        status: Option<i32>,
+        reap_lost: bool,
     }
 
     impl ExecProc {
+        fn signal(&self) {
+            if self.status.is_none() && !self.reap_lost {
+                unsafe {
+                    let _ = kill(-self.pid, SIGKILL);
+                    let _ = kill(self.pid, SIGKILL);
+                }
+            }
+        }
+
+        fn reap(&mut self, options: i32) {
+            while self.status.is_none() && !self.reap_lost {
+                let mut status = 0;
+                let result = unsafe { waitpid(self.pid, &mut status, options) };
+                if result == self.pid {
+                    self.status = Some(status);
+                } else if result == 0 {
+                    break;
+                } else if std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+                    self.reap_lost = true;
+                }
+            }
+        }
+
         fn close_fds(&mut self) {
             for fd in [&mut self.in_fd, &mut self.out_fd, &mut self.err_fd, &mut self.wake_r, &mut self.wake_w] {
                 if *fd >= 0 {
@@ -691,7 +722,8 @@ mod unix_exec {
             stdin_off: 0,
             killed: false,
             waiting: false,
-            exited: false,
+            status: None,
+            reap_lost: false,
         }));
 
         let mut g = table().lock().unwrap();
@@ -701,7 +733,7 @@ mod unix_exec {
         Ok(id)
     }
 
-    pub fn kill_handle(handle: i64) -> bool {
+    pub fn kill_handle(handle: i64, reap_now: bool) -> bool {
         let proc = {
             let g = table().lock().unwrap();
             g.procs.get(&handle).cloned()
@@ -710,14 +742,18 @@ mod unix_exec {
             return false;
         };
         let mut p = proc.lock().unwrap();
-        if p.exited {
+        if reap_now {
+            p.reap(WNOHANG);
+        }
+        if p.status.is_some() || p.reap_lost || (reap_now && p.killed) {
             return false;
         }
         p.killed = true;
-        if p.pid > 0 {
-            unsafe {
-                let _ = kill(-p.pid, SIGKILL);
-                let _ = kill(p.pid, SIGKILL);
+        p.signal();
+        if reap_now {
+            p.reap(0);
+            if !p.waiting {
+                p.close_fds();
             }
         }
         if p.wake_w >= 0 {
@@ -726,10 +762,10 @@ mod unix_exec {
                 let _ = write(p.wake_w, &b as *const u8 as *const c_void, 1);
             }
         }
-        true
+        !reap_now || p.status.is_some()
     }
 
-    pub fn wait_handle(handle: i64, timeout_ms: i64, max_bytes: i64) -> Result<(i64, String, String), String> {
+    pub fn wait_handle(handle: i64, timeout_ms: i64, max_bytes: i64, context: Option<&Context>) -> Result<(i64, String, String), String> {
         let proc = {
             let g = table().lock().unwrap();
             g.procs.get(&handle).cloned()
@@ -737,7 +773,7 @@ mod unix_exec {
         let Some(proc) = proc else {
             return Err("invalid exec handle".into());
         };
-        let (pid, mut in_fd, mut out_fd, mut err_fd, wake_r, stdin_buf, mut stdin_off) = {
+        let (mut in_fd, mut out_fd, mut err_fd, wake_r, stdin_buf, mut stdin_off) = {
             let mut p = proc.lock().unwrap();
             if p.waiting {
                 return Err("exec handle already being waited".into());
@@ -751,7 +787,7 @@ mod unix_exec {
             p.err_fd = -1;
             let stdin_buf = std::mem::take(&mut p.stdin_buf);
             let stdin_off = p.stdin_off;
-            (p.pid, in_fd, out_fd, err_fd, p.wake_r, stdin_buf, stdin_off)
+            (in_fd, out_fd, err_fd, p.wake_r, stdin_buf, stdin_off)
         };
 
         let limit = if max_bytes > 0 { max_bytes as usize } else { DEFAULT_EXEC_MAX_BYTES };
@@ -765,8 +801,13 @@ mod unix_exec {
         let mut err_bytes = Vec::new();
         let mut timed_out = false;
         let mut cancelled = false;
+        let mut context_error = None;
 
         while in_fd >= 0 || out_fd >= 0 || err_fd >= 0 {
+            context_error = context.and_then(process_context_error);
+            if context_error.is_some() {
+                break;
+            }
             if proc.lock().unwrap().killed {
                 cancelled = true;
                 break;
@@ -808,6 +849,7 @@ mod unix_exec {
                     let rem = dl.saturating_duration_since(now).as_millis();
                     rem.clamp(1, 50) as i32
                 }
+                None if context.is_some() => 5,
                 None => -1,
             };
 
@@ -871,6 +913,10 @@ mod unix_exec {
                 if pfds[io_idx].revents != 0 {
                     let mut tmp = [0u8; 4096];
                     loop {
+                        context_error = context.and_then(process_context_error);
+                        if context_error.is_some() {
+                            break;
+                        }
                         let r = unsafe { read(out_fd, tmp.as_mut_ptr() as *mut c_void, tmp.len()) };
                         if r > 0 {
                             let n = r as usize;
@@ -897,10 +943,17 @@ mod unix_exec {
                     }
                 }
             }
+            if context_error.is_some() {
+                break;
+            }
             if let Some(ie_idx) = idx_err {
                 if pfds[ie_idx].revents != 0 {
                     let mut tmp = [0u8; 4096];
                     loop {
+                        context_error = context.and_then(process_context_error);
+                        if context_error.is_some() {
+                            break;
+                        }
                         let r = unsafe { read(err_fd, tmp.as_mut_ptr() as *mut c_void, tmp.len()) };
                         if r > 0 {
                             let n = r as usize;
@@ -933,80 +986,47 @@ mod unix_exec {
         if out_fd >= 0 { unsafe { close(out_fd); } }
         if err_fd >= 0 { unsafe { close(err_fd); } }
 
-        let mut raw_status: i32 = 0;
-        let mut reaped = false;
-
-        if !cancelled && !timed_out {
+        if !cancelled && !timed_out && context_error.is_none() {
             loop {
+                context_error = context.and_then(process_context_error);
+                if context_error.is_some() {
+                    break;
+                }
                 {
                     let mut p = proc.lock().unwrap();
                     if p.killed {
                         cancelled = true;
-                        p.exited = true;
-                        unsafe {
-                            let _ = kill(-pid, SIGKILL);
-                            let _ = kill(pid, SIGKILL);
-                        }
                         break;
                     }
-                    let wr = unsafe { waitpid(pid, &mut raw_status, WNOHANG) };
-                    if wr == pid {
-                        p.exited = true;
-                        reaped = true;
+                    p.reap(WNOHANG);
+                    if p.status.is_some() || p.reap_lost {
                         break;
-                    }
-                    if wr < 0 && std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
-                        p.exited = true;
-                        reaped = true;
-                        break;
-                    }
-                    if let Some(dl) = deadline {
-                        if Instant::now() >= dl {
-                            timed_out = true;
-                            p.exited = true;
-                            unsafe {
-                                let _ = kill(-pid, SIGKILL);
-                                let _ = kill(pid, SIGKILL);
-                            }
-                            break;
-                        }
                     }
                 }
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    timed_out = true;
+                    break;
+                }
                 let mut wpfd = PollFd { fd: wake_r, events: POLLIN, revents: 0 };
-                let wait_ms = match deadline {
-                    Some(dl) => dl.saturating_duration_since(Instant::now()).as_millis().clamp(1, 2) as i32,
-                    None => 2,
-                };
-                unsafe { let _ = poll(&mut wpfd, 1, wait_ms); }
+                unsafe { let _ = poll(&mut wpfd, 1, 2); }
             }
         }
 
-        if !reaped {
-            {
-                let mut p = proc.lock().unwrap();
-                if !p.exited {
-                    p.exited = true;
-                    unsafe {
-                        let _ = kill(-pid, SIGKILL);
-                        let _ = kill(pid, SIGKILL);
-                    }
-                }
-            }
-            loop {
-                let wr = unsafe { waitpid(pid, &mut raw_status, 0) };
-                if wr < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
-                    continue;
-                }
-                break;
-            }
-        }
+        let status = {
+            let mut p = proc.lock().unwrap();
+            p.signal();
+            p.reap(0);
+            p.close_fds();
+            p.status
+        };
 
         {
             let mut g = table().lock().unwrap();
             g.procs.remove(&handle);
         }
-        proc.lock().unwrap().close_fds();
-
+        if let Some(error) = context_error {
+            return Err(error.into());
+        }
         if cancelled {
             return Err("cancelled".into());
         }
@@ -1014,7 +1034,7 @@ mod unix_exec {
             return Err("timeout".into());
         }
 
-        let st = ExitStatus::from_raw(raw_status);
+        let st = ExitStatus::from_raw(status.ok_or("wait failed")?);
         let code: i64 = if let Some(c) = st.code() {
             c as i64
         } else if let Some(sig) = st.signal() {
@@ -1099,7 +1119,7 @@ mod unix_exec {
         Ok(id)
     }
 
-    pub fn kill_handle(handle: i64) -> bool {
+    pub fn kill_handle(handle: i64, reap_now: bool) -> bool {
         let proc = {
             let g = table().lock().unwrap();
             g.procs.get(&handle).cloned()
@@ -1108,11 +1128,24 @@ mod unix_exec {
             return false;
         };
         let mut p = proc.lock().unwrap();
+        if !reap_now {
+            p.killed = true;
+            return p.child.kill().is_ok();
+        }
+        if p.killed || !matches!(p.child.try_wait(), Ok(None)) || p.child.kill().is_err() {
+            return false;
+        }
         p.killed = true;
-        p.child.kill().is_ok()
+        let reaped = p.child.wait().is_ok();
+        if !p.waiting {
+            p.child.stdin.take();
+            p.child.stdout.take();
+            p.child.stderr.take();
+        }
+        reaped
     }
 
-    pub fn wait_handle(handle: i64, timeout_ms: i64, max_bytes: i64) -> Result<(i64, String, String), String> {
+    pub fn wait_handle(handle: i64, timeout_ms: i64, max_bytes: i64, context: Option<&Context>) -> Result<(i64, String, String), String> {
         let proc = {
             let g = table().lock().unwrap();
             g.procs.get(&handle).cloned()
@@ -1169,9 +1202,11 @@ mod unix_exec {
         };
         let mut timed_out = false;
         let mut cancelled = false;
+        let mut context_error;
         let status = loop {
+            context_error = context.and_then(process_context_error);
             let mut p = proc.lock().unwrap();
-            if p.killed {
+            if p.killed || context_error.is_some() {
                 cancelled = true;
                 let _ = p.child.kill();
                 let _ = p.child.wait();
@@ -1202,6 +1237,9 @@ mod unix_exec {
             let mut g = table().lock().unwrap();
             g.procs.remove(&handle);
         }
+        if let Some(error) = context_error {
+            return Err(error.into());
+        }
         if cancelled {
             return Err("cancelled".into());
         }
@@ -1231,11 +1269,15 @@ pub fn exec_spawn(
 }
 
 pub fn exec_kill(handle: i64) -> bool {
-    unix_exec::kill_handle(handle)
+    unix_exec::kill_handle(handle, false)
+}
+
+pub fn proc_exec_kill(handle: i64) -> bool {
+    unix_exec::kill_handle(handle, true)
 }
 
 pub fn exec_wait(handle: i64, timeout_ms: i64, max_bytes: i64) -> Result<(i64, String, String), String> {
-    unix_exec::wait_handle(handle, timeout_ms, max_bytes)
+    unix_exec::wait_handle(handle, timeout_ms, max_bytes, None)
 }
 
 pub fn exec_run(cmd: &str, args: &[String], stdin_text: &str, timeout_ms: i64) -> Result<(i64, String, String), String> {
@@ -1252,6 +1294,28 @@ pub fn exec_run_ex(
 ) -> Result<(i64, String, String), String> {
     let handle = exec_spawn(cmd, args, cwd, env_pairs, false, stdin_text)?;
     exec_wait(handle, timeout_ms, DEFAULT_EXEC_MAX_BYTES as i64)
+}
+
+fn process_context_error(context: &Context) -> Option<&'static str> {
+    context.error().map(|reason| match reason {
+        "deadline exceeded" => "deadline_exceeded",
+        _ => "canceled",
+    })
+}
+
+pub fn exec_run_ctx(
+    context: &Context,
+    cmd: &str,
+    args: &[String],
+    cwd: &str,
+    env_pairs: &[(String, String)],
+    stdin_text: &str,
+) -> Result<(i64, String, String), String> {
+    if let Some(error) = process_context_error(context) {
+        return Err(error.into());
+    }
+    let handle = exec_spawn(cmd, args, cwd, env_pairs, false, stdin_text)?;
+    unix_exec::wait_handle(handle, 0, DEFAULT_EXEC_MAX_BYTES as i64, Some(context))
 }
 
 const SHA512_K: [u64; 80] = [

@@ -118,6 +118,21 @@ pub(super) fn execute(op: Command, stack: &mut Vec<Val>, rt: &mut RuntimeCtx, pr
             }
             success(Val::Bool(true))
         }
+        Command::MtimeMs => {
+            let path = pop(stack)?;
+            let stamp = fs::metadata(path.as_str()?).and_then(|metadata| metadata.modified());
+            let ms = stamp.ok().and_then(|stamp| {
+                let nanos = match stamp.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(duration) => duration.as_nanos() as i128,
+                    Err(error) => -(error.duration().as_nanos() as i128),
+                };
+                i64::try_from(nanos.div_euclid(1_000_000)).ok()
+            });
+            match ms {
+                Some(ms) => success(Val::Int(ms)),
+                None => failure("cannot read modification time"),
+            }
+        }
         Command::Exists => {
             let path = pop(stack)?;
             match Path::new(path.as_str()?).try_exists() {

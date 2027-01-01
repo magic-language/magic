@@ -434,20 +434,20 @@ pub(crate) fn is_builtin_call(name: &str) -> bool {
             | "fs_mkdir_all" | "fs_list_dir" | "fs_is_dir" | "fs_stat_size"
             | "fs_chmod" | "fs_create_private" | "fs_write_atomic"
             | "str_to_bytes"
-            | "sha256_bytes" | "sha256_hex" | "hmac_sha256" | "hmac_sha256_hex" | "const_time_eq"
+            | "sha256_bytes" | "sha512_bytes" | "sha256_hex" | "sha512_hex" | "argon2id_hash" | "argon2id_hash_ex" | "argon2id_verify" | "hmac_sha256" | "hmac_sha256_hex" | "const_time_eq"
             | "ed25519_public_key" | "ed25519_sign" | "ed25519_verify"
             | "hex_encode" | "hex_decode" | "base64_encode" | "base64_decode"
             | "base64url_encode" | "base64url_decode" | "url_encode" | "url_decode"
-            | "rand_bytes" | "rand_u64" | "exec_run" | "exec_run_ex" | "exec_spawn" | "exec_kill" | "exec_wait"
+            | "rand_bytes" | "rand_u64" | "exec_run" | "exec_run_ex" | "exec_run_ctx" | "exec_spawn" | "exec_kill" | "proc_exec_kill" | "exec_wait"
             | "tcp_listen" | "tcp_local_port" | "tcp_accept" | "tcp_connect" | "tcp_read" | "tcp_close" | "tcp_write" | "tcp_set_timeout"
-            | "http_respond" | "http_respond_bytes" | "http_respond_full"
+            | "http_respond" | "http_respond_bytes" | "http_respond_full" | "http_req_upgrade"
             | "http_listen" | "http_local_port" | "http_accept" | "http_accept_timeout" | "http_close"
             | "http_next" | "http_listen_config" | "http_shutdown" | "http_dispatch_request"
             | "ctx_background" | "ctx_with_cancel" | "ctx_with_timeout" | "ctx_cancel" | "ctx_is_done" | "ctx_err"
             | "ctx_remaining_ms" | "sleep_ctx" | "chan_recv_ctx" | "chan_send_ctx"
             | "http_request_ctx" | "http_request_ctx_bytes" | "tcp_connect_ctx" | "tcp_read_ctx" | "http_req_context"
             | "http_req_method" | "http_req_path" | "http_req_query" | "http_req_body" | "http_req_body_bytes" | "http_req_header" | "http_req_headers"
-            | "http_stream_start" | "http_stream_start_keep_alive" | "http_stream_write" | "http_stream_end"
+            | "http_stream_start" | "http_stream_start_keep_alive" | "http_stream_write" | "http_stream_write_bytes" | "http_stream_end" | "http_stream_finish"
             | "http_get" | "http_post" | "http_request" | "http_request_timeout"
             | "http_client_open" | "http_client_open_bytes" | "http_client_read" | "http_client_close"
             | "signal_should_stop"
@@ -1157,7 +1157,7 @@ pub fn check_with_intrinsics(
                         test_needs.push("rand".into());
                     }
                 }
-                "async" | "par" | "net" | "fs" | "env" | "exec" | "ffi" => {
+                "async" | "par" | "net" | "fs" | "env" | "exec" | "proc" | "ffi" => {
                     if !p.args.is_empty() {
                         err(&mut diags, "arity_mismatch", p.line, &test_label, format!("`{}` provider takes 0 arguments", p.name));
                     }
@@ -7965,14 +7965,14 @@ fn check_expr_inner(
                         | "fs_size" | "fs_read_bytes" | "fs_write_bytes" | "fs_write_i64_buf" | "fs_read_i64_buf"
                         | "fs_sync" | "fs_close" | "fs_remove" | "fs_mkdir_all" | "fs_list_dir" | "fs_is_dir" | "fs_stat_size"
                         | "fs_chmod" | "fs_create_private" | "fs_write_atomic"
-                        | "env_get" | "rand_bytes" | "rand_u64" | "exec_run" | "exec_run_ex" | "exec_spawn" | "exec_kill" | "exec_wait"
+                        | "env_get" | "rand_bytes" | "rand_u64" | "exec_run" | "exec_run_ex" | "exec_run_ctx" | "exec_spawn" | "exec_kill" | "proc_exec_kill" | "exec_wait"
                         | "tcp_listen" | "tcp_local_port" | "tcp_accept" | "tcp_connect" | "tcp_read" | "tcp_close" | "tcp_write" | "tcp_set_timeout"
-                        | "http_respond" | "http_respond_bytes" | "http_respond_full" | "http_listen" | "http_local_port"
+                        | "http_respond" | "http_respond_bytes" | "http_respond_full" | "http_req_upgrade" | "http_listen" | "http_local_port"
                         | "ctx_with_cancel" | "ctx_with_timeout" | "ctx_cancel" | "ctx_is_done" | "ctx_err"
                         | "ctx_remaining_ms" | "sleep_ctx" | "chan_recv_ctx" | "chan_send_ctx"
                         | "http_request_ctx" | "http_request_ctx_bytes" | "tcp_connect_ctx" | "tcp_read_ctx" | "http_req_context"
                         | "http_next" | "http_listen_config" | "http_shutdown" | "http_dispatch_request"
-                        | "http_accept" | "http_accept_timeout" | "http_close" | "http_stream_start" | "http_stream_start_keep_alive" | "http_stream_write" | "http_stream_end"
+                        | "http_accept" | "http_accept_timeout" | "http_close" | "http_stream_start" | "http_stream_start_keep_alive" | "http_stream_write" | "http_stream_write_bytes" | "http_stream_end" | "http_stream_finish"
                         | "http_get" | "http_post" | "http_request" | "http_request_timeout"
                         | "http_client_open" | "http_client_open_bytes" | "http_client_read" | "http_client_close"
                         | "http_req_body_bytes" | "http_req_body" | "http_req_method" | "http_req_path" | "http_req_query"
@@ -8890,6 +8890,25 @@ fn check_expr_inner(
                     }
                     return (Type::Result(Box::new(Type::I64), Box::new(Type::Str)), 0);
                 }
+                "http_req_upgrade" => {
+                    if !ctx.in_spec && !has_cap(ctx.needs, "net", info) {
+                        err(diags, "missing_capability", expr.line, ctx.func, "`http_req_upgrade` requires `needs { net }` on enclosing function");
+                    }
+                    if args.len() != 2 {
+                        err(diags, "arity_mismatch", expr.line, ctx.func, "`http_req_upgrade(conn, headers)` expects 2 arguments");
+                    } else {
+                        let (conn, _) = check_expr(&args[0].expr, Some(&Type::I64), env, ctx, diags, info);
+                        if !conn.matches(&Type::I64) {
+                            err(diags, "type_mismatch", args[0].expr.line, ctx.func, format!("`http_req_upgrade` conn expects i64, got {}", conn.display()));
+                        }
+                        let expected = Type::Map(Box::new(Type::Str), Box::new(Type::Str));
+                        let (headers, _) = check_expr(&args[1].expr, Some(&expected), env, ctx, diags, info);
+                        if !headers.matches(&expected) {
+                            err(diags, "type_mismatch", args[1].expr.line, ctx.func, format!("`http_req_upgrade` headers expects Map<str, str>, got {}", headers.display()));
+                        }
+                    }
+                    return (Type::Result(Box::new(Type::I64), Box::new(Type::Str)), 0);
+                }
                 "http_stream_start" | "http_stream_start_keep_alive" => {
                     if !ctx.in_spec && !has_cap(ctx.needs, "net", info) {
                         err(diags, "missing_capability", expr.line, ctx.func, "`http_stream_start` requires `needs { net }` on enclosing function");
@@ -8912,34 +8931,35 @@ fn check_expr_inner(
                     }
                     return (Type::Result(Box::new(Type::Bool), Box::new(Type::Str)), 0);
                 }
-                "http_stream_write" => {
+                "http_stream_write" | "http_stream_write_bytes" => {
                     if !ctx.in_spec && !has_cap(ctx.needs, "net", info) {
-                        err(diags, "missing_capability", expr.line, ctx.func, "`http_stream_write` requires `needs { net }` on enclosing function");
+                        err(diags, "missing_capability", expr.line, ctx.func, format!("`{name}` requires `needs {{ net }}` on enclosing function"));
                     }
                     if args.len() != 2 {
-                        err(diags, "arity_mismatch", expr.line, ctx.func, "`http_stream_write(conn, chunk)` expects 2 arguments");
+                        err(diags, "arity_mismatch", expr.line, ctx.func, format!("`{name}(conn, chunk)` expects 2 arguments"));
                     } else {
                         let (t0, _) = check_expr(&args[0].expr, Some(&Type::I64), env, ctx, diags, info);
                         if !t0.matches(&Type::I64) {
-                            err(diags, "type_mismatch", args[0].expr.line, ctx.func, format!("`http_stream_write` conn expects i64, got {}", t0.display()));
+                            err(diags, "type_mismatch", args[0].expr.line, ctx.func, format!("`{name}` conn expects i64, got {}", t0.display()));
                         }
-                        let (t1, _) = check_expr(&args[1].expr, Some(&Type::Str), env, ctx, diags, info);
-                        if !t1.matches(&Type::Str) {
-                            err(diags, "type_mismatch", args[1].expr.line, ctx.func, format!("`http_stream_write` chunk expects str, got {}", t1.display()));
+                        let expected = if name == "http_stream_write_bytes" { Type::List(Box::new(Type::U8)) } else { Type::Str };
+                        let (t1, _) = check_expr(&args[1].expr, Some(&expected), env, ctx, diags, info);
+                        if !t1.matches(&expected) {
+                            err(diags, "type_mismatch", args[1].expr.line, ctx.func, format!("`{name}` chunk expects {}, got {}", expected.display(), t1.display()));
                         }
                     }
                     return (Type::Result(Box::new(Type::I64), Box::new(Type::Str)), 0);
                 }
-                "http_stream_end" => {
+                "http_stream_end" | "http_stream_finish" => {
                     if !ctx.in_spec && !has_cap(ctx.needs, "net", info) {
-                        err(diags, "missing_capability", expr.line, ctx.func, "`http_stream_end` requires `needs { net }` on enclosing function");
+                        err(diags, "missing_capability", expr.line, ctx.func, format!("`{name}` requires `needs {{ net }}` on enclosing function"));
                     }
                     if args.len() != 1 {
-                        err(diags, "arity_mismatch", expr.line, ctx.func, "`http_stream_end(conn)` expects 1 argument");
+                        err(diags, "arity_mismatch", expr.line, ctx.func, format!("`{name}(conn)` expects 1 argument"));
                     } else {
                         let (t0, _) = check_expr(&args[0].expr, Some(&Type::I64), env, ctx, diags, info);
                         if !t0.matches(&Type::I64) {
-                            err(diags, "type_mismatch", args[0].expr.line, ctx.func, format!("`http_stream_end` conn expects i64, got {}", t0.display()));
+                            err(diags, "type_mismatch", args[0].expr.line, ctx.func, format!("`{name}` conn expects i64, got {}", t0.display()));
                         }
                     }
                     return (Type::Void, 0);
@@ -8974,7 +8994,7 @@ fn check_expr_inner(
                 }
                 "ctx_background" | "ctx_with_cancel" | "ctx_with_timeout" | "ctx_cancel" | "ctx_is_done"
                 | "ctx_err" | "ctx_remaining_ms" | "sleep_ctx" | "http_request_ctx" | "http_request_ctx_bytes" | "tcp_connect_ctx"
-                | "tcp_read_ctx" | "http_req_context" | "chan_recv_ctx" | "chan_send_ctx" => {
+                | "tcp_read_ctx" | "http_req_context" | "chan_recv_ctx" | "chan_send_ctx" | "exec_run_ctx" | "proc_exec_kill" => {
                     let map = || Type::Map(Box::new(Type::Str), Box::new(Type::Str));
                     let result = |ok| Type::Result(Box::new(ok), Box::new(Type::Str));
                     let (params, ret, caps): (Vec<Type>, Type, &[&str]) = match name.as_str() {
@@ -8991,6 +9011,9 @@ fn check_expr_inner(
                             (vec![Type::Context, Type::Str, Type::Str, map(), body.clone()],
                                 result(Type::Tuple(vec![Type::I64, map(), body])), &["async", "net"])
                         }
+                        "exec_run_ctx" => (vec![Type::Context, Type::Str, Type::List(Box::new(Type::Str)), Type::Str, map(), Type::Str],
+                            result(Type::Tuple(vec![Type::I64, Type::Str, Type::Str])), &["proc", "clock", "async"]),
+                        "proc_exec_kill" => (vec![Type::I64], result(Type::Bool), &["proc"]),
                         "tcp_connect_ctx" => (vec![Type::Context, Type::Str], result(Type::I64), &["async", "net"]),
                         "tcp_read_ctx" => (vec![Type::Context, Type::I64, Type::I64], result(Type::List(Box::new(Type::U8))), &["async", "net"]),
                         "http_req_context" => (vec![Type::I64], Type::Context, &["net"]),
@@ -9461,19 +9484,39 @@ fn check_expr_inner(
                     }
                     return (Type::Result(Box::new(target), Box::new(Type::Str)), 0);
                 }
-                "sha256_bytes" => {
+                "argon2id_hash" | "argon2id_hash_ex" | "argon2id_verify" => {
+                    let bytes = Type::List(Box::new(Type::U8));
+                    let mut params = vec![Type::Str, bytes.clone()];
+                    if name == "argon2id_hash_ex" {
+                        params.extend([bytes.clone(), bytes.clone()]);
+                    }
+                    let verify = name == "argon2id_verify";
+                    params.extend([Type::I64, Type::I64, Type::I64, if verify { bytes.clone() } else { Type::I64 }]);
+                    if args.len() != params.len() {
+                        err(diags, "arity_mismatch", expr.line, ctx.func, format!("{name} expects {} arguments", params.len()));
+                    }
+                    for (arg, param) in args.iter().zip(&params) {
+                        let (actual, _) = check_expr(&arg.expr, Some(param), env, ctx, diags, info);
+                        if !actual.matches(param) {
+                            err(diags, "type_mismatch", arg.expr.line, ctx.func, format!("{name} expects {}, got {}", param.display(), actual.display()));
+                        }
+                    }
+                    let output = if verify { Type::Bool } else { bytes };
+                    return (Type::Result(Box::new(output), Box::new(Type::Str)), 0);
+                }
+                "sha256_bytes" | "sha512_bytes" => {
                     let bytes_ty = Type::List(Box::new(Type::U8));
                     if args.len() != 1 {
-                        err(diags, "arity_mismatch", expr.line, ctx.func, "`sha256_bytes(data)` expects 1 argument");
+                        err(diags, "arity_mismatch", expr.line, ctx.func, format!("`{name}(data)` expects 1 argument"));
                     } else {
                         let (t0, _) = check_expr(&args[0].expr, Some(&bytes_ty), env, ctx, diags, info);
                         if !t0.matches(&bytes_ty) {
-                            err(diags, "type_mismatch", args[0].expr.line, ctx.func, format!("`sha256_bytes` expects [u8], got {}", t0.display()));
+                            err(diags, "type_mismatch", args[0].expr.line, ctx.func, format!("`{name}` expects [u8], got {}", t0.display()));
                         }
                     }
                     return (bytes_ty, 0);
                 }
-                "sha256_hex" | "url_encode" => {
+                "sha256_hex" | "sha512_hex" | "url_encode" => {
                     if args.len() != 1 {
                         err(diags, "arity_mismatch", expr.line, ctx.func, format!("`{name}(s)` expects 1 argument"));
                     } else {

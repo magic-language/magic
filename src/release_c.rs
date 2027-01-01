@@ -2927,24 +2927,33 @@ fn emit_raw_expr(
                 );
                 (sequence(init, format!("mg_reply_{id}")), ty)
             }
-            "http_respond_full" => {
+            "http_respond_full" | "http_req_upgrade" => {
                 ctx.uses_net.set(true);
                 let id = *next_id;
                 *next_id += 1;
                 let ty = CType::from_mir(&e.ty);
                 let mut init = format!("{} mg_reply_{id} = {{ 0 }}; ", ty.c_decl());
                 let (conn, _) = emit_borrowed(&args[0], f, ctx, &mut init, next_id, true);
-                let (status, _) = emit_borrowed(&args[1], f, ctx, &mut init, next_id, true);
-                let (hmap, _) = emit_borrowed(&args[2], f, ctx, &mut init, next_id, true);
-                let (body, _) = emit_borrowed(&args[3], f, ctx, &mut init, next_id, false);
-                let (bptr, blen) = if ctx.growing.contains(&CType::U8) {
-                    (format!("({body}.shared ? {body}.shared->data : NULL)"), format!("({body}.shared ? {body}.shared->len : 0)"))
+                let upgrade = name == "http_req_upgrade";
+                let status = if upgrade { None } else {
+                    Some(emit_borrowed(&args[1], f, ctx, &mut init, next_id, true).0)
+                };
+                let (hmap, _) = emit_borrowed(&args[if upgrade { 1 } else { 2 }], f, ctx, &mut init, next_id, true);
+                let headers = format!("mg_hk_{id}, mg_hv_{id}, mg_hp_{id}");
+                let call = if let Some(status) = status {
+                    let (body, _) = emit_borrowed(&args[3], f, ctx, &mut init, next_id, false);
+                    let (bptr, blen) = if ctx.growing.contains(&CType::U8) {
+                        (format!("({body}.shared ? {body}.shared->data : NULL)"), format!("({body}.shared ? {body}.shared->len : 0)"))
+                    } else {
+                        (format!("{body}.data"), format!("{body}.len"))
+                    };
+                    format!("mg_net_http_respond_headers((int64_t)({conn}), (int64_t)({status}), {headers}, {bptr}, {blen}, &mg_reply_{id}.val)")
                 } else {
-                    (format!("{body}.data"), format!("{body}.len"))
+                    format!("mg_net_http_req_upgrade((int64_t)({conn}), {headers}, &mg_reply_{id}.val)")
                 };
                 let _ = write!(
                     init,
-                    "int64_t mg_hc_{id} = {hmap} ? (int64_t)({hmap}->len) : 0; mg_str *mg_hk_{id} = mg_hc_{id} > 0 ? (mg_str *)malloc((size_t)mg_hc_{id} * sizeof(mg_str)) : NULL; mg_str *mg_hv_{id} = mg_hc_{id} > 0 ? (mg_str *)malloc((size_t)mg_hc_{id} * sizeof(mg_str)) : NULL; if (mg_hc_{id} > 0 && (!mg_hk_{id} || !mg_hv_{id})) mg_panic(\"out of memory\"); int64_t mg_hp_{id} = 0; if ({hmap}) {{ for (uint32_t mg_hi_{id} = 0; mg_hi_{id} < {hmap}->cap; ++mg_hi_{id}) {{ if ({hmap}->ctrl[mg_hi_{id}] < 0x80u) {{ mg_hk_{id}[mg_hp_{id}] = {hmap}->keys[mg_hi_{id}]; mg_hv_{id}[mg_hp_{id}] = {hmap}->vals[mg_hi_{id}]; mg_hp_{id}++; }} }} }} const char *mg_err_{id} = mg_net_http_respond_headers((int64_t)({conn}), (int64_t)({status}), mg_hk_{id}, mg_hv_{id}, mg_hp_{id}, {bptr}, {blen}, &mg_reply_{id}.val); free(mg_hk_{id}); free(mg_hv_{id}); mg_reply_{id}.is_ok = !mg_err_{id}; if (mg_err_{id}) mg_reply_{id}.err = mg_str_from_cstr(mg_err_{id}); "
+                    "int64_t mg_hc_{id} = {hmap} ? (int64_t)({hmap}->len) : 0; mg_str *mg_hk_{id} = mg_hc_{id} > 0 ? (mg_str *)malloc((size_t)mg_hc_{id} * sizeof(mg_str)) : NULL; mg_str *mg_hv_{id} = mg_hc_{id} > 0 ? (mg_str *)malloc((size_t)mg_hc_{id} * sizeof(mg_str)) : NULL; if (mg_hc_{id} > 0 && (!mg_hk_{id} || !mg_hv_{id})) mg_panic(\"out of memory\"); int64_t mg_hp_{id} = 0; if ({hmap}) {{ for (uint32_t mg_hi_{id} = 0; mg_hi_{id} < {hmap}->cap; ++mg_hi_{id}) {{ if ({hmap}->ctrl[mg_hi_{id}] < 0x80u) {{ mg_hk_{id}[mg_hp_{id}] = {hmap}->keys[mg_hi_{id}]; mg_hv_{id}[mg_hp_{id}] = {hmap}->vals[mg_hi_{id}]; mg_hp_{id}++; }} }} }} const char *mg_err_{id} = {call}; free(mg_hk_{id}); free(mg_hv_{id}); mg_reply_{id}.is_ok = !mg_err_{id}; if (mg_err_{id}) mg_reply_{id}.err = mg_str_from_cstr(mg_err_{id}); "
                 );
                 (sequence(init, format!("mg_reply_{id}")), ty)
             }
@@ -2963,7 +2972,7 @@ fn emit_raw_expr(
                 );
                 (sequence(init, format!("mg_reply_{id}")), ty)
             }
-            "http_stream_write" => {
+            "http_stream_write" | "http_stream_write_bytes" => {
                 ctx.uses_net.set(true);
                 let id = *next_id;
                 *next_id += 1;
@@ -2971,13 +2980,20 @@ fn emit_raw_expr(
                 let mut init = format!("{} mg_reply_{id} = {{ 0 }}; ", ty.c_decl());
                 let (conn, _) = emit_borrowed(&args[0], f, ctx, &mut init, next_id, true);
                 let (chunk, _) = emit_borrowed(&args[1], f, ctx, &mut init, next_id, false);
+                let data = if name == "http_stream_write" {
+                    chunk
+                } else if ctx.growing.contains(&CType::U8) {
+                    format!("({chunk}.shared ? {chunk}.shared->data : NULL), ({chunk}.shared ? {chunk}.shared->len : 0)")
+                } else {
+                    format!("{chunk}.data, {chunk}.len")
+                };
                 let _ = write!(
                     init,
-                    "const char *mg_err_{id} = mg_net_http_stream_write((int64_t)({conn}), {chunk}, &mg_reply_{id}.val); mg_reply_{id}.is_ok = !mg_err_{id}; if (mg_err_{id}) mg_reply_{id}.err = mg_str_from_cstr(mg_err_{id}); "
+                    "const char *mg_err_{id} = mg_net_{name}((int64_t)({conn}), {data}, &mg_reply_{id}.val); mg_reply_{id}.is_ok = !mg_err_{id}; if (mg_err_{id}) mg_reply_{id}.err = mg_str_from_cstr(mg_err_{id}); "
                 );
                 (sequence(init, format!("mg_reply_{id}")), ty)
             }
-            "http_stream_end" => {
+            "http_stream_end" | "http_stream_finish" => {
                 ctx.uses_net.set(true);
                 let (conn, _) = emit_expr(&args[0], f, ctx, next_id);
                 (format!("mg_net_http_stream_end((int64_t)({conn}))"), CType::Void)
@@ -3210,8 +3226,9 @@ fn emit_raw_expr(
                 init.push_str("} ");
                 (sequence(init, format!("mg_reply_{id}")), ty)
             }
-            "sha256_bytes" => {
+            "sha256_bytes" | "sha512_bytes" => {
                 ctx.uses_crypto.set(true);
+                let (len, hash) = if name == "sha512_bytes" { (64, "mg_sha512_raw") } else { (32, "mg_sha256_raw") };
                 let id = *next_id;
                 *next_id += 1;
                 let mut init = String::new();
@@ -3226,21 +3243,63 @@ fn emit_raw_expr(
                     let line = e.line;
                     let _ = write!(
                         init,
-                        "uint8_t *mg_dig_{id} = (uint8_t *)malloc(32u); if (__builtin_expect(!mg_dig_{id}, 0)) mg_panic_at({file_sym}, INT64_C({line}), \"out of memory\"); mg_sha256_raw({bptr}, {blen}, mg_dig_{id}); mg_slice_u8 mg_bs_{id} = mg_list_u8_new(mg_dig_{id}, INT64_C(32), false, {file_sym}, INT64_C({line})); "
+                        "uint8_t *mg_dig_{id} = (uint8_t *)malloc({len}u); if (__builtin_expect(!mg_dig_{id}, 0)) mg_panic_at({file_sym}, INT64_C({line}), \"out of memory\"); {hash}({bptr}, {blen}, mg_dig_{id}); mg_slice_u8 mg_bs_{id} = mg_list_u8_new(mg_dig_{id}, INT64_C({len}), false, {file_sym}, INT64_C({line})); "
                     );
                 } else {
                     let _ = write!(
                         init,
-                        "mg_slhdr_u8 *mg_hdr_{id} = mg_slhdr_u8_alloc(INT64_C(32)); mg_sha256_raw({bptr}, {blen}, mg_hdr_{id}->data); mg_slice_u8 mg_bs_{id} = (mg_slice_u8){{ mg_hdr_{id}->data, INT64_C(32), mg_hdr_{id} }}; "
+                        "mg_slhdr_u8 *mg_hdr_{id} = mg_slhdr_u8_alloc(INT64_C({len})); {hash}({bptr}, {blen}, mg_hdr_{id}->data); mg_slice_u8 mg_bs_{id} = (mg_slice_u8){{ mg_hdr_{id}->data, INT64_C({len}), mg_hdr_{id} }}; "
                     );
                 }
                 (sequence(init, format!("mg_bs_{id}")), CType::Slice(Box::new(CType::U8)))
             }
-            "sha256_hex" => {
+            "sha256_hex" | "sha512_hex" => {
                 ctx.uses_crypto.set(true);
                 let mut init = String::new();
                 let (s, _) = emit_borrowed(&args[0], f, ctx, &mut init, next_id, false);
-                (sequence(init, format!("mg_sha256_hex_str({s})")), CType::Str)
+                (sequence(init, format!("mg_{name}_str({s})")), CType::Str)
+            }
+            "argon2id_hash" | "argon2id_hash_ex" | "argon2id_verify" => {
+                ctx.uses_crypto.set(true);
+                let id = *next_id;
+                *next_id += 1;
+                let ty = CType::from_mir(&e.ty);
+                let mut init = format!("{} mg_reply_{id} = {{ 0 }}; ", ty.c_decl());
+                let values: Vec<_> = args.iter().map(|arg| emit_borrowed(arg, f, ctx, &mut init, next_id, true).0).collect();
+                let growing = ctx.growing.contains(&CType::U8);
+                let byte_args = |index: usize| {
+                    let value = &values[index];
+                    if growing {
+                        format!("({value}.shared ? {value}.shared->data : NULL), ({value}.shared ? {value}.shared->len : 0)")
+                    } else {
+                        format!("{value}.data, {value}.len")
+                    }
+                };
+                let password = &values[0];
+                let salt = byte_args(1);
+                let extended = name == "argon2id_hash_ex";
+                let cost = if extended { 4 } else { 2 };
+                let [memory, passes, lanes, output] = &values[cost..] else { unreachable!() };
+                let tail = format!("{memory}, {passes}, {lanes}");
+                let call = if name == "argon2id_verify" {
+                    let expected = byte_args(cost + 3);
+                    format!("mg_argon2id_verify_raw({password}, {salt}, {tail}, {expected}, &mg_reply_{id}.val)")
+                } else {
+                    let _ = write!(init, "uint8_t *mg_tag_{id} = NULL; ");
+                    let secret_and_ad = if extended { format!("{}, {}", byte_args(2), byte_args(3)) } else { "NULL, 0, NULL, 0".into() };
+                    format!("mg_argon2id_hash_raw({password}, {salt}, {secret_and_ad}, {tail}, {output}, &mg_tag_{id})")
+                };
+                let _ = write!(init, "const char *mg_err_{id} = {call}; mg_reply_{id}.is_ok = !mg_err_{id}; if (mg_err_{id}) mg_reply_{id}.err = mg_str_from_cstr(mg_err_{id}); ");
+                if name != "argon2id_verify" {
+                    if growing {
+                        let file = ctx.file_sym(f);
+                        let line = e.line;
+                        let _ = write!(init, "else mg_reply_{id}.val = mg_list_u8_new(mg_tag_{id}, {output}, false, {file}, INT64_C({line})); ");
+                    } else {
+                        let _ = write!(init, "else {{ mg_slhdr_u8 *mg_hdr_{id} = mg_slhdr_u8_alloc({output}); memcpy(mg_hdr_{id}->data, mg_tag_{id}, (size_t)({output})); free(mg_tag_{id}); mg_reply_{id}.val = (mg_slice_u8){{ mg_hdr_{id}->data, {output}, mg_hdr_{id} }}; }} ");
+                    }
+                }
+                (sequence(init, format!("mg_reply_{id}")), ty)
             }
             "hmac_sha256" => {
                 ctx.uses_crypto.set(true);
@@ -3588,26 +3647,39 @@ fn emit_raw_expr(
                 );
                 (sequence(init, format!("mg_reply_{id}")), ty)
             }
-            "exec_run_ex" => {
+            "exec_run_ex" | "exec_run_ctx" => {
                 ctx.uses_sysops.set(true);
                 let id = *next_id;
                 *next_id += 1;
                 let ty = CType::from_mir(&e.ty);
                 let mut init = format!("{} mg_reply_{id} = {{ 0 }}; ", ty.c_decl());
-                let (cmd, _) = emit_borrowed(&args[0], f, ctx, &mut init, next_id, true);
-                let (argv, _) = emit_borrowed(&args[1], f, ctx, &mut init, next_id, true);
-                let (cwd, _) = emit_borrowed(&args[2], f, ctx, &mut init, next_id, true);
-                let (emap, _) = emit_borrowed(&args[3], f, ctx, &mut init, next_id, true);
-                let (sin, _) = emit_borrowed(&args[4], f, ctx, &mut init, next_id, true);
-                let (tms, _) = emit_borrowed(&args[5], f, ctx, &mut init, next_id, false);
+                let context = if name == "exec_run_ctx" {
+                    Some(emit_borrowed(&args[0], f, ctx, &mut init, next_id, true).0)
+                } else {
+                    None
+                };
+                let offset = usize::from(context.is_some());
+                let (cmd, _) = emit_borrowed(&args[offset], f, ctx, &mut init, next_id, true);
+                let (argv, _) = emit_borrowed(&args[offset + 1], f, ctx, &mut init, next_id, true);
+                let (cwd, _) = emit_borrowed(&args[offset + 2], f, ctx, &mut init, next_id, true);
+                let (emap, _) = emit_borrowed(&args[offset + 3], f, ctx, &mut init, next_id, true);
+                let (sin, _) = emit_borrowed(&args[offset + 4], f, ctx, &mut init, next_id, true);
                 let (aptr, alen) = if ctx.growing.contains(&CType::Str) {
                     (format!("({argv}.shared ? {argv}.shared->data : NULL)"), format!("({argv}.shared ? {argv}.shared->len : 0)"))
                 } else {
                     (format!("{argv}.data"), format!("{argv}.len"))
                 };
+                let process_args = format!("{cmd}, {aptr}, {alen}, {cwd}, mg_ek_{id}, mg_ev_{id}, mg_ep_{id}, {sin}");
+                let output_args = format!("&mg_reply_{id}.val.mg_f_0, &mg_reply_{id}.val.mg_f_1, &mg_reply_{id}.val.mg_f_2");
+                let call = if let Some(context) = context {
+                    format!("mg_exec_run_ctx_raw({context}, {process_args}, {output_args})")
+                } else {
+                    let (timeout, _) = emit_borrowed(&args[5], f, ctx, &mut init, next_id, false);
+                    format!("mg_exec_run_ex_raw({process_args}, (int64_t)({timeout}), {output_args})")
+                };
                 let _ = write!(
                     init,
-                    "int64_t mg_ec_{id} = {emap} ? (int64_t)({emap}->len) : 0; mg_str *mg_ek_{id} = mg_ec_{id} > 0 ? (mg_str *)malloc((size_t)mg_ec_{id} * sizeof(mg_str)) : NULL; mg_str *mg_ev_{id} = mg_ec_{id} > 0 ? (mg_str *)malloc((size_t)mg_ec_{id} * sizeof(mg_str)) : NULL; if (mg_ec_{id} > 0 && (!mg_ek_{id} || !mg_ev_{id})) mg_panic(\"out of memory\"); int64_t mg_ep_{id} = 0; if ({emap}) {{ for (uint32_t mg_ei_{id} = 0; mg_ei_{id} < {emap}->cap; ++mg_ei_{id}) {{ if ({emap}->ctrl[mg_ei_{id}] < 0x80u) {{ mg_ek_{id}[mg_ep_{id}] = {emap}->keys[mg_ei_{id}]; mg_ev_{id}[mg_ep_{id}] = {emap}->vals[mg_ei_{id}]; mg_ep_{id}++; }} }} }} const char *mg_err_{id} = mg_exec_run_ex_raw({cmd}, {aptr}, {alen}, {cwd}, mg_ek_{id}, mg_ev_{id}, mg_ep_{id}, {sin}, (int64_t)({tms}), &mg_reply_{id}.val.mg_f_0, &mg_reply_{id}.val.mg_f_1, &mg_reply_{id}.val.mg_f_2); free(mg_ek_{id}); free(mg_ev_{id}); mg_reply_{id}.is_ok = !mg_err_{id}; if (mg_err_{id}) mg_reply_{id}.err = mg_str_from_cstr(mg_err_{id}); "
+                    "int64_t mg_ec_{id} = {emap} ? (int64_t)({emap}->len) : 0; mg_str *mg_ek_{id} = mg_ec_{id} > 0 ? (mg_str *)malloc((size_t)mg_ec_{id} * sizeof(mg_str)) : NULL; mg_str *mg_ev_{id} = mg_ec_{id} > 0 ? (mg_str *)malloc((size_t)mg_ec_{id} * sizeof(mg_str)) : NULL; if (mg_ec_{id} > 0 && (!mg_ek_{id} || !mg_ev_{id})) mg_panic(\"out of memory\"); int64_t mg_ep_{id} = 0; if ({emap}) {{ for (uint32_t mg_ei_{id} = 0; mg_ei_{id} < {emap}->cap; ++mg_ei_{id}) {{ if ({emap}->ctrl[mg_ei_{id}] < 0x80u) {{ mg_ek_{id}[mg_ep_{id}] = {emap}->keys[mg_ei_{id}]; mg_ev_{id}[mg_ep_{id}] = {emap}->vals[mg_ei_{id}]; mg_ep_{id}++; }} }} }} const char *mg_err_{id} = {call}; free(mg_ek_{id}); free(mg_ev_{id}); mg_reply_{id}.is_ok = !mg_err_{id}; if (mg_err_{id}) mg_reply_{id}.err = mg_str_from_cstr(mg_err_{id}); "
                 );
                 (sequence(init, format!("mg_reply_{id}")), ty)
             }
@@ -3638,6 +3710,12 @@ fn emit_raw_expr(
                 ctx.uses_sysops.set(true);
                 let (h, _) = emit_expr(&args[0], f, ctx, next_id);
                 (format!("mg_exec_kill((int64_t)({h}))"), CType::Bool)
+            }
+            "proc_exec_kill" => {
+                ctx.uses_sysops.set(true);
+                let (handle, _) = emit_expr(&args[0], f, ctx, next_id);
+                let ty = CType::from_mir(&e.ty);
+                (format!("({}){{ .is_ok = true, .val = mg_proc_exec_kill({handle}) }}", ty.c_decl()), ty)
             }
             "exec_wait" => {
                 ctx.uses_sysops.set(true);
@@ -6584,6 +6662,7 @@ extern const char *mg_cli_fs_write_text(mg_str path, mg_str text, int64_t *out);
 extern const char *mg_cli_fs_write_text_sync(mg_str path, mg_str text, int64_t *out);\n\
 extern const char *mg_cli_fs_append_text(mg_str path, mg_str text, int64_t *out);\n\
 extern const char *mg_cli_fs_rename(mg_str from, mg_str to, bool *out);\n\
+extern const char *mg_cli_fs_mtime_ms(mg_str path, int64_t *out);\n\
 extern const char *mg_cli_fs_exists(mg_str path, bool *out);\n",
         );
     }
@@ -6624,6 +6703,10 @@ extern void mg_jdec_set_err_enum(mg_jdec *jd, const char *bad, size_t blen);\n",
     if uses_crypto {
         c.push_str(
             "extern void mg_sha256_raw(const uint8_t *data, int64_t len, uint8_t out[32]);\n\
+extern void mg_sha512_raw(const uint8_t *data, int64_t len, uint8_t out[64]);\n\
+extern mg_str mg_sha512_hex_str(mg_str s);\n\
+extern const char *mg_argon2id_hash_raw(mg_str password, const uint8_t *salt, int64_t salt_len, const uint8_t *secret, int64_t secret_len, const uint8_t *ad, int64_t ad_len, int64_t memory_kib, int64_t passes, int64_t lanes, int64_t tag_len, uint8_t **out);\n\
+extern const char *mg_argon2id_verify_raw(mg_str password, const uint8_t *salt, int64_t salt_len, int64_t memory_kib, int64_t passes, int64_t lanes, const uint8_t *expected, int64_t tag_len, bool *out);\n\
 extern void mg_hmac_sha256_raw(const uint8_t *key, int64_t key_len, const uint8_t *msg, int64_t msg_len, uint8_t out[32]);\n\
 extern mg_str mg_hex_encode_raw(const uint8_t *data, int64_t len);\n\
 extern mg_str mg_sha256_hex_str(mg_str s);\n\
@@ -6654,8 +6737,10 @@ extern const char *mg_fs_create_private(mg_str path, const uint8_t *data, int64_
 extern const char *mg_fs_write_atomic(mg_str path, const uint8_t *data, int64_t len, int64_t *out);\n\
 extern void mg_sysops_cleanup(void);\n\
 extern const char *mg_exec_spawn_raw(mg_str cmd, const mg_str *args, int64_t argc, mg_str cwd, const mg_str *env_keys, const mg_str *env_vals, int64_t env_count, bool clean_env, mg_str stdin_text, int64_t *out_handle);\n\
+extern bool mg_proc_exec_kill(int64_t handle);\n\
 extern bool mg_exec_kill(int64_t handle);\n\
 extern const char *mg_exec_wait_raw(int64_t handle, int64_t timeout_ms, int64_t max_bytes, int64_t *out_code, mg_str *out_stdout, mg_str *out_stderr);\n\
+extern const char *mg_exec_run_ctx_raw(mg_context *context, mg_str cmd, const mg_str *args, int64_t argc, mg_str cwd, const mg_str *env_keys, const mg_str *env_vals, int64_t env_count, mg_str stdin_text, int64_t *out_code, mg_str *out_stdout, mg_str *out_stderr);\n\
 extern const char *mg_exec_run_ex_raw(mg_str cmd, const mg_str *args, int64_t argc, mg_str cwd, const mg_str *env_keys, const mg_str *env_vals, int64_t env_count, mg_str stdin_text, int64_t timeout_ms, int64_t *out_code, mg_str *out_stdout, mg_str *out_stderr);\n\
 extern const char *mg_exec_run_raw(mg_str cmd, const mg_str *args, int64_t argc, mg_str stdin_text, int64_t timeout_ms, int64_t *out_code, mg_str *out_stdout, mg_str *out_stderr);\n",
         );
@@ -6697,9 +6782,11 @@ extern void mg_net_http_req_headers_raw(int64_t conn_id, mg_str **out_keys, mg_s
 extern const char *mg_net_http_respond(int64_t conn_id, int64_t status, mg_str ct, mg_str body, int64_t *out);\n\
 extern const char *mg_net_http_respond_bytes(int64_t conn_id, int64_t status, mg_str ct, const uint8_t *data, int64_t len, int64_t *out);\n\
 extern const char *mg_net_http_respond_headers(int64_t conn_id, int64_t status, const mg_str *hkeys, const mg_str *hvals, int64_t hcount, const uint8_t *data, int64_t len, int64_t *out);\n\
+extern const char *mg_net_http_req_upgrade(int64_t id, const mg_str *keys, const mg_str *values, int64_t count, int64_t *out);\n\
 extern const char *mg_net_http_stream_start_keep_alive(int64_t conn_id, int64_t status, mg_str ct);\n\
 extern const char *mg_net_http_stream_start(int64_t conn_id, int64_t status, mg_str ct);\n\
 extern const char *mg_net_http_stream_write(int64_t conn_id, mg_str chunk, int64_t *out);\n\
+extern const char *mg_net_http_stream_write_bytes(int64_t id, const uint8_t *data, int64_t len, int64_t *out);\n\
 extern void mg_net_http_stream_end(int64_t conn_id);\n\
 extern void mg_net_http_close(int64_t handle);\n\
 extern bool mg_net_http_request_full(mg_str method, mg_str url, const mg_str *hkeys, const mg_str *hvals, int64_t hcount, mg_str body, int64_t timeout_ms, int64_t *out_status, mg_str **out_rkeys, mg_str **out_rvals, int64_t *out_rcount, mg_str *out_body, mg_str *out_err);\n\
@@ -6934,6 +7021,7 @@ extern void mg_fiber_join(mg_fiber *f);\n\n",
     }
     if uses_crypto {
         rt.push_str(include_str!("release_c/crypto.c"));
+        rt.push_str(include_str!("release_c/argon2.c"));
     }
     if uses_sysops {
         rt.push_str(include_str!("release_c/sysops.c"));
@@ -7817,6 +7905,7 @@ fn emit_c_source(
     }
     if uses_crypto {
         c.push_str(include_str!("release_c/crypto.c"));
+        c.push_str(include_str!("release_c/argon2.c"));
     }
     if uses_sysops {
         c.push_str(include_str!("release_c/sysops.c"));

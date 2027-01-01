@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::io::{IoSlice, Read, Write};
+use std::io::{Cursor, IoSlice, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -55,7 +55,7 @@ impl Default for HttpConfig {
 }
 
 struct HttpTransport {
-    stream: TcpStream,
+    stream: Arc<TcpStream>,
     config: HttpConfig,
     dispatched: AtomicBool,
     listener: Weak<HttpListener>,
@@ -80,7 +80,7 @@ impl HttpSocket {
     fn from_stream(stream: TcpStream, config: HttpConfig, listener: Weak<HttpListener>) -> Self {
         let _ = stream.set_nodelay(true);
         let transport = Arc::new(HttpTransport {
-            stream,
+            stream: Arc::new(stream),
             config,
             dispatched: AtomicBool::default(),
             listener,
@@ -149,6 +149,11 @@ struct HttpIdlePool {
 }
 
 impl HttpIdlePool {
+    fn detach(&mut self, transport: &Arc<HttpTransport>) {
+        self.admitted.remove(&(Arc::as_ptr(transport) as usize));
+        transport.dispatched.store(false, Ordering::Release);
+    }
+
     fn reap(&mut self, now: Instant, config: HttpConfig) {
         self.sockets.retain(|entry| {
             entry.parsing() || !entry.socket.pending.is_empty() || !entry.remaining(now, config).is_zero()
@@ -555,6 +560,7 @@ fn http_status_reason(status: i64) -> &'static str {
         201 => "Created",
         202 => "Accepted",
         204 => "No Content",
+        206 => "Partial Content",
         301 => "Moved Permanently",
         302 => "Found",
         304 => "Not Modified",
@@ -574,15 +580,21 @@ fn http_status_reason(status: i64) -> &'static str {
 }
 
 struct TcpConnection {
-    stream: TcpStream,
+    stream: Arc<TcpStream>,
+    pending: Option<Mutex<Cursor<Vec<u8>>>>,
     timeout_ms: AtomicI64,
 }
 
 impl TcpConnection {
     fn new(stream: TcpStream) -> Result<Self, &'static str> {
+        Self::from_stream(Arc::new(stream), Vec::new())
+    }
+
+    fn from_stream(stream: Arc<TcpStream>, pending: Vec<u8>) -> Result<Self, &'static str> {
         stream.set_nonblocking(true).map_err(|_| "connect failed")?;
         let _ = stream.set_nodelay(true);
-        Ok(Self { stream, timeout_ms: AtomicI64::new(IO_TIMEOUT.as_millis() as i64) })
+        let pending = (!pending.is_empty()).then(|| Mutex::new(Cursor::new(pending)));
+        Ok(Self { stream, pending, timeout_ms: AtomicI64::new(IO_TIMEOUT.as_millis() as i64) })
     }
 
     fn budget(&self) -> Duration {
@@ -609,7 +621,17 @@ impl TcpConnection {
             let remaining = budget.saturating_sub(start.elapsed());
             let mut read = || {
                 if remaining.is_zero() { return Err("timeout"); }
-                Ok((&self.stream).read(buf))
+                if let Some(pending) = &self.pending {
+                    let mut pending = pending.lock().unwrap();
+                    if !pending.get_ref().is_empty() {
+                        let read = pending.read(buf);
+                        if pending.position() == pending.get_ref().len() as u64 {
+                            *pending = Cursor::default();
+                        }
+                        return Ok(read);
+                    }
+                }
+                Ok(self.stream.as_ref().read(buf))
             };
             let result = match context {
                 Some(ctx) => ctx.with_status(|error| match error { Some(error) => Err(error), None => read() }),
@@ -636,7 +658,7 @@ impl TcpConnection {
         while !unsent.is_empty() {
             let remaining = budget.saturating_sub(start.elapsed());
             if remaining.is_zero() { return Err("timeout"); }
-            match (&self.stream).write(unsent) {
+            match self.stream.as_ref().write(unsent) {
                 Ok(0) => return Err("write failed"),
                 Ok(count) => unsent = &unsent[count..],
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -727,8 +749,11 @@ impl TcpHandles {
     }
 
     fn add_stream(&self, stream: TcpStream) -> Result<i64, &'static str> {
-        let stream = TcpHandle::Stream(Arc::new(TcpConnection::new(stream)?));
-        Self::insert(&mut self.registry.lock().unwrap(), stream)
+        self.add_connection(TcpConnection::new(stream)?)
+    }
+
+    fn add_connection(&self, connection: TcpConnection) -> Result<i64, &'static str> {
+        Self::insert(&mut self.registry.lock().unwrap(), TcpHandle::Stream(Arc::new(connection)))
     }
 
     fn stream(&self, id: i64) -> Result<Arc<TcpConnection>, &'static str> {
@@ -1506,7 +1531,11 @@ fn peer_disconnected(stream: &TcpStream) -> bool {
     let events = 1;
     let mut state = [HttpPollFd { fd: stream.as_raw_fd(), events, revents: 0 }];
     if http_poll(&mut state, 0).is_err() { return false; }
-    state[0].revents & (0x2000 | 0x0010 | 0x0008 | 0x0020) != 0
+    let ready = state[0].revents;
+    if ready & (0x2000 | 0x0010 | 0x0008 | 0x0020) != 0 { return true; }
+    #[cfg(not(target_os = "linux"))]
+    if ready & 1 != 0 { return stream.peek(&mut [0]).is_ok_and(|n| n == 0); }
+    false
 }
 
 #[cfg(not(unix))]
@@ -1585,11 +1614,7 @@ pub(super) fn http_respond_bytes(
     if has_ctl(content_type) {
         return err_val("invalid header");
     }
-    let c = {
-        let mut g = tables().lock().unwrap();
-        if g.conns.get(&conn).is_some_and(|conn| !conn.streaming) { g.conns.remove(&conn) } else { None }
-    };
-    let Some(c) = c else {
+    let Some(c) = http_take_request(conn) else {
         return err_val("invalid connection handle");
     };
     let is_head = c.method == "HEAD";
@@ -1622,11 +1647,7 @@ pub(super) fn http_respond_with_headers(
             return err_val("invalid header");
         }
     }
-    let c = {
-        let mut g = tables().lock().unwrap();
-        if g.conns.get(&conn).is_some_and(|conn| !conn.streaming) { g.conns.remove(&conn) } else { None }
-    };
-    let Some(c) = c else {
+    let Some(c) = http_take_request(conn) else {
         return err_val("invalid connection handle");
     };
     let is_head = c.method == "HEAD";
@@ -1662,6 +1683,53 @@ pub(super) fn http_respond_with_headers(
     http_send_response(c, &head, wire_body, reuse)
 }
 
+fn http_take_request(id: i64) -> Option<HttpConn> {
+    let mut tables = tables().lock().unwrap();
+    if tables.conns.get(&id).is_some_and(|conn| !conn.streaming) {
+        tables.conns.remove(&id)
+    } else {
+        None
+    }
+}
+
+pub(super) fn http_req_upgrade(
+    id: i64,
+    headers: &[(String, String)],
+    tcp: &TcpHandles,
+) -> Val {
+    let upgrade = || {
+        let mut head = String::from("HTTP/1.1 101 Switching Protocols\r\n");
+        for (key, value) in headers {
+            if !http_token(key) || has_ctl(value) {
+                return Err("invalid header");
+            }
+            if key.eq_ignore_ascii_case("content-length") || key.eq_ignore_ascii_case("transfer-encoding") {
+                continue;
+            }
+            head.push_str(key);
+            head.push_str(": ");
+            head.push_str(value);
+            head.push_str("\r\n");
+        }
+        head.push_str("\r\n");
+        let conn = http_take_request(id).ok_or("invalid connection handle")?;
+        let HttpSocket { transport, pending, .. } = conn.socket;
+        let listener = transport.listener.upgrade().ok_or("invalid server handle")?;
+        {
+            let mut idle = listener.idle.lock().unwrap();
+            if idle.closed {
+                return Err("invalid connection handle");
+            }
+            http_retire_request(&transport);
+            idle.detach(&transport);
+        }
+        http_write(&transport, &[head.as_bytes()])?;
+        let connection = TcpConnection::from_stream(Arc::clone(&transport.stream), pending)?;
+        tcp.add_connection(connection).map(Val::Int)
+    };
+    context_result(upgrade())
+}
+
 fn http_reusable(c: &HttpConn) -> bool {
     c.keep_alive && c.socket.transport.listener.upgrade().is_some_and(|listener| {
         let idle = listener.idle.lock().unwrap();
@@ -1679,24 +1747,29 @@ fn http_send_response(c: HttpConn, head: &str, wire_body: &[u8], reuse: bool) ->
     }
 }
 
+fn http_retire_request(transport: &HttpTransport) {
+    let mut lifetime = transport.lifetime.lock().unwrap();
+    lifetime.handle = None;
+    if let Some(context) = lifetime.context.take() { context.cancel(); }
+}
+
 fn http_finish(c: HttpConn, reuse: bool) {
     let transport = Arc::clone(&c.socket.transport);
-    {
-        let mut lifetime = transport.lifetime.lock().unwrap();
-        lifetime.handle = None;
-        if let Some(context) = lifetime.context.take() { context.cancel(); }
-    }
+    http_retire_request(&transport);
+    let listener = transport.listener.upgrade();
     if reuse && transport.stream.set_nonblocking(true).is_ok()
-        && transport.listener.upgrade().is_some_and(|listener| listener.park(c.socket, HttpSocketPhase::KeepAlive))
+        && listener.as_ref().is_some_and(|listener| listener.park(c.socket, HttpSocketPhase::KeepAlive))
     {
         return;
     }
+    if let Some(listener) = listener {
+        listener.idle.lock().unwrap().detach(&transport);
+    }
     let _ = transport.stream.shutdown(Shutdown::Both);
-    transport.dispatched.store(false, Ordering::Release);
 }
 
 fn http_write(socket: &HttpTransport, parts: &[&[u8]]) -> Result<(), &'static str> {
-    let mut stream = &socket.stream;
+    let mut stream = socket.stream.as_ref();
     let _guard = socket.io.lock().unwrap();
     let budget = socket.config.write;
     let start = Instant::now();
@@ -1774,7 +1847,7 @@ pub(super) fn http_stream_start(conn: i64, status: i64, content_type: &str, keep
     }
 }
 
-pub(super) fn http_stream_write(conn: i64, chunk: &str) -> Val {
+pub(super) fn http_stream_write(conn: i64, chunk: &[u8], detect_disconnect: bool) -> Val {
     let (transport, suppress_body) = {
         let mut g = tables().lock().unwrap();
         let Some(c) = g.conns.get_mut(&conn) else {
@@ -1789,9 +1862,11 @@ pub(super) fn http_stream_write(conn: i64, chunk: &str) -> Val {
     };
     let outcome = if chunk.is_empty() || suppress_body {
         Ok(())
+    } else if detect_disconnect && peer_disconnected(&transport.stream) {
+        Err("write failed")
     } else {
         let prefix = format!("{:x}\r\n", chunk.len());
-        http_write(&transport, &[prefix.as_bytes(), chunk.as_bytes(), b"\r\n"])
+        http_write(&transport, &[prefix.as_bytes(), chunk, b"\r\n"])
     };
     match outcome {
         Ok(()) => {
@@ -1812,8 +1887,12 @@ pub(super) fn http_stream_end(conn: i64) {
         if g.conns.get(&conn).is_some_and(|c| !c.stream_busy) { g.conns.remove(&conn) } else { None }
     };
     if let Some(c) = c {
-        let done = !c.streaming || c.stream_suppress_body || http_write(&c.socket.transport, &[b"0\r\n\r\n"]).is_ok();
-        let reuse = c.streaming && c.stream_reuse && done;
+        let socket = &c.socket;
+        let done = !c.streaming || c.stream_suppress_body || http_write(&socket.transport, &[b"0\r\n\r\n"]).is_ok();
+        let stream = socket.transport.stream.as_ref();
+        let reuse = c.streaming && c.stream_reuse && done
+            && (!socket.pending.is_empty() || !peer_disconnected(stream)
+                || stream.peek(&mut [0]).is_ok_and(|n| n > 0));
         http_finish(c, reuse);
     }
 }

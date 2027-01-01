@@ -122,7 +122,7 @@ pub(super) fn prepare(prog: &mut Program, diags: &mut Vec<Diagnostic>) -> System
 }
 
 fn builtin_capability(name: &str) -> bool {
-    matches!(name, "io" | "clock" | "async" | "par" | "net" | "fs" | "env" | "exec" | "rand" | "ffi")
+    matches!(name, "io" | "clock" | "async" | "par" | "net" | "fs" | "env" | "exec" | "proc" | "rand" | "ffi")
 }
 
 fn check_needs(needs: &[String], line: usize, action: &str, ctx: &CheckCtx, diags: &mut Vec<Diagnostic>, info: &mut CheckInfo) {

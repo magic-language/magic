@@ -1058,17 +1058,29 @@ MG_API const char *mg_exec_spawn_raw(
     return mg_exec_spawn_raw_impl(cmd, args, argc, cwd, env_keys, env_vals, env_count, clean_env, stdin_text, false, out_handle);
 }
 
-MG_API bool mg_exec_kill(int64_t handle) {
+static bool mg_exec_kill_handle(int64_t handle, bool reap_now) {
     bool signaled = false;
     int wake_w = -1;
     pthread_mutex_lock(&mg_exec_mu);
     for (mg_exec_proc *p = mg_exec_procs; p; p = p->next) {
         if (p->id == handle) {
-            if (!p->reaped && !p->reap_lost) {
+            if (reap_now) mg_exec_reap_probe_locked(p);
+            if (!p->reaped && !p->reap_lost && (!reap_now || !p->killed)) {
                 p->killed = true;
                 mg_exec_kill_locked(p);
-                wake_w = p->wake_w;
                 signaled = true;
+                if (reap_now) {
+                    pid_t result;
+                    do {
+                        result = waitpid(p->pid, &p->wait_status, 0);
+                    } while (result < 0 && errno == EINTR);
+                    signaled = result == p->pid;
+                    p->reaped = signaled;
+                    p->reap_lost = !signaled;
+                    p->exited = signaled;
+                    if (signaled && !p->waiting) mg_exec_retire_locked(p);
+                }
+                wake_w = p->wake_w;
             }
             break;
         }
@@ -1083,10 +1095,25 @@ MG_API bool mg_exec_kill(int64_t handle) {
     return signaled;
 }
 
+MG_API bool mg_exec_kill(int64_t handle) {
+    return mg_exec_kill_handle(handle, false);
+}
+
+MG_API bool mg_proc_exec_kill(int64_t handle) {
+    return mg_exec_kill_handle(handle, true);
+}
+
+static const char *mg_exec_context_error(mg_context *context) {
+    const char *reason = mg_context_error(context);
+    if (!reason) return NULL;
+    return strcmp(reason, "deadline exceeded") == 0 ? "deadline_exceeded" : "canceled";
+}
+
 static const char *mg_exec_wait_raw_impl(
     int64_t handle,
     int64_t deadline_ns,
     int64_t max_bytes,
+    mg_context *context,
     bool reserved_wait,
     int64_t *out_code,
     mg_str *out_stdout,
@@ -1133,8 +1160,11 @@ static const char *mg_exec_wait_raw_impl(
     bool timed_out = deadline_ns > 0 && mg_exec_now_ns() >= deadline_ns;
     bool cancelled = false;
     bool oom = false;
+    const char *context_error = NULL;
 
     while (in_fd >= 0 || out_fd >= 0 || err_fd >= 0) {
+        context_error = mg_exec_context_error(context);
+        if (context_error) break;
         pthread_mutex_lock(&mg_exec_mu);
         bool k = proc->killed;
         pthread_mutex_unlock(&mg_exec_mu);
@@ -1177,7 +1207,7 @@ static const char *mg_exec_wait_raw_impl(
             pfds[nfds].revents = 0;
             nfds++;
         }
-        int poll_ms = -1;
+        int poll_ms = context ? 5 : -1;
         if (deadline_ns > 0) {
             int64_t rem = deadline_ns - mg_exec_now_ns();
             if (rem <= 0) {
@@ -1229,6 +1259,8 @@ static const char *mg_exec_wait_raw_impl(
         if (idx_out >= 0 && pfds[idx_out].revents != 0) {
             uint8_t tmp[4096];
             for (;;) {
+                context_error = mg_exec_context_error(context);
+                if (context_error) break;
                 ssize_t r = read(out_fd, tmp, sizeof(tmp));
                 if (r > 0) {
                     if (!mg_exec_append_bounded(&out_buf, &out_len, &out_cap, tmp, (size_t)r, limit)) {
@@ -1249,11 +1281,13 @@ static const char *mg_exec_wait_raw_impl(
                     break;
                 }
             }
-            if (oom) break;
+            if (oom || context_error) break;
         }
         if (idx_err >= 0 && pfds[idx_err].revents != 0) {
             uint8_t tmp[4096];
             for (;;) {
+                context_error = mg_exec_context_error(context);
+                if (context_error) break;
                 ssize_t r = read(err_fd, tmp, sizeof(tmp));
                 if (r > 0) {
                     if (!mg_exec_append_bounded(&err_buf, &err_len, &err_cap, tmp, (size_t)r, limit)) {
@@ -1274,7 +1308,7 @@ static const char *mg_exec_wait_raw_impl(
                     break;
                 }
             }
-            if (oom) break;
+            if (oom || context_error) break;
         }
     }
 
@@ -1286,8 +1320,10 @@ static const char *mg_exec_wait_raw_impl(
     bool reap_failed = false;
     bool child_done = false;
 
-    if (!cancelled && !timed_out && !oom) {
+    if (!cancelled && !timed_out && !oom && !context_error) {
         for (;;) {
+            context_error = mg_exec_context_error(context);
+            if (context_error) break;
             pthread_mutex_lock(&mg_exec_mu);
             bool killed_now = proc->killed;
             pthread_mutex_unlock(&mg_exec_mu);
@@ -1336,14 +1372,29 @@ static const char *mg_exec_wait_raw_impl(
     }
 
     pthread_mutex_lock(&mg_exec_mu);
-    mg_exec_retire_remove_locked(proc);
-    mg_exec_unlink_locked(proc);
+    bool finished = proc->reaped || proc->reap_lost;
+    if (finished) {
+        mg_exec_retire_remove_locked(proc);
+        mg_exec_unlink_locked(proc);
+    } else {
+        proc->waiting = false;
+    }
     pthread_mutex_unlock(&mg_exec_mu);
-    mg_exec_proc_free(proc);
+    if (finished) {
+        mg_exec_proc_free(proc);
+    } else {
+        mg_exec_reaper_ensure();
+        mg_exec_reaper_wake();
+    }
     if (reap_failed) {
         free(out_buf);
         free(err_buf);
         return "cannot reap process";
+    }
+    if (context_error) {
+        free(out_buf);
+        free(err_buf);
+        return context_error;
     }
     if (cancelled) {
         free(out_buf);
@@ -1380,6 +1431,7 @@ typedef struct mg_exec_wait_job {
     int64_t handle;
     int64_t deadline_ns;
     int64_t max_bytes;
+    mg_context *context;
     bool reserved_wait;
     int64_t *out_code;
     mg_str *out_stdout;
@@ -1389,7 +1441,7 @@ typedef struct mg_exec_wait_job {
 
 static void mg_exec_wait_blocking_task(void *raw) {
     mg_exec_wait_job *j = (mg_exec_wait_job *)raw;
-    j->err = mg_exec_wait_raw_impl(j->handle, j->deadline_ns, j->max_bytes, j->reserved_wait, j->out_code, j->out_stdout, j->out_stderr);
+    j->err = mg_exec_wait_raw_impl(j->handle, j->deadline_ns, j->max_bytes, j->context, j->reserved_wait, j->out_code, j->out_stdout, j->out_stderr);
 }
 #endif
 
@@ -1397,6 +1449,7 @@ static const char *mg_exec_wait_dispatch(
     int64_t handle,
     int64_t timeout_ms,
     int64_t max_bytes,
+    mg_context *context,
     bool reserved_wait,
     int64_t *out_code,
     mg_str *out_stdout,
@@ -1409,6 +1462,7 @@ static const char *mg_exec_wait_dispatch(
         j.handle = handle;
         j.deadline_ns = deadline_ns;
         j.max_bytes = max_bytes;
+        j.context = context;
         j.reserved_wait = reserved_wait;
         j.out_code = out_code;
         j.out_stdout = out_stdout;
@@ -1418,7 +1472,7 @@ static const char *mg_exec_wait_dispatch(
         return j.err;
     }
 #endif
-    return mg_exec_wait_raw_impl(handle, deadline_ns, max_bytes, reserved_wait, out_code, out_stdout, out_stderr);
+    return mg_exec_wait_raw_impl(handle, deadline_ns, max_bytes, context, reserved_wait, out_code, out_stdout, out_stderr);
 }
 
 MG_API const char *mg_exec_wait_raw(
@@ -1429,7 +1483,32 @@ MG_API const char *mg_exec_wait_raw(
     mg_str *out_stdout,
     mg_str *out_stderr
 ) {
-    return mg_exec_wait_dispatch(handle, timeout_ms, max_bytes, false, out_code, out_stdout, out_stderr);
+    return mg_exec_wait_dispatch(handle, timeout_ms, max_bytes, NULL, false, out_code, out_stdout, out_stderr);
+}
+
+static const char *mg_exec_run_impl(
+    mg_context *context,
+    mg_str cmd,
+    const mg_str *args,
+    int64_t argc,
+    mg_str cwd,
+    const mg_str *env_keys,
+    const mg_str *env_vals,
+    int64_t env_count,
+    mg_str stdin_text,
+    int64_t timeout_ms,
+    int64_t *out_code,
+    mg_str *out_stdout,
+    mg_str *out_stderr
+) {
+    const char *error = mg_exec_context_error(context);
+    if (error) return error;
+    int64_t handle = 0;
+    error = mg_exec_spawn_raw_impl(
+        cmd, args, argc, cwd, env_keys, env_vals, env_count, false, stdin_text, true, &handle
+    );
+    if (error) return error;
+    return mg_exec_wait_dispatch(handle, timeout_ms, (int64_t)MG_EXEC_DEFAULT_MAX_BYTES, context, true, out_code, out_stdout, out_stderr);
 }
 
 MG_API const char *mg_exec_run_ex_raw(
@@ -1446,12 +1525,26 @@ MG_API const char *mg_exec_run_ex_raw(
     mg_str *out_stdout,
     mg_str *out_stderr
 ) {
-    int64_t handle = 0;
-    const char *serr = mg_exec_spawn_raw_impl(
-        cmd, args, argc, cwd, env_keys, env_vals, env_count, false, stdin_text, true, &handle
-    );
-    if (serr) return serr;
-    return mg_exec_wait_dispatch(handle, timeout_ms, (int64_t)MG_EXEC_DEFAULT_MAX_BYTES, true, out_code, out_stdout, out_stderr);
+    return mg_exec_run_impl(NULL, cmd, args, argc, cwd, env_keys, env_vals, env_count,
+        stdin_text, timeout_ms, out_code, out_stdout, out_stderr);
+}
+
+MG_API const char *mg_exec_run_ctx_raw(
+    mg_context *context,
+    mg_str cmd,
+    const mg_str *args,
+    int64_t argc,
+    mg_str cwd,
+    const mg_str *env_keys,
+    const mg_str *env_vals,
+    int64_t env_count,
+    mg_str stdin_text,
+    int64_t *out_code,
+    mg_str *out_stdout,
+    mg_str *out_stderr
+) {
+    return mg_exec_run_impl(context, cmd, args, argc, cwd, env_keys, env_vals, env_count,
+        stdin_text, 0, out_code, out_stdout, out_stderr);
 }
 
 MG_API const char *mg_exec_run_raw(

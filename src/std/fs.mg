@@ -61,3 +61,7 @@ fn create_private(path: str, data: [u8]) -> Result<i64, str> needs { fs } {
 fn write_atomic(path: str, data: [u8]) -> Result<i64, str> needs { fs } {
     return fs_write_atomic(path, data)
 }
+
+fn mtime_ms(path: str) -> Result<i64, str> needs { fs } {
+    return fs_mtime_ms(path)
+}

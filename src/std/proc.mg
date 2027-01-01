@@ -21,3 +21,12 @@ fn wait(handle: i64, timeout_ms: i64, max_bytes: i64) -> Result<Output, str> nee
     let (code, stdout, stderr) = exec_wait(handle, timeout_ms, max_bytes)?
     return Ok(Output(code: code, stdout: stdout, stderr: stderr))
 }
+
+fn exec_run_ctx(ctx: Context, program: str, args: [str], cwd: str, env: Map<str, str>, stdin_data: str) -> Result<Output, str> needs { proc, clock, async } {
+    let (code, stdout, stderr) = exec_run_ctx(ctx, program, args, cwd, env, stdin_data)?
+    return Ok(Output(code: code, stdout: stdout, stderr: stderr))
+}
+
+fn exec_kill(handle: i64) -> Result<bool, str> needs { proc } {
+    return proc_exec_kill(handle)
+}

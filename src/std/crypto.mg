@@ -61,3 +61,23 @@ fn url_encode(s: str) -> str {
 fn url_decode(s: str) -> Result<str, str> {
     return url_decode(s)
 }
+
+fn sha512_bytes(data: [u8]) -> [u8] {
+    return sha512_bytes(data)
+}
+
+fn sha512_hex(s: str) -> str {
+    return sha512_hex(s)
+}
+
+fn argon2id_hash(password: str, salt: [u8], m_cost_kib: i64, t_cost: i64, parallelism: i64, out_len: i64) -> Result<[u8], str> {
+    return argon2id_hash(password, salt, m_cost_kib, t_cost, parallelism, out_len)
+}
+
+fn argon2id_verify(password: str, salt: [u8], m_cost_kib: i64, t_cost: i64, parallelism: i64, expected: [u8]) -> Result<bool, str> {
+    return argon2id_verify(password, salt, m_cost_kib, t_cost, parallelism, expected)
+}
+
+fn argon2id_hash_ex(password: str, salt: [u8], secret: [u8], ad: [u8], m_cost_kib: i64, t_cost: i64, parallelism: i64, out_len: i64) -> Result<[u8], str> {
+    return argon2id_hash_ex(password, salt, secret, ad, m_cost_kib, t_cost, parallelism, out_len)
+}

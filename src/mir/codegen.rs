@@ -168,7 +168,7 @@ impl<'a> Codegen<'a> {
         let mut fn_alive: Vec<bool> = vec![false; n_funcs];
         for (i, f) in mir.funcs.iter().enumerate() {
             steps += 1;
-            if (target != Target::Native || f.needs.iter().all(|c| matches!(c.as_str(), "io" | "clock" | "fs" | "net" | "env" | "rand" | "exec" | "ffi" | "async")))
+            if (target != Target::Native || f.needs.iter().all(|c| matches!(c.as_str(), "io" | "clock" | "fs" | "net" | "env" | "rand" | "exec" | "proc" | "ffi" | "async")))
                 && selected.supports(&f.ret)
                 && f.params.iter().all(|p| selected.supports(&p.ty))
                 && f.locals.iter().all(|l| selected.supports(&l.ty))
@@ -465,7 +465,7 @@ impl<'a> Codegen<'a> {
         seen.insert(f.name.as_str());
         if let Some(cap) = f.needs.iter().find(|c| {
             c.as_str() != "io"
-                && !(self.target == Target::Native && matches!(c.as_str(), "clock" | "fs" | "net" | "env" | "rand" | "exec" | "ffi" | "async"))
+                && !(self.target == Target::Native && matches!(c.as_str(), "clock" | "fs" | "net" | "env" | "rand" | "exec" | "proc" | "ffi" | "async"))
         }) {
             return Some(format!("`{}` requires unsupported capability `{cap}`", f.name));
         }
@@ -727,7 +727,7 @@ impl<'a> Codegen<'a> {
             | "fs_read_i64_buf" | "fs_sync" | "fs_close" | "fs_remove"
             | "fs_mkdir_all" | "fs_list_dir" | "fs_is_dir" | "fs_stat_size"
             | "fs_chmod" | "fs_create_private" | "fs_write_atomic"
-            | "rand_bytes" | "rand_u64" | "exec_run" | "exec_run_ex" | "exec_spawn" | "exec_kill" | "exec_wait"
+            | "rand_bytes" | "rand_u64" | "exec_run" | "exec_run_ex" | "exec_run_ctx" | "exec_spawn" | "exec_kill" | "proc_exec_kill" | "exec_wait"
             | "tcp_listen" | "tcp_local_port" | "tcp_accept" | "tcp_connect" | "tcp_read" | "tcp_read_bytes"
             | "tcp_write" | "tcp_write_bytes" | "tcp_set_timeout" | "tcp_close"
             | "http_listen" | "http_local_port" | "http_accept" | "http_accept_timeout" | "http_close"
@@ -736,8 +736,8 @@ impl<'a> Codegen<'a> {
             | "ctx_remaining_ms" | "sleep_ctx" | "chan_recv_ctx" | "chan_send_ctx"
             | "http_request_ctx" | "http_request_ctx_bytes" | "tcp_connect_ctx" | "tcp_read_ctx" | "http_req_context"
             | "http_req_method" | "http_req_path" | "http_req_query" | "http_req_body" | "http_req_body_bytes" | "http_req_header" | "http_req_headers"
-            | "http_respond_text" | "http_respond_bytes" | "http_respond_full"
-            | "http_stream_start" | "http_stream_write" | "http_stream_end"
+            | "http_respond_text" | "http_respond_bytes" | "http_respond_full" | "http_req_upgrade"
+            | "http_stream_start" | "http_stream_write" | "http_stream_write_bytes" | "http_stream_end" | "http_stream_finish"
             | "http_get" | "http_post" | "http_request" | "http_request_timeout"
             | "http_client_open" | "http_client_open_bytes" | "http_client_read" | "http_client_close"
             | "map_reserve" | "map_capacity"
@@ -758,7 +758,7 @@ impl<'a> Codegen<'a> {
             | "json_valid" | "json_get_str" | "json_get_i64" | "json_get_bool"
             | "json_get_raw" | "json_array_items" | "json_escape"
             | "json_parse_str" | "json_encode" | "json_decode"
-            | "sha256_bytes" | "sha256_hex" | "hmac_sha256" | "hmac_sha256_hex" | "const_time_eq"
+            | "sha256_bytes" | "sha512_bytes" | "sha256_hex" | "sha512_hex" | "argon2id_hash" | "argon2id_hash_ex" | "argon2id_verify" | "hmac_sha256" | "hmac_sha256_hex" | "const_time_eq"
             | "ed25519_public_key" | "ed25519_sign" | "ed25519_verify"
             | "hex_encode" | "hex_decode" | "base64_encode" | "base64_decode"
             | "base64url_encode" | "base64url_decode" | "url_encode" | "url_decode" => true,

@@ -3723,7 +3723,7 @@ fn emit_wasm_bytes(
     let raw_mir = pruned_cow.as_ref();
     for f in &raw_mir.funcs {
         if let Some(cap) = f.needs.iter().find(|c| {
-            matches!(c.as_str(), "fs" | "env" | "rand" | "exec" | "ffi")
+            matches!(c.as_str(), "fs" | "env" | "rand" | "exec" | "proc" | "ffi")
                 || (only_entry.is_none() && c.as_str() == "net")
         }) {
             let msg = format!(

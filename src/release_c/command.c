@@ -312,3 +312,22 @@ MG_API const char *mg_cli_fs_exists(mg_str path, bool *out) {
     free(name);
     return *out || code == ENOENT ? NULL : "cannot check file";
 }
+
+MG_API const char *mg_cli_fs_mtime_ms(mg_str path, int64_t *out) {
+    const char *error = "cannot read modification time";
+    char *name = mg_path(path);
+    if (!name) return error;
+    struct stat info;
+    int result = stat(name, &info);
+    free(name);
+    if (result != 0) return error;
+#if defined(__APPLE__)
+    struct timespec stamp = info.st_mtimespec;
+#else
+    struct timespec stamp = info.st_mtim;
+#endif
+    __int128 ms = (__int128)stamp.tv_sec * 1000 + stamp.tv_nsec / 1000000;
+    if (ms < INT64_MIN || ms > INT64_MAX) return error;
+    *out = (int64_t)ms;
+    return NULL;
+}

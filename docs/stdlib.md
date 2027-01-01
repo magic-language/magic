@@ -348,13 +348,13 @@ compiler. Use `import std/<name> as <alias>` to choose a namespace. The
 default. The modules below also support flat imports with `import std/<name>`.
 
 - `import std/log as log` provides `log.write(level: str, event: str, fields: Map<str, str>) -> Result<i64, str>` with `io`. Valid levels are `debug`, `info`, `warn`, and `error`. Each successful call emits one flushed JSON line on stderr with `level`, `event`, and `fields`, and returns the UTF-8 byte count including the newline. An unrecognized level returns `Err("invalid log level")`.
-- `import std/fs as fs` (`needs { fs }`): `read_text`, `write_text`, `write_text_sync`, `append_text`, `read_bytes`, `write_bytes`, `rename`, `exists`, `remove`, `mkdir_all`, `list_dir`, `is_dir`, `stat_size`, `chmod`, `create_private`, `write_atomic`.
+- `import std/fs as fs` (`needs { fs }`): `read_text`, `write_text`, `write_text_sync`, `append_text`, `read_bytes`, `write_bytes`, `rename`, `exists`, `remove`, `mkdir_all`, `list_dir`, `is_dir`, `stat_size`, `mtime_ms`, `chmod`, `create_private`, `write_atomic`.
 - `import std/http as http` (`needs { net }`):
   - See [HTTP servers](#http-servers) for `ServerConfig`, worker loops, shutdown and linear handles.
   - `struct Request { conn: i64, method: str, path: str, query: str, headers: Map<str, str>, body: str, body_bytes: [u8] }` with `req.header(name: str) -> str` (case-insensitive), `req.respond(status, headers, body)`, `req.respond_text(status, text)`, `req.respond_json(status, json_body)`.
   - `struct Response { status: i64, headers: Map<str, str>, body: str }`.
   - `struct SseEvent { event: str, data: str, id: str }` and `struct StreamResponse { handle: i64, status: i64, headers: Map<str, str>, pending: [u8], eof: bool }` with `stream.header(name: str) -> str`, `stream.read_chunk(max_bytes: i64, timeout_ms: i64) -> Result<[u8], str>`, `stream.next_sse(timeout_ms: i64) -> Result<Option<SseEvent>, str>` (incremental lossless-UTF-8 WHATWG SSE parser supporting `\r\n`/`\n`, `:comment`, multi-line `data:`, `event:`, `id:`, keep-alive blank blocks, and clean timeout resumption), and `stream.close()`.
-  - `http.accept(srv) -> Result<Request, str>`, `http.accept_timeout(srv, timeout_ms) -> Result<Option<Request>, str>`, `http.request(method, url, headers, body, timeout_ms) -> Result<Response, str>`, `http.get(url) -> Result<Response, str>`, `http.post(url, content_type, body) -> Result<Response, str>`, `http.open_stream(method, url, headers, body, timeout_ms) -> Result<StreamResponse, str>`.
+  - `http.accept(srv) -> Result<Request, str>`, `http.accept_timeout(srv, timeout_ms) -> Result<Option<Request>, str>`, `http.upgrade(req, headers) -> Result<i64, str>` (sends `101 Switching Protocols` and transfers the underlying socket plus any buffered bytes to raw TCP), `http_stream_write_bytes(conn, chunk)` and `http_stream_finish(conn)` (non-buffering binary chunked streaming), `http.request(method, url, headers, body, timeout_ms) -> Result<Response, str>`, `http.get(url) -> Result<Response, str>`, `http.post(url, content_type, body) -> Result<Response, str>`, `http.open_stream(method, url, headers, body, timeout_ms) -> Result<StreamResponse, str>`.
 
 Bounded concurrent HTTP server pattern (`scope { spawn ... }` + `Channel<Option<http.Request>>` + `http.serve`):
 
@@ -385,10 +385,10 @@ fn serve_all(srv: i64) -> Result<i64, str> needs { net, io, async } {
 }
 ```
 - `import std/json as json` (pure, Wasm-safe): `valid`, `escape`, `parse_str`, `get_str`, `get_i64`, `get_bool`, `get_raw`, `array_items`, `encode(val)`, `decode<T>(s)`.
-- `import std/crypto as crypto` (pure, Wasm-safe): `sha256_bytes`, `sha256_hex`, `hmac_sha256`, `hmac_sha256_hex`, `const_time_eq`, `ed25519_public_key`, `ed25519_sign`, `ed25519_verify`, `hex_encode`, `hex_decode`, `base64_encode`, `base64_decode`, `base64url_encode`, `base64url_decode`, `url_encode`, `url_decode`.
+- `import std/crypto as crypto` (pure, Wasm-safe): `sha256_bytes`, `sha256_hex`, `sha512_bytes`, `sha512_hex`, `hmac_sha256`, `hmac_sha256_hex`, `argon2id_hash`, `argon2id_hash_ex`, `argon2id_verify`, `const_time_eq`, `ed25519_public_key`, `ed25519_sign`, `ed25519_verify`, `hex_encode`, `hex_decode`, `base64_encode`, `base64_decode`, `base64url_encode`, `base64url_decode`, `url_encode`, `url_decode`.
 - `import std/env as env` (`needs { env }`): `env.get(key) -> Option<str>`.
 - `import std/time as time` (`needs { clock }`): `time.now_ms()`, `time.clock_us()`, `time.sleep_ms(ms)`.
-- `import std/proc as proc` (`needs { exec }`): `struct Output { code: i64, stdout: str, stderr: str }`, `proc.run(...) -> Result<Output, str>`, `proc.spawn(...) -> Result<i64, str>`, `proc.kill(handle) -> bool`, `proc.wait(handle, timeout_ms, max_bytes) -> Result<Output, str>`.
+- `import std/proc as proc` (`needs { exec }`): `struct Output { code: i64, stdout: str, stderr: str }`, `proc.run(...) -> Result<Output, str>`, `proc.exec_run_ctx(ctx, ...) -> Result<Output, str>` (terminates and reaps the child on context cancellation or deadline), `proc.spawn(...) -> Result<i64, str>`, `proc.exec_kill(handle) -> Result<bool, str>`, `proc.kill(handle) -> bool`, `proc.wait(handle, timeout_ms, max_bytes) -> Result<Output, str>`.
 
 ### Web and timestamp modules
 

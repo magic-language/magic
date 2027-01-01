@@ -26,9 +26,12 @@ fn is_direct_suspending_builtin(name: &str) -> bool {
             | "http_respond"
             | "http_respond_bytes"
             | "http_respond_full"
+            | "http_req_upgrade"
             | "http_stream_start"
             | "http_stream_write"
+            | "http_stream_write_bytes"
             | "http_stream_end"
+            | "http_stream_finish"
             | "http_get"
             | "http_post"
             | "http_request"
@@ -42,6 +45,7 @@ fn is_direct_suspending_builtin(name: &str) -> bool {
             | "sleep_ms"
             | "exec_run"
             | "exec_run_ex"
+            | "exec_run_ctx"
             | "exec_wait"
     )
 }

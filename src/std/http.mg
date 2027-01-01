@@ -30,6 +30,10 @@ impl Request {
     }
 }
 
+fn upgrade(req: Request, headers: Map<str, str>) -> Result<i64, str> needs { net } {
+    return http_req_upgrade(req.conn, headers)
+}
+
 struct Response {
     status: i64
     headers: Map<str, str>

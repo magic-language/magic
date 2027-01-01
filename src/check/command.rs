@@ -13,6 +13,7 @@ pub enum Command {
     AppendText,
     Rename,
     Exists,
+    MtimeMs,
 }
 
 impl Command {
@@ -29,6 +30,7 @@ impl Command {
             "fs_append_text" => Self::AppendText,
             "fs_rename" => Self::Rename,
             "fs_exists" => Self::Exists,
+            "fs_mtime_ms" => Self::MtimeMs,
             _ => return None,
         })
     }
@@ -45,7 +47,7 @@ impl Command {
             Self::Args => Type::List(Box::new(Type::Str)),
             Self::ReadStdin | Self::ReadText => Type::Str,
             Self::StdinReadLine => Type::Option(Box::new(Type::Str)),
-            Self::Eprint | Self::WriteText | Self::WriteTextSync | Self::AppendText => Type::I64,
+            Self::Eprint | Self::WriteText | Self::WriteTextSync | Self::AppendText | Self::MtimeMs => Type::I64,
             Self::Rename | Self::Exists => Type::Bool,
             Self::Exit => return Type::Void,
         };
@@ -57,7 +59,7 @@ impl Command {
             Self::Args | Self::ReadStdin | Self::StdinReadLine => &[],
             Self::Exit => &[("status", Type::U8)],
             Self::Eprint => &[("message", Type::Str)],
-            Self::ReadText | Self::Exists => &[("path", Type::Str)],
+            Self::ReadText | Self::Exists | Self::MtimeMs => &[("path", Type::Str)],
             Self::WriteText | Self::WriteTextSync | Self::AppendText => &[("path", Type::Str), ("text", Type::Str)],
             Self::Rename => &[("from", Type::Str), ("to", Type::Str)],
         };

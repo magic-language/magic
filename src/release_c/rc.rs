@@ -145,7 +145,7 @@ fn collect_heap_slices_expr(
             } else if matches!(
                 name.as_str(),
                 "fs_pread" | "fs_read_bytes" | "str_to_bytes" | "to_le_bytes" | "view_to_owned"
-                    | "sha256_bytes" | "hmac_sha256" | "hex_decode"
+                    | "sha256_bytes" | "sha512_bytes" | "argon2id_hash" | "argon2id_hash_ex" | "hmac_sha256" | "hex_decode"
                     | "base64_decode" | "base64url_decode" | "rand_bytes"
                     | "ed25519_public_key" | "ed25519_sign" | "tcp_read_bytes" | "tcp_read_ctx" | "http_req_body_bytes" | "http_client_read"
                     | "http_request_ctx_bytes"
