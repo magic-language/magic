@@ -1,4 +1,7 @@
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
+use std::sync::Arc;
 
 use crate::ast::*;
 
@@ -468,19 +471,90 @@ fn merge_unify_type(existing: &Type, incoming: &Type) -> Type {
     }
 }
 
-#[derive(Clone)]
+#[derive(Default)]
+pub struct ConcreteFuncMap {
+    inner: HashMap<String, Arc<FuncDef>>,
+}
+
+impl ConcreteFuncMap {
+    pub fn new() -> Self {
+        Self {
+            inner: HashMap::new(),
+        }
+    }
+
+    pub fn insert(&mut self, name: String, f: FuncDef) -> Option<Arc<FuncDef>> {
+        self.inner.insert(name, Arc::new(f))
+    }
+
+    pub fn contains_key<Q>(&self, k: &Q) -> bool
+    where
+        String: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.inner.contains_key(k)
+    }
+
+    pub fn get<Q>(&self, k: &Q) -> Option<&FuncDef>
+    where
+        String: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.inner.get(k).map(Arc::as_ref)
+    }
+
+    pub fn get_arc<Q>(&self, k: &Q) -> Option<Arc<FuncDef>>
+    where
+        String: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.inner.get(k).cloned()
+    }
+
+    pub fn get_mut_arc(&mut self, k: &str) -> Option<&mut Arc<FuncDef>> {
+        self.inner.get_mut(k)
+    }
+
+    pub fn remove(&mut self, k: &str) -> Option<Arc<FuncDef>> {
+        self.inner.remove(k)
+    }
+}
+
+pub struct ConcreteImplDef {
+    pub trait_name: Option<String>,
+    pub struct_name: String,
+    pub methods: Vec<Arc<FuncDef>>,
+    pub module: Option<String>,
+    pub line: usize,
+}
+
+pub struct MonoCheckpoint {
+    pub concrete_struct_order_len: usize,
+    pub concrete_func_order_len: usize,
+    pub concrete_impls_len: usize,
+    pub pending_funcs_len: usize,
+    pub pending_methods_len: usize,
+    pub resolving_structs_len: usize,
+    pub next_expr_id: usize,
+    method_undo_len: usize,
+}
+
 pub struct MonoState {
-    pub generic_structs: HashMap<String, StructDef>,
-    pub generic_impls: HashMap<String, Vec<ImplDef>>,
-    pub generic_funcs: HashMap<String, FuncDef>,
-    pub concrete_structs: HashMap<String, StructDef>,
+    pub generic_structs: HashMap<String, Arc<StructDef>>,
+    pub generic_impls: HashMap<String, Arc<Vec<ImplDef>>>,
+    pub generic_impl_methods: HashMap<(String, String), Arc<FuncDef>>,
+    pub generic_funcs: HashMap<String, Arc<FuncDef>>,
+    pub concrete_structs: HashMap<String, Arc<StructDef>>,
     pub concrete_struct_order: Vec<String>,
-    pub concrete_enums: HashMap<String, EnumDef>,
-    pub concrete_funcs: HashMap<String, FuncDef>,
+    pub concrete_enums: HashMap<String, Arc<EnumDef>>,
+    pub concrete_enum_order: Vec<String>,
+    pub concrete_funcs: ConcreteFuncMap,
     pub concrete_func_order: Vec<String>,
-    pub concrete_methods: HashMap<(String, String), (FuncDef, String)>,
-    pub concrete_impls: Vec<ImplDef>,
+    pub concrete_methods: HashMap<(String, String), (Arc<FuncDef>, String)>,
+    pub concrete_impls: Vec<ConcreteImplDef>,
     resolving_structs: Vec<String>,
+    method_undo: Vec<((String, String), Option<(Arc<FuncDef>, String)>)>,
+    checkpoint_depth: usize,
     pub reverse_struct: HashMap<String, (String, Vec<Type>)>,
     pub func_instantiations: HashMap<String, (String, Vec<Type>)>,
     pub pending_funcs: VecDeque<String>,
@@ -498,29 +572,60 @@ impl MonoState {
         for s in &prog.structs {
             if s.type_params.is_empty() {
                 concrete_struct_order.push(s.name.clone());
-                concrete_structs.insert(s.name.clone(), s.clone());
+                concrete_structs.insert(s.name.clone(), Arc::new(s.clone()));
             } else {
-                generic_structs.insert(s.name.clone(), s.clone());
+                generic_structs.insert(s.name.clone(), Arc::new(s.clone()));
             }
         }
-        let concrete_enums: HashMap<String, EnumDef> =
-            prog.enums.iter().map(|e| (e.name.clone(), e.clone())).collect();
-        let mut generic_impls: HashMap<String, Vec<ImplDef>> = HashMap::new();
+        let mut concrete_enums = HashMap::new();
+        let mut concrete_enum_order = Vec::new();
+        for e in &prog.enums {
+            if !concrete_enums.contains_key(&e.name) {
+                concrete_enum_order.push(e.name.clone());
+            }
+            concrete_enums.insert(e.name.clone(), Arc::new(e.clone()));
+        }
+        let mut generic_impls_raw: HashMap<String, Vec<ImplDef>> = HashMap::new();
+        let mut generic_impl_methods: HashMap<(String, String), Arc<FuncDef>> = HashMap::new();
         let mut concrete_impls = Vec::new();
         let mut concrete_methods = HashMap::new();
         for imp in &prog.impls {
             if imp.type_params.is_empty() && !generic_structs.contains_key(&imp.struct_name) {
+                let mut methods = Vec::with_capacity(imp.methods.len());
                 for m in &imp.methods {
                     let mangled = format!("{}__{}", imp.struct_name, m.name);
-                    concrete_methods.insert((imp.struct_name.clone(), m.name.clone()), (m.clone(), mangled));
+                    let arc = Arc::new(m.clone());
+                    concrete_methods.insert(
+                        (imp.struct_name.clone(), m.name.clone()),
+                        (Arc::clone(&arc), mangled),
+                    );
+                    methods.push(arc);
                 }
-                concrete_impls.push(imp.clone());
+                concrete_impls.push(ConcreteImplDef {
+                    trait_name: imp.trait_name.clone(),
+                    struct_name: imp.struct_name.clone(),
+                    methods,
+                    module: imp.module.clone(),
+                    line: imp.line,
+                });
             } else {
-                generic_impls.entry(imp.struct_name.clone()).or_default().push(imp.clone());
+                for m in &imp.methods {
+                    generic_impl_methods
+                        .entry((imp.struct_name.clone(), m.name.clone()))
+                        .or_insert_with(|| Arc::new(m.clone()));
+                }
+                generic_impls_raw
+                    .entry(imp.struct_name.clone())
+                    .or_default()
+                    .push(imp.clone());
             }
         }
+        let generic_impls: HashMap<String, Arc<Vec<ImplDef>>> = generic_impls_raw
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(v)))
+            .collect();
         let mut generic_funcs = HashMap::new();
-        let mut concrete_funcs = HashMap::new();
+        let mut concrete_funcs = ConcreteFuncMap::new();
         let mut concrete_func_order = Vec::new();
         for f in &prog.funcs {
             if f.type_params.is_empty() {
@@ -529,21 +634,27 @@ impl MonoState {
                     concrete_funcs.insert(f.name.clone(), f.clone());
                 }
             } else {
-                generic_funcs.entry(f.name.clone()).or_insert_with(|| f.clone());
+                generic_funcs
+                    .entry(f.name.clone())
+                    .or_insert_with(|| Arc::new(f.clone()));
             }
         }
         Self {
             generic_structs,
             generic_impls,
+            generic_impl_methods,
             generic_funcs,
             concrete_structs,
             concrete_struct_order,
             concrete_enums,
+            concrete_enum_order,
             concrete_funcs,
             concrete_func_order,
             concrete_methods,
             concrete_impls,
             resolving_structs: Vec::new(),
+            method_undo: Vec::new(),
+            checkpoint_depth: 0,
             reverse_struct: HashMap::new(),
             func_instantiations: HashMap::new(),
             pending_funcs: VecDeque::new(),
@@ -552,6 +663,50 @@ impl MonoState {
             checked_methods: HashSet::new(),
             next_expr_id: expr_count,
         }
+    }
+
+    pub fn checkpoint(&mut self) -> MonoCheckpoint {
+        self.checkpoint_depth += 1;
+        MonoCheckpoint {
+            concrete_struct_order_len: self.concrete_struct_order.len(),
+            concrete_func_order_len: self.concrete_func_order.len(),
+            concrete_impls_len: self.concrete_impls.len(),
+            pending_funcs_len: self.pending_funcs.len(),
+            pending_methods_len: self.pending_methods.len(),
+            resolving_structs_len: self.resolving_structs.len(),
+            next_expr_id: self.next_expr_id,
+            method_undo_len: self.method_undo.len(),
+        }
+    }
+
+    pub fn rollback(&mut self, cp: MonoCheckpoint) {
+        while self.concrete_struct_order.len() > cp.concrete_struct_order_len {
+            if let Some(sname) = self.concrete_struct_order.pop() {
+                self.concrete_structs.remove(&sname);
+                self.reverse_struct.remove(&sname);
+            }
+        }
+        while self.concrete_func_order.len() > cp.concrete_func_order_len {
+            if let Some(fname) = self.concrete_func_order.pop() {
+                self.concrete_funcs.remove(&fname);
+                self.func_instantiations.remove(&fname);
+            }
+        }
+        while self.method_undo.len() > cp.method_undo_len {
+            if let Some((key, prev)) = self.method_undo.pop() {
+                if let Some(v) = prev {
+                    self.concrete_methods.insert(key, v);
+                } else {
+                    self.concrete_methods.remove(&key);
+                }
+            }
+        }
+        self.pending_methods.truncate(cp.pending_methods_len);
+        self.pending_funcs.truncate(cp.pending_funcs_len);
+        self.concrete_impls.truncate(cp.concrete_impls_len);
+        self.resolving_structs.truncate(cp.resolving_structs_len);
+        self.next_expr_id = cp.next_expr_id;
+        self.checkpoint_depth -= 1;
     }
 
     pub fn unify_type(
@@ -734,10 +889,11 @@ impl MonoState {
             line: template.line,
         };
         self.concrete_struct_order.push(mangled.clone());
-        self.concrete_structs.insert(mangled.clone(), concrete_sd);
+        self.concrete_structs
+            .insert(mangled.clone(), Arc::new(concrete_sd));
 
         if let Some(impl_list) = self.generic_impls.get(name).cloned() {
-            for imp in impl_list {
+            for imp in impl_list.iter() {
                 let mut imap = HashMap::new();
                 for (p, a) in imp.type_params.iter().zip(args) {
                     imap.insert(p.clone(), a.clone());
@@ -754,15 +910,22 @@ impl MonoState {
                         expr_types.resize(self.next_expr_id, Type::Unknown);
                     }
                     let mangled_fn = format!("{mangled}__{}", cm.name);
-                    self.concrete_methods
-                        .insert((mangled.clone(), cm.name.clone()), (cm.clone(), mangled_fn));
-                    self.pending_methods.push_back((mangled.clone(), cm.name.clone()));
-                    new_methods.push(cm);
+                    let cm_name = cm.name.clone();
+                    let cm_arc = Arc::new(cm);
+                    let mkey = (mangled.clone(), cm_name.clone());
+                    let prev_method = self.concrete_methods.insert(
+                        mkey.clone(),
+                        (Arc::clone(&cm_arc), mangled_fn),
+                    );
+                    if self.checkpoint_depth > 0 {
+                        self.method_undo.push((mkey, prev_method));
+                    }
+                    self.pending_methods.push_back((mangled.clone(), cm_name));
+                    new_methods.push(cm_arc);
                 }
-                self.concrete_impls.push(ImplDef {
+                self.concrete_impls.push(ConcreteImplDef {
                     trait_name: imp.trait_name.clone(),
                     struct_name: mangled.clone(),
-                    type_params: Vec::new(),
                     methods: new_methods,
                     module: imp.module.clone(),
                     line: imp.line,
@@ -821,60 +984,148 @@ impl MonoState {
     pub fn resolve_existing_concrete_sigs(&mut self, expr_types: &mut Vec<Type>) {
         let s_names: Vec<String> = self.concrete_struct_order.clone();
         for name in s_names {
-            if let Some(mut sd) = self.concrete_structs.get(&name).cloned() {
-                for f in &mut sd.fields {
-                    if let Ok(t) = self.resolve_type(&f.ty, expr_types) {
-                        f.ty = t;
+            let field_tys: Vec<Type> = match self.concrete_structs.get(&name) {
+                Some(sd) => sd.fields.iter().map(|f| f.ty.clone()).collect(),
+                None => continue,
+            };
+            let mut updates: Vec<Option<Type>> = Vec::with_capacity(field_tys.len());
+            let mut changed = false;
+            for ty in &field_tys {
+                match self.resolve_type(ty, expr_types) {
+                    Ok(t) if t != *ty => {
+                        changed = true;
+                        updates.push(Some(t));
                     }
+                    _ => updates.push(None),
                 }
-                self.concrete_structs.insert(name, sd);
             }
-        }
-        let e_names: Vec<String> = self.concrete_enums.keys().cloned().collect();
-        for name in e_names {
-            if let Some(mut ed) = self.concrete_enums.get(&name).cloned() {
-                for v in &mut ed.variants {
-                    for ft in &mut v.fields {
-                        if let Ok(t) = self.resolve_type(ft, expr_types) {
-                            *ft = t;
+            if changed {
+                if let Some(arc) = self.concrete_structs.get_mut(&name) {
+                    let sd = Arc::make_mut(arc);
+                    for (f, upd) in sd.fields.iter_mut().zip(updates) {
+                        if let Some(t) = upd {
+                            f.ty = t;
                         }
                     }
                 }
-                self.concrete_enums.insert(name, ed);
+            }
+        }
+        let e_names: Vec<String> = self.concrete_enum_order.clone();
+        for name in e_names {
+            let variant_tys: Vec<Vec<Type>> = match self.concrete_enums.get(&name) {
+                Some(ed) => ed.variants.iter().map(|v| v.fields.clone()).collect(),
+                None => continue,
+            };
+            let mut updates: Vec<Vec<Option<Type>>> = Vec::with_capacity(variant_tys.len());
+            let mut changed = false;
+            for vfields in &variant_tys {
+                let mut vu = Vec::with_capacity(vfields.len());
+                for ft in vfields {
+                    match self.resolve_type(ft, expr_types) {
+                        Ok(t) if t != *ft => {
+                            changed = true;
+                            vu.push(Some(t));
+                        }
+                        _ => vu.push(None),
+                    }
+                }
+                updates.push(vu);
+            }
+            if changed {
+                if let Some(arc) = self.concrete_enums.get_mut(&name) {
+                    let ed = Arc::make_mut(arc);
+                    for (v, vu) in ed.variants.iter_mut().zip(updates) {
+                        for (ft, upd) in v.fields.iter_mut().zip(vu) {
+                            if let Some(t) = upd {
+                                *ft = t;
+                            }
+                        }
+                    }
+                }
             }
         }
         let f_names: Vec<String> = self.concrete_func_order.clone();
         for name in f_names {
-            if let Some(mut fd) = self.concrete_funcs.get(&name).cloned() {
-                for p in &mut fd.params {
-                    if let Ok(t) = self.resolve_type(&p.ty, expr_types) {
-                        p.ty = t;
+            let (param_tys, ret_ty): (Vec<Type>, Type) = match self.concrete_funcs.get(&name) {
+                Some(fd) => (fd.params.iter().map(|p| p.ty.clone()).collect(), fd.ret.clone()),
+                None => continue,
+            };
+            let mut p_updates: Vec<Option<Type>> = Vec::with_capacity(param_tys.len());
+            let mut changed = false;
+            for ty in &param_tys {
+                match self.resolve_type(ty, expr_types) {
+                    Ok(t) if t != *ty => {
+                        changed = true;
+                        p_updates.push(Some(t));
+                    }
+                    _ => p_updates.push(None),
+                }
+            }
+            let r_update = match self.resolve_type(&ret_ty, expr_types) {
+                Ok(t) if t != ret_ty => {
+                    changed = true;
+                    Some(t)
+                }
+                _ => None,
+            };
+            if changed {
+                if let Some(arc) = self.concrete_funcs.get_mut_arc(&name) {
+                    let fd = Arc::make_mut(arc);
+                    for (p, upd) in fd.params.iter_mut().zip(p_updates) {
+                        if let Some(t) = upd {
+                            p.ty = t;
+                        }
+                    }
+                    if let Some(t) = r_update {
+                        fd.ret = t;
                     }
                 }
-                if let Ok(t) = self.resolve_type(&fd.ret, expr_types) {
-                    fd.ret = t;
-                }
-                self.concrete_funcs.insert(name, fd);
             }
         }
         let impls = std::mem::take(&mut self.concrete_impls);
         let mut updated_impls = Vec::with_capacity(impls.len());
         for mut imp in impls {
-            for m in &mut imp.methods {
-                for p in &mut m.params {
-                    if let Ok(t) = self.resolve_type(&p.ty, expr_types) {
-                        p.ty = t;
+            for m_arc in &mut imp.methods {
+                let param_tys: Vec<Type> = m_arc.params.iter().map(|p| p.ty.clone()).collect();
+                let ret_ty = m_arc.ret.clone();
+                let mut p_updates: Vec<Option<Type>> = Vec::with_capacity(param_tys.len());
+                let mut changed = false;
+                for ty in &param_tys {
+                    match self.resolve_type(ty, expr_types) {
+                        Ok(t) if t != *ty => {
+                            changed = true;
+                            p_updates.push(Some(t));
+                        }
+                        _ => p_updates.push(None),
                     }
                 }
-                if let Ok(t) = self.resolve_type(&m.ret, expr_types) {
-                    m.ret = t;
+                let r_update = match self.resolve_type(&ret_ty, expr_types) {
+                    Ok(t) if t != ret_ty => {
+                        changed = true;
+                        Some(t)
+                    }
+                    _ => None,
+                };
+                if changed {
+                    let key = (imp.struct_name.clone(), m_arc.name.clone());
+                    self.concrete_methods.remove(&key);
+                    let m = Arc::make_mut(m_arc);
+                    for (p, upd) in m.params.iter_mut().zip(p_updates) {
+                        if let Some(t) = upd {
+                            p.ty = t;
+                        }
+                    }
+                    if let Some(t) = r_update {
+                        m.ret = t;
+                    }
+                    let mangled = format!("{}__{}", imp.struct_name, m_arc.name);
+                    self.concrete_methods
+                        .insert(key, (Arc::clone(m_arc), mangled));
                 }
-                let mangled = format!("{}__{}", imp.struct_name, m.name);
-                self.concrete_methods
-                    .insert((imp.struct_name.clone(), m.name.clone()), (m.clone(), mangled));
             }
             updated_impls.push(imp);
         }
+        updated_impls.extend(self.concrete_impls.drain(..));
         self.concrete_impls = updated_impls;
     }
 
@@ -908,7 +1159,7 @@ impl MonoState {
         let enums: Vec<EnumDef> = orig
             .enums
             .iter()
-            .filter_map(|e| self.concrete_enums.get(&e.name).cloned())
+            .filter_map(|e| self.concrete_enums.get(&e.name).map(|ed| (**ed).clone()))
             .collect();
         let impls: Vec<ImplDef> = self
             .concrete_impls

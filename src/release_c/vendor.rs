@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use super::{BuildHasher, map_clang_spawn_err, toolchain_fingerprint};
+use super::{BuildHasher, is_nonempty_regular_file, map_clang_spawn_err, toolchain_fingerprint};
 
 pub(super) struct VendorUnit {
     pub name: &'static str,
@@ -162,7 +162,7 @@ pub(super) fn build(
 
         if let Some(dir) = cache {
             let cached_obj = dir.join(format!("vendor-{}-{key}.o", unit.name));
-            if cached_obj.metadata().map(|m| m.is_file() && m.len() > 0).unwrap_or(false) {
+            if is_nonempty_regular_file(&cached_obj) {
                 objects.push(cached_obj);
                 continue;
             }
@@ -216,6 +216,7 @@ pub(super) fn build(
                     } else {
                         task.final_obj.clone()
                     };
+                    let _ = fs::remove_file(&compile_out);
                     let mut cmd = Command::new("clang");
                     for f in compile_flags {
                         cmd.arg(f);
@@ -253,9 +254,20 @@ pub(super) fn build(
                         }
                         break;
                     }
+                    if !is_nonempty_regular_file(&compile_out) {
+                        let _ = fs::remove_file(&compile_out);
+                        let mut slot = first_err.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(format!(
+                                "clang produced an empty or missing object file compiling vendor {}",
+                                task.unit.name
+                            ));
+                        }
+                        break;
+                    }
                     if let Some(ref cached_obj) = task.cached_target {
                         if fs::rename(&compile_out, cached_obj).is_err() {
-                            if !cached_obj.is_file() {
+                            if !is_nonempty_regular_file(cached_obj) {
                                 let _ = fs::remove_file(&compile_out);
                                 let mut slot = first_err.lock().unwrap();
                                 if slot.is_none() {

@@ -61,7 +61,7 @@ pub(super) fn require_helper(info: &mut CheckInfo, name: &str) -> String {
     require(info, name)
 }
 
-pub(super) fn function(info: &mut CheckInfo, name: &str) -> Option<FuncDef> {
+pub(super) fn function(info: &mut CheckInfo, name: &str) -> Option<Arc<FuncDef>> {
     let helper = match name {
         "str_contains" => "contains",
         "str_to_int" => "to_int",
@@ -69,14 +69,14 @@ pub(super) fn function(info: &mut CheckInfo, name: &str) -> Option<FuncDef> {
         _ => return None,
     };
     let target = require(info, helper);
-    info.mono.concrete_funcs.get(&target).cloned()
+    info.mono.concrete_funcs.get_arc(&target)
 }
 
 pub(super) fn text_method(
     expr: &Expr,
     method: &str,
     args: &[CallArg],
-    env: &mut HashMap<String, VarState>,
+    env: &mut VarEnv,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
     info: &mut CheckInfo,
@@ -139,7 +139,7 @@ pub(super) fn sort(
     elem: &Type,
     method: &str,
     args: &[CallArg],
-    env: &HashMap<String, VarState>,
+    env: &VarEnv,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
     info: &mut CheckInfo,
@@ -219,7 +219,7 @@ pub(super) fn list_contains(
     expr: &Expr,
     elem: &Type,
     args: &[CallArg],
-    env: &mut HashMap<String, VarState>,
+    env: &mut VarEnv,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
     info: &mut CheckInfo,

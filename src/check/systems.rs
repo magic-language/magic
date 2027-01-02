@@ -1,15 +1,15 @@
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct Systems {
     pub effects: HashMap<String, TraitDef>,
-    implementations: HashMap<(String, String), Vec<FuncDef>>,
-    finalizers: HashMap<String, FuncDef>,
-    operations: HashMap<usize, (String, String)>,
+    implementations: HashMap<(String, String), Arc<[String]>>,
+    finalizers: HashMap<String, (String, Arc<[String]>)>,
+    pub(super) operations: HashMap<usize, (String, String)>,
     pub callbacks: HashMap<usize, Type>,
     pub source_labels: HashMap<String, String>,
-    cleanups: HashMap<usize, (String, Type)>,
+    pub(super) cleanups: HashMap<usize, (String, Type)>,
     pub used: bool,
 }
 
@@ -75,7 +75,14 @@ pub(super) fn prepare(prog: &mut Program, diags: &mut Vec<Diagnostic>) -> System
             }
         }
         let key = (effect.name.clone(), provider.clone());
-        if systems.implementations.insert(key, imp.methods.clone()).is_some() {
+        let mut impl_needs: Vec<String> = imp
+            .methods
+            .iter()
+            .flat_map(|m| m.needs.iter().cloned())
+            .collect();
+        impl_needs.sort();
+        impl_needs.dedup();
+        if systems.implementations.insert(key, impl_needs.into()).is_some() {
             err(diags, "handler_signature", imp.line, &label, format!("provide only one implementation of `{}` for `{provider}`", effect.name));
         }
         for method in &mut imp.methods {
@@ -105,7 +112,7 @@ pub(super) fn prepare(prog: &mut Program, diags: &mut Vec<Diagnostic>) -> System
             f.type_params = definition.type_params.clone();
             f.params[0].ty = Type::Generic(definition.name.clone(), f.type_params.iter().cloned().map(Type::Struct).collect());
         }
-        if systems.finalizers.insert(definition.name.clone(), f.clone()).is_some() {
+        if systems.finalizers.insert(definition.name.clone(), (f.name.clone(), f.needs.clone().into())).is_some() {
             err(diags, "duplicate_drop", f.line, &label, format!("declare only one finalizer for {}", target.display()));
         }
     }
@@ -136,31 +143,31 @@ fn check_needs(needs: &[String], line: usize, action: &str, ctx: &CheckCtx, diag
 pub(super) fn check_scoped(expr: &Expr, ty: &Type, name: &str, ctx: &CheckCtx, diags: &mut Vec<Diagnostic>, info: &mut CheckInfo) {
     let registration = if let Type::Struct(name) = ty {
         let (base, args) = info.mono.reverse_struct.get(name).map_or((name, &[][..]), |(base, args)| (base, args.as_slice()));
-        info.systems.finalizers.get(base).cloned().map(|f| (f, args.to_vec()))
+        info.systems.finalizers.get(base).map(|(fname, needs)| (fname.clone(), Arc::clone(needs), args.to_vec()))
     } else {
         None
     };
-    let Some((finalizer, args)) = registration else {
+    let Some((finalizer_name, finalizer_needs, args)) = registration else {
         err(diags, "missing_drop", expr.line, ctx.func, format!("declare a finalizer for {} before binding `{name}` with `scoped let`", ty.display()));
         return;
     };
     if name == "_" {
         err(diags, "scoped_move", expr.line, ctx.func, "give this scoped owner a name so its finalizer can consume it");
     }
-    check_needs(&finalizer.needs, expr.line, &format!("finalizing `{name}`"), ctx, diags, info);
+    check_needs(&finalizer_needs, expr.line, &format!("finalizing `{name}`"), ctx, diags, info);
     let target = if args.is_empty() {
-        finalizer.name
+        finalizer_name
     } else {
-        match info.mono.instantiate_func(&finalizer.name, &args, &mut info.info.expr_types) {
+        match info.mono.instantiate_func(&finalizer_name, &args, &mut info.info.expr_types) {
             Ok(target) => target,
             Err(message) => return err(diags, "invalid_drop", expr.line, ctx.func, message),
         }
     };
-    info.systems.cleanups.insert(expr.id, (target, ty.clone()));
+    info.insert_system_cleanup(expr.id, (target, ty.clone()));
 }
 
 pub(super) fn check_handle(
-    effect: &str, provider: &Expr, env: &mut HashMap<String, VarState>,
+    effect: &str, provider: &Expr, env: &mut VarEnv,
     ctx: &CheckCtx, diags: &mut Vec<Diagnostic>, info: &mut CheckInfo,
 ) {
     info.systems.used = true;
@@ -177,20 +184,17 @@ pub(super) fn check_handle(
         Type::Enum(name) => name,
         _ => return err(diags, "handler_type", provider.line, ctx.func, format!("choose a provider implementing `{effect}` for {}", ty.display())),
     };
-    let Some(methods) = info.systems.implementations.get(&(effect.to_owned(), provider_name.clone())).cloned() else {
+    let Some(needs) = info.systems.implementations.get(&(effect.to_owned(), provider_name.clone())).cloned() else {
         if info.systems.effects.contains_key(effect) {
             err(diags, "handler_type", provider.line, ctx.func, format!("implement `{effect}` for {} or install a different provider", ty.display()));
         }
         return;
     };
-    let needs: HashSet<_> = methods.iter().flat_map(|m| m.needs.iter().cloned()).collect();
-    let mut needs: Vec<_> = needs.into_iter().collect();
-    needs.sort();
     check_needs(&needs, provider.line, &format!("installing the `{effect}` handler"), ctx, diags, info);
 }
 
 pub(super) fn check_operation(
-    effect: &str, method: &str, args: &[CallArg], expr: &Expr, env: &mut HashMap<String, VarState>,
+    effect: &str, method: &str, args: &[CallArg], expr: &Expr, env: &mut VarEnv,
     ctx: &CheckCtx, diags: &mut Vec<Diagnostic>, info: &mut CheckInfo,
 ) -> (Type, usize) {
     let label = format!("{effect}.{method}");
@@ -203,7 +207,7 @@ pub(super) fn check_operation(
         p.ty = info.resolve_ty(&p.ty, expr.line, ctx.func, diags);
     }
     operation.ret = info.resolve_ty(&operation.ret, expr.line, ctx.func, diags);
-    info.systems.operations.insert(expr.id, (effect.into(), method.into()));
+    info.insert_system_operation(expr.id, (effect.into(), method.into()));
     check_call_args_against_params(&label, &operation, None, args, expr.id, expr.line, env, ctx, diags, info)
 }
 

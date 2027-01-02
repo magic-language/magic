@@ -7503,26 +7503,44 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
-fn sharded_count(eligible_count: usize, release: bool, lib_mode: bool) -> Option<usize> {
-    if !release || lib_mode || eligible_count < 48 {
+fn sharded_count_for(
+    eligible_count: usize,
+    lib_mode: bool,
+    single_tu: bool,
+    lto: bool,
+    override_shards: Option<&str>,
+    avail: usize,
+) -> Option<usize> {
+    if lib_mode || eligible_count < 48 || single_tu || lto {
         return None;
     }
-    if std::env::var("MAGIC_CC_SINGLE_TU").ok().as_deref() == Some("1") {
-        return None;
-    }
-    if std::env::var("MAGIC_CC_LTO").ok().as_deref() == Some("1") {
-        return None;
-    }
-    let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    if let Ok(raw) = std::env::var("MAGIC_CC_SHARDS") {
+    if let Some(raw) = override_shards {
         if let Ok(n) = raw.trim().parse::<usize>() {
             if n >= 2 {
                 return Some(n.min(32));
             }
         }
     }
-    let by_fns = (eligible_count / 24).max(2);
-    Some(by_fns.min(avail).min(12).max(2))
+    Some((eligible_count / 24).min(avail).min(24).max(2))
+}
+
+fn sharded_count(eligible_count: usize, lib_mode: bool) -> Option<usize> {
+    let single_tu = std::env::var("MAGIC_CC_SINGLE_TU").ok().as_deref() == Some("1");
+    let lto = std::env::var("MAGIC_CC_LTO").ok().as_deref() == Some("1");
+    let override_shards = std::env::var("MAGIC_CC_SHARDS").ok();
+    let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    sharded_count_for(
+        eligible_count,
+        lib_mode,
+        single_tu,
+        lto,
+        override_shards.as_deref(),
+        avail,
+    )
+}
+
+fn sharded_worker_count(misses: usize, avail: usize) -> usize {
+    misses.min(avail).min(24).max(1)
 }
 
 fn emit_rt_hdr_and_src(
@@ -8286,7 +8304,7 @@ fn emit_c_source(
         .iter()
         .any(|f| eligible.contains(f.name.as_str()) && stmts_use_sqrt(&f.body));
 
-    let num_shards = sharded_count(eligible.len(), release, lib_mode);
+    let num_shards = sharded_count(eligible.len(), lib_mode);
     let sharded = num_shards.is_some();
 
     let inline_hints = if sharded {
@@ -9057,6 +9075,67 @@ fn cache_allowed(extra_flags: &[String], clang_flags: &[String]) -> bool {
     }
 }
 
+fn sharded_obj_cache_key(
+    toolchain: &str,
+    release: bool,
+    vendor_fp: &str,
+    rt_hdr: &str,
+    magic_hdr: Option<&str>,
+    src: &str,
+    obj_compile_flags: &[String],
+) -> String {
+    let mut h = BuildHasher::new(b"magic-obj-v3\0");
+    h.feed_part(toolchain);
+    h.feed_part(if release { "release" } else { "dev" });
+    h.feed_part(if magic_hdr.is_some() { "magic-hdr" } else { "rt-only" });
+    if !vendor_fp.is_empty() {
+        h.feed_part(vendor_fp);
+    }
+    h.feed_part(rt_hdr);
+    if let Some(mh) = magic_hdr {
+        h.feed_part(mh);
+    }
+    h.feed_part(src);
+    h.feed_args(obj_compile_flags);
+    h.finish()
+}
+
+fn sharded_bin_cache_key(
+    toolchain: &str,
+    release: bool,
+    vendor_fp: &str,
+    vendor_compile_flags: &[String],
+    rt_hdr: &str,
+    rt_c: &str,
+    magic_hdr: &str,
+    helpers_c: &str,
+    shards: &[String],
+    obj_compile_flags: &[String],
+    link_step_flags: &[String],
+) -> String {
+    let mut h = BuildHasher::new(b"magic-sharded-bin-v3\0");
+    h.feed_part(toolchain);
+    h.feed_part(if release { "release" } else { "dev" });
+    if !vendor_fp.is_empty() {
+        h.feed_part(vendor_fp);
+        h.feed_part("vendor-flags");
+        h.feed_args(vendor_compile_flags);
+    }
+    h.feed_part(rt_hdr);
+    h.feed_part(rt_c);
+    h.feed_part(magic_hdr);
+    h.feed_part(helpers_c);
+    h.feed_part(&shards.len().to_string());
+    for s in shards {
+        h.feed_part(s);
+    }
+    h.feed_part("obj-flags");
+    h.feed_args(obj_compile_flags);
+    h.feed_part("link-flags");
+    h.feed_args(link_step_flags);
+    h.finish()
+}
+
 fn build_cache_key(c_src: &str, vendor_fp: &str, args: &[String]) -> String {
     let mut h = BuildHasher::new(b"magic-build-v2\0");
     h.feed_part(toolchain_fingerprint());
@@ -9118,8 +9197,20 @@ fn is_link_relevant_extra_flag(flag: &str) -> bool {
     is_linker_only_flag(flag)
         || flag.starts_with("-fsanitize=")
         || flag.starts_with("-fno-sanitize=")
+        || flag.starts_with("-fprofile-")
+        || flag.starts_with("-fcoverage-")
+        || flag == "-fcs-profile-generate"
+        || flag.starts_with("-fcs-profile-generate=")
+        || flag == "--coverage"
+        || flag == "-pg"
         || flag.starts_with("-g")
         || flag == "-pthread"
+}
+
+fn is_nonempty_regular_file(path: &std::path::Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file() && m.len() > 0)
+        .unwrap_or(false)
 }
 
 fn map_clang_spawn_err(e: std::io::Error) -> String {
@@ -9131,13 +9222,16 @@ fn map_clang_spawn_err(e: std::io::Error) -> String {
 }
 
 fn try_restore_cached_binary(cached_bin: &PathBuf, target_path: &PathBuf, pid: u32, seq: u64, key: &str) -> bool {
-    if !cached_bin.is_file() {
+    if !is_nonempty_regular_file(cached_bin) {
         return false;
     }
     let mut tmp_name = target_path.as_os_str().to_os_string();
     tmp_name.push(format!(".tmp.{pid}.{seq}.{key}"));
     let tmp_copy = PathBuf::from(tmp_name);
-    if fs::copy(cached_bin, &tmp_copy).is_ok() && fs::rename(&tmp_copy, target_path).is_ok() {
+    if fs::copy(cached_bin, &tmp_copy).is_ok()
+        && is_nonempty_regular_file(&tmp_copy)
+        && fs::rename(&tmp_copy, target_path).is_ok()
+    {
         return true;
     }
     let _ = fs::remove_file(&tmp_copy);
@@ -9151,9 +9245,12 @@ fn link_temp_path(target_path: &PathBuf, pid: u32, seq: u64, key: &str) -> PathB
 }
 
 fn save_cached_binary(dir: &PathBuf, cached_bin: &PathBuf, linked_bin: &PathBuf, pid: u32, seq: u64, key: &str) {
+    if !is_nonempty_regular_file(linked_bin) {
+        return;
+    }
     if fs::create_dir_all(dir).is_ok() {
         let tmp_cache = dir.join(format!("tmp_{pid}_{seq}_{key}.bin"));
-        if fs::copy(linked_bin, &tmp_cache).is_ok() {
+        if fs::copy(linked_bin, &tmp_cache).is_ok() && is_nonempty_regular_file(&tmp_cache) {
             if fs::rename(&tmp_cache, cached_bin).is_err() {
                 let _ = fs::remove_file(&tmp_cache);
             }
@@ -9164,6 +9261,10 @@ fn save_cached_binary(dir: &PathBuf, cached_bin: &PathBuf, linked_bin: &PathBuf,
 }
 
 fn place_linked_binary(target_path: &PathBuf, linked_bin: &PathBuf, pid: u32, seq: u64) -> Result<(), String> {
+    if !is_nonempty_regular_file(linked_bin) {
+        let _ = fs::remove_file(linked_bin);
+        return Err("clang produced an empty or missing output file".to_string());
+    }
     match fs::rename(linked_bin, target_path) {
         Ok(()) => Ok(()),
         Err(rename_err) => {
@@ -9185,6 +9286,14 @@ fn place_linked_binary(target_path: &PathBuf, linked_bin: &PathBuf, pid: u32, se
                 let _ = fs::remove_file(linked_bin);
                 return Err(format!(
                     "failed to stage built binary into {}: {e} (rename failed: {rename_err})",
+                    parent.display()
+                ));
+            }
+            if !is_nonempty_regular_file(&installed) {
+                let _ = fs::remove_file(&installed);
+                let _ = fs::remove_file(linked_bin);
+                return Err(format!(
+                    "staged built binary in {} was empty or invalid (rename failed: {rename_err})",
                     parent.display()
                 ));
             }
@@ -9448,6 +9557,11 @@ fn compile_c_units(
                         let stderr = String::from_utf8_lossy(&output.stderr);
                         return Err(format!("clang exited with status {}: {stderr}", output.status));
                     }
+                    if !is_nonempty_regular_file(&prog_obj) {
+                        let _ = fs::remove_file(&prog_obj);
+                        crash(&tmp_obj, &linked_bin);
+                        return Err("clang produced an empty or missing object file".to_string());
+                    }
                     let mut merge = Command::new("clang");
                     merge.arg("-r").arg("-nostdlib").arg(&prog_obj);
                     for obj in &vb.objects {
@@ -9462,6 +9576,10 @@ fn compile_c_units(
                         crash(&tmp_obj, &linked_bin);
                         let stderr = String::from_utf8_lossy(&merge_out.stderr);
                         return Err(format!("clang relocatable merge exited with status {}: {stderr}", merge_out.status));
+                    }
+                    if !is_nonempty_regular_file(&linked_bin) {
+                        crash(&tmp_obj, &linked_bin);
+                        return Err("clang relocatable merge produced an empty or missing object file".to_string());
                     }
                 } else {
                     let mut cmd = Command::new("clang");
@@ -9479,6 +9597,10 @@ fn compile_c_units(
                         crash(&tmp_obj, &linked_bin);
                         let stderr = String::from_utf8_lossy(&output.stderr);
                         return Err(format!("clang exited with status {}: {stderr}", output.status));
+                    }
+                    if !is_nonempty_regular_file(&linked_bin) {
+                        crash(&tmp_obj, &linked_bin);
+                        return Err("clang produced an empty or missing object file".to_string());
                     }
                 }
             } else {
@@ -9513,6 +9635,10 @@ fn compile_c_units(
                     crash(&tmp_obj, &linked_bin);
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     return Err(format!("clang exited with status {}: {stderr}", output.status));
+                }
+                if !is_nonempty_regular_file(&linked_bin) {
+                    crash(&tmp_obj, &linked_bin);
+                    return Err("clang produced an empty or missing executable".to_string());
                 }
             }
             if let Some((ref dir, ref cached_bin, ref key)) = cache_entry {
@@ -9568,21 +9694,19 @@ fn compile_c_units(
                 && link.libs.is_empty()
             {
                 cache_dir.as_ref().map(|dir| {
-                    let mut h = BuildHasher::new(b"magic-sharded-bin-v2\0");
-                    h.feed_part(toolchain_fingerprint());
-                    if !vendor_fp.is_empty() {
-                        h.feed_part(&vendor_fp);
-                    }
-                    h.feed_part(rt_hdr);
-                    h.feed_part(rt_c);
-                    h.feed_part(magic_hdr);
-                    h.feed_part(helpers_c);
-                    for s in shards {
-                        h.feed_part(s);
-                    }
-                    h.feed_args(&obj_compile_flags);
-                    h.feed_args(&link_step_flags);
-                    let key = h.finish();
+                    let key = sharded_bin_cache_key(
+                        toolchain_fingerprint(),
+                        release,
+                        &vendor_fp,
+                        &vendor_compile_flags,
+                        rt_hdr,
+                        rt_c,
+                        magic_hdr,
+                        helpers_c,
+                        shards,
+                        &obj_compile_flags,
+                        &link_step_flags,
+                    );
                     (dir.clone(), dir.join(format!("{key}.bin")), key)
                 })
             } else {
@@ -9654,21 +9778,18 @@ fn compile_c_units(
             }
 
             for (name, src, uses_magic_hdr) in unit_inputs {
-                let mut h = BuildHasher::new(b"magic-obj-v2\0");
-                h.feed_part(toolchain_fingerprint());
-                if !vendor_fp.is_empty() {
-                    h.feed_part(&vendor_fp);
-                }
-                h.feed_part(rt_hdr);
-                if uses_magic_hdr {
-                    h.feed_part(magic_hdr);
-                }
-                h.feed_part(src);
-                h.feed_args(&obj_compile_flags);
-                let key = h.finish();
+                let key = sharded_obj_cache_key(
+                    toolchain_fingerprint(),
+                    release,
+                    &vendor_fp,
+                    rt_hdr,
+                    if uses_magic_hdr { Some(magic_hdr.as_str()) } else { None },
+                    src,
+                    &obj_compile_flags,
+                );
                 if let Some(ref odir) = obj_cache_dir {
                     let cached_obj = odir.join(format!("{key}.o"));
-                    if cached_obj.is_file() {
+                    if is_nonempty_regular_file(&cached_obj) {
                         obj_paths.push(cached_obj);
                         continue;
                     }
@@ -9695,7 +9816,7 @@ fn compile_c_units(
 
             if !misses.is_empty() {
                 let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-                let worker_count = misses.len().min(avail.min(12)).max(1);
+                let worker_count = sharded_worker_count(misses.len(), avail);
                 let next_idx = AtomicUsize::new(0);
                 let first_err: Mutex<Option<String>> = Mutex::new(None);
                 let vendor_inc = vendor_build.as_ref().map(|vb| vb.include_dir.clone());
@@ -9764,9 +9885,20 @@ fn compile_c_units(
                                 }
                                 break;
                             }
+                            if !is_nonempty_regular_file(&compile_out) {
+                                let _ = fs::remove_file(&compile_out);
+                                let mut slot = first_err.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(format!(
+                                        "clang produced an empty or missing object file compiling {}",
+                                        task.name
+                                    ));
+                                }
+                                break;
+                            }
                             if let Some(ref cached_obj) = task.cached_target {
                                 if fs::rename(&compile_out, cached_obj).is_err() {
-                                    if !cached_obj.is_file() {
+                                    if !is_nonempty_regular_file(cached_obj) {
                                         let _ = fs::remove_file(&compile_out);
                                         let mut slot = first_err.lock().unwrap();
                                         if slot.is_none() {
@@ -9813,6 +9945,10 @@ fn compile_c_units(
                 let stderr = String::from_utf8_lossy(&link_out.stderr);
                 return Err(format!("clang link exited with status {}: {stderr}", link_out.status));
             }
+            if !is_nonempty_regular_file(&linked_bin) {
+                let _ = fs::remove_file(&linked_bin);
+                return Err("clang link produced an empty or missing executable".to_string());
+            }
             if let Some((ref dir, ref cached_bin, ref key)) = full_cache_entry {
                 save_cached_binary(dir, cached_bin, &linked_bin, pid, seq, key);
             }
@@ -9834,10 +9970,108 @@ fn compile_c_units(
 
 #[cfg(test)]
 mod cache_safety_tests {
-    use super::{cache_allowed, is_cache_safe_flag};
+    use super::{
+        cache_allowed, is_cache_safe_flag, is_link_relevant_extra_flag, sharded_bin_cache_key,
+        sharded_count_for, sharded_obj_cache_key, sharded_worker_count,
+    };
 
     fn flags(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn sharded_count_threshold_override_and_cap() {
+        assert_eq!(sharded_count_for(47, false, false, false, None, 24), None);
+        assert_eq!(sharded_count_for(48, true, false, false, None, 24), None);
+        assert_eq!(sharded_count_for(48, false, true, false, None, 24), None);
+        assert_eq!(sharded_count_for(48, false, false, true, None, 24), None);
+        assert_eq!(sharded_count_for(48, false, false, false, None, 24), Some(2));
+        assert_eq!(sharded_count_for(99, false, false, false, None, 24), Some(4));
+        assert_eq!(sharded_count_for(576, false, false, false, None, 24), Some(24));
+        assert_eq!(sharded_count_for(576, false, false, false, None, 8), Some(8));
+        assert_eq!(sharded_count_for(576, false, false, false, None, 1), Some(2));
+        assert_eq!(sharded_count_for(2048, false, false, false, None, 64), Some(24));
+        assert_eq!(sharded_count_for(48, false, false, false, Some("3"), 24), Some(3));
+        assert_eq!(sharded_count_for(48, false, false, false, Some("99"), 24), Some(32));
+        assert_eq!(sharded_count_for(99, false, false, false, Some("1"), 24), Some(4));
+        assert_eq!(sharded_count_for(99, false, false, false, Some("bad"), 24), Some(4));
+        assert_eq!(sharded_count_for(47, false, false, false, Some("8"), 24), None);
+    }
+
+    #[test]
+    fn sharded_worker_pool_bounds() {
+        assert_eq!(sharded_worker_count(1, 24), 1);
+        assert_eq!(sharded_worker_count(6, 24), 6);
+        assert_eq!(sharded_worker_count(26, 24), 24);
+        assert_eq!(sharded_worker_count(30, 64), 24);
+        assert_eq!(sharded_worker_count(24, 8), 8);
+        assert_eq!(sharded_worker_count(24, 1), 1);
+    }
+
+    #[test]
+    fn sharded_cache_keys_isolate_mode_and_headers() {
+        let dev_flags = flags(&["-std=c11", "-O0"]);
+        let rel_flags = flags(&["-std=c11", "-O3"]);
+        let link_flags = flags(&["-lm"]);
+        let vendor_flags = flags(&["-std=c11", "-O3"]);
+        let shards = vec!["void f(void){}".to_string()];
+
+        let rt_dev_a = sharded_obj_cache_key("tc", false, "", "rt_h", None, "rt_c", &dev_flags);
+        let rt_dev_b = sharded_obj_cache_key("tc", false, "", "rt_h", None, "rt_c", &dev_flags);
+        let rt_rel = sharded_obj_cache_key("tc", true, "", "rt_h", None, "rt_c", &rel_flags);
+        let rt_same_flags_rel =
+            sharded_obj_cache_key("tc", true, "", "rt_h", None, "rt_c", &dev_flags);
+        assert_eq!(rt_dev_a, rt_dev_b);
+        assert_ne!(rt_dev_a, rt_rel);
+        assert_ne!(rt_dev_a, rt_same_flags_rel);
+
+        let shard_h1 =
+            sharded_obj_cache_key("tc", false, "", "rt_h", Some("mh1"), "s_c", &dev_flags);
+        let shard_h2 =
+            sharded_obj_cache_key("tc", false, "", "rt_h", Some("mh2"), "s_c", &dev_flags);
+        assert_ne!(shard_h1, shard_h2);
+
+        let bin_dev = sharded_bin_cache_key(
+            "tc",
+            false,
+            "",
+            &vendor_flags,
+            "rt_h",
+            "rt_c",
+            "mh1",
+            "helpers",
+            &shards,
+            &dev_flags,
+            &link_flags,
+        );
+        let bin_rel = sharded_bin_cache_key(
+            "tc",
+            true,
+            "",
+            &vendor_flags,
+            "rt_h",
+            "rt_c",
+            "mh1",
+            "helpers",
+            &shards,
+            &rel_flags,
+            &link_flags,
+        );
+        let bin_rel_same_flags = sharded_bin_cache_key(
+            "tc",
+            true,
+            "",
+            &vendor_flags,
+            "rt_h",
+            "rt_c",
+            "mh1",
+            "helpers",
+            &shards,
+            &dev_flags,
+            &link_flags,
+        );
+        assert_ne!(bin_dev, bin_rel);
+        assert_ne!(bin_dev, bin_rel_same_flags);
     }
 
     #[test]
@@ -9894,5 +10128,36 @@ mod cache_safety_tests {
             assert!(!is_cache_safe_flag(bad), "expected rejected: {bad}");
             assert!(!cache_allowed(&flags(&[bad]), &flags(&["-O3"])));
         }
+    }
+
+    #[test]
+    fn profiling_and_coverage_flags_forwarded_to_sharded_link_and_key() {
+        for flag in [
+            "-fprofile-instr-generate",
+            "-fprofile-generate",
+            "-fcoverage-mapping",
+            "--coverage",
+            "-pg",
+        ] {
+            assert!(is_link_relevant_extra_flag(flag), "expected link-relevant: {flag}");
+        }
+        let dev_flags = flags(&["-std=c11", "-O0"]);
+        let prof_flags = flags(&["-std=c11", "-O0", "-fprofile-instr-generate"]);
+        let base_link = flags(&["-lm"]);
+        let prof_link = flags(&["-fprofile-instr-generate", "-lm"]);
+        let vendor_flags = flags(&["-std=c11", "-O3"]);
+        let shards = vec!["void f(void){}".to_string()];
+        let k_base = sharded_bin_cache_key(
+            "tc", false, "", &vendor_flags, "rt_h", "rt_c", "mh", "h", &shards, &dev_flags, &base_link,
+        );
+        let k_prof_link_only = sharded_bin_cache_key(
+            "tc", false, "", &vendor_flags, "rt_h", "rt_c", "mh", "h", &shards, &dev_flags, &prof_link,
+        );
+        let k_prof_both = sharded_bin_cache_key(
+            "tc", false, "", &vendor_flags, "rt_h", "rt_c", "mh", "h", &shards, &prof_flags, &prof_link,
+        );
+        assert_ne!(k_base, k_prof_link_only);
+        assert_ne!(k_base, k_prof_both);
+        assert_ne!(k_prof_link_only, k_prof_both);
     }
 }

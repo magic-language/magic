@@ -7,9 +7,10 @@ pub(crate) use command::Command;
 pub(crate) use library::{TextOp, internal};
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::ast::*;
-use crate::mono::{type_contains_param, type_has_unknown, MonoState};
+use crate::mono::{type_contains_param, type_has_unknown, MonoCheckpoint, MonoState};
 
 #[derive(Debug, Clone)]
 pub struct Diagnostic {
@@ -292,7 +293,39 @@ impl TypeInfo {
     }
 }
 
-#[derive(Clone)]
+enum UndoEntry {
+    ExprType(usize, Type),
+    MethodTarget(usize, Option<MethodResolution>),
+    TextOp(usize, Option<TextOp>),
+    StructTarget(usize, Option<String>),
+    CallTarget(usize, Option<String>),
+    PipeAsMethod(usize),
+    TextUse(usize, Option<library::Use>),
+    CollectionOrigin(usize, Option<usize>),
+    TupleElemOrigins(usize, Option<Vec<usize>>),
+    ParentTupleOriginPush(usize, bool),
+    RefinedType(usize, Option<Type>),
+    UsedCap(String),
+    ReadonlyLockBlock(usize),
+    ViewLoopIter(usize),
+    SystemCallback(usize, Option<Type>),
+    SystemOperation(usize, Option<(String, String)>),
+    SystemCleanup(usize, Option<(String, Type)>),
+}
+
+struct ProbeCheckpoint {
+    undo_len: usize,
+    expr_types_len: usize,
+    warnings_len: usize,
+    unresolved_chans_len: usize,
+    locked_targets_len: usize,
+    viewed_vars_len: usize,
+    in_flight_linear_len: usize,
+    next_block_id: usize,
+    systems_used: bool,
+    mono: MonoCheckpoint,
+}
+
 struct CheckInfo {
     text_uses: HashMap<usize, library::Use>,
     systems: systems::Systems,
@@ -316,11 +349,289 @@ struct CheckInfo {
     next_block_id: usize,
     info: TypeInfo,
     mono: MonoState,
+    type_props: TypePropCache,
+    probe_depth: usize,
+    undo_log: Vec<UndoEntry>,
 }
 
 impl CheckInfo {
+    fn begin_probe(&mut self) -> ProbeCheckpoint {
+        self.probe_depth += 1;
+        self.type_props.begin_probe();
+        ProbeCheckpoint {
+            undo_len: self.undo_log.len(),
+            expr_types_len: self.info.expr_types.len(),
+            warnings_len: self.info.warnings.len(),
+            unresolved_chans_len: self.unresolved_chans.len(),
+            locked_targets_len: self.locked_targets.len(),
+            viewed_vars_len: self.viewed_vars.len(),
+            in_flight_linear_len: self.in_flight_linear.len(),
+            next_block_id: self.next_block_id,
+            systems_used: self.systems.used,
+            mono: self.mono.checkpoint(),
+        }
+    }
+
+    fn rollback_probe(&mut self, cp: ProbeCheckpoint) {
+        self.type_props.rollback_probe();
+        self.mono.rollback(cp.mono);
+        while self.undo_log.len() > cp.undo_len {
+            if let Some(entry) = self.undo_log.pop() {
+                match entry {
+                    UndoEntry::ExprType(id, prev) => {
+                        if id < self.info.expr_types.len() {
+                            self.info.expr_types[id] = prev;
+                        }
+                    }
+                    UndoEntry::MethodTarget(id, prev) => {
+                        if let Some(v) = prev {
+                            self.info.method_targets.insert(id, v);
+                        } else {
+                            self.info.method_targets.remove(&id);
+                        }
+                    }
+                    UndoEntry::TextOp(id, prev) => {
+                        if let Some(v) = prev {
+                            self.info.text_ops.insert(id, v);
+                        } else {
+                            self.info.text_ops.remove(&id);
+                        }
+                    }
+                    UndoEntry::StructTarget(id, prev) => {
+                        if let Some(v) = prev {
+                            self.info.struct_targets.insert(id, v);
+                        } else {
+                            self.info.struct_targets.remove(&id);
+                        }
+                    }
+                    UndoEntry::CallTarget(id, prev) => {
+                        if let Some(v) = prev {
+                            self.info.call_targets.insert(id, v);
+                        } else {
+                            self.info.call_targets.remove(&id);
+                        }
+                    }
+                    UndoEntry::PipeAsMethod(id) => {
+                        self.info.pipe_as_method.remove(&id);
+                    }
+                    UndoEntry::TextUse(id, prev) => {
+                        if let Some(v) = prev {
+                            self.text_uses.insert(id, v);
+                        } else {
+                            self.text_uses.remove(&id);
+                        }
+                    }
+                    UndoEntry::CollectionOrigin(id, prev) => {
+                        if let Some(v) = prev {
+                            self.collection_origins.insert(id, v);
+                        } else {
+                            self.collection_origins.remove(&id);
+                        }
+                    }
+                    UndoEntry::TupleElemOrigins(id, prev) => {
+                        if let Some(v) = prev {
+                            self.tuple_elem_origins.insert(id, v);
+                        } else {
+                            self.tuple_elem_origins.remove(&id);
+                        }
+                    }
+                    UndoEntry::ParentTupleOriginPush(co, was_absent) => {
+                        if was_absent {
+                            self.parent_tuple_origin.remove(&co);
+                        } else if let Some(v) = self.parent_tuple_origin.get_mut(&co) {
+                            v.pop();
+                        }
+                    }
+                    UndoEntry::RefinedType(binding_id, prev) => {
+                        if let Some(v) = prev {
+                            self.refined_types.insert(binding_id, v);
+                        } else {
+                            self.refined_types.remove(&binding_id);
+                        }
+                    }
+                    UndoEntry::UsedCap(cap) => {
+                        self.used_caps.remove(&cap);
+                    }
+                    UndoEntry::ReadonlyLockBlock(id) => {
+                        self.readonly_lock_block_ids.remove(&id);
+                    }
+                    UndoEntry::ViewLoopIter(id) => {
+                        self.view_loop_iters.remove(&id);
+                    }
+                    UndoEntry::SystemCallback(id, prev) => {
+                        if let Some(v) = prev {
+                            self.systems.callbacks.insert(id, v);
+                        } else {
+                            self.systems.callbacks.remove(&id);
+                        }
+                    }
+                    UndoEntry::SystemOperation(id, prev) => {
+                        if let Some(v) = prev {
+                            self.systems.operations.insert(id, v);
+                        } else {
+                            self.systems.operations.remove(&id);
+                        }
+                    }
+                    UndoEntry::SystemCleanup(id, prev) => {
+                        if let Some(v) = prev {
+                            self.systems.cleanups.insert(id, v);
+                        } else {
+                            self.systems.cleanups.remove(&id);
+                        }
+                    }
+                }
+            }
+        }
+        self.info.expr_types.truncate(cp.expr_types_len);
+        self.info.warnings.truncate(cp.warnings_len);
+        self.unresolved_chans.truncate(cp.unresolved_chans_len);
+        self.locked_targets.truncate(cp.locked_targets_len);
+        self.viewed_vars.truncate(cp.viewed_vars_len);
+        self.in_flight_linear.truncate(cp.in_flight_linear_len);
+        self.next_block_id = cp.next_block_id;
+        self.systems.used = cp.systems_used;
+        self.probe_depth -= 1;
+    }
+
     fn set(&mut self, id: usize, ty: Type) {
+        if self.probe_depth > 0 && id < self.info.expr_types.len() {
+            let prev = std::mem::replace(&mut self.info.expr_types[id], ty);
+            self.undo_log.push(UndoEntry::ExprType(id, prev));
+            return;
+        }
         self.info.set(id, ty);
+    }
+
+    fn insert_method_target(&mut self, id: usize, val: MethodResolution) {
+        let prev = self.info.method_targets.insert(id, val);
+        if self.probe_depth > 0 {
+            self.undo_log.push(UndoEntry::MethodTarget(id, prev));
+        }
+    }
+
+    fn record_method_target_undo(&mut self, id: usize) {
+        if self.probe_depth > 0 {
+            let prev = self.info.method_targets.get(&id).cloned();
+            self.undo_log.push(UndoEntry::MethodTarget(id, prev));
+        }
+    }
+
+    fn record_text_op_undo(&mut self, id: usize) {
+        if self.probe_depth > 0 {
+            let prev = self.info.text_ops.get(&id).copied();
+            self.undo_log.push(UndoEntry::TextOp(id, prev));
+        }
+    }
+
+    fn insert_struct_target(&mut self, id: usize, val: String) {
+        let prev = self.info.struct_targets.insert(id, val);
+        if self.probe_depth > 0 {
+            self.undo_log.push(UndoEntry::StructTarget(id, prev));
+        }
+    }
+
+    fn insert_call_target(&mut self, id: usize, val: String) {
+        let prev = self.info.call_targets.insert(id, val);
+        if self.probe_depth > 0 {
+            self.undo_log.push(UndoEntry::CallTarget(id, prev));
+        }
+    }
+
+    fn insert_pipe_as_method(&mut self, id: usize) {
+        if self.info.pipe_as_method.insert(id) && self.probe_depth > 0 {
+            self.undo_log.push(UndoEntry::PipeAsMethod(id));
+        }
+    }
+
+    fn insert_text_use(&mut self, id: usize, val: library::Use) {
+        let prev = self.text_uses.insert(id, val);
+        if self.probe_depth > 0 {
+            self.undo_log.push(UndoEntry::TextUse(id, prev));
+        }
+    }
+
+    fn insert_collection_origin(&mut self, id: usize, origin: usize) {
+        let prev = self.collection_origins.insert(id, origin);
+        if self.probe_depth > 0 {
+            self.undo_log.push(UndoEntry::CollectionOrigin(id, prev));
+        }
+    }
+
+    fn insert_tuple_elem_origins(&mut self, id: usize, origins: Vec<usize>) {
+        let prev = self.tuple_elem_origins.insert(id, origins);
+        if self.probe_depth > 0 {
+            self.undo_log.push(UndoEntry::TupleElemOrigins(id, prev));
+        }
+    }
+
+    fn push_parent_tuple_origin(&mut self, co: usize, item: (usize, usize)) {
+        let was_absent = !self.parent_tuple_origin.contains_key(&co);
+        self.parent_tuple_origin.entry(co).or_default().push(item);
+        if self.probe_depth > 0 {
+            self.undo_log
+                .push(UndoEntry::ParentTupleOriginPush(co, was_absent));
+        }
+    }
+
+    fn refine_binding_type(&mut self, binding_id: usize, ty: &Type) {
+        if self.probe_depth > 0 {
+            let prev = self.refined_types.get(&binding_id).cloned();
+            let merged = match &prev {
+                Some(existing) => merge_type(existing, ty),
+                None => ty.clone(),
+            };
+            self.refined_types.insert(binding_id, merged);
+            self.undo_log.push(UndoEntry::RefinedType(binding_id, prev));
+        } else {
+            let entry = self
+                .refined_types
+                .entry(binding_id)
+                .or_insert_with(|| ty.clone());
+            *entry = merge_type(entry, ty);
+        }
+    }
+
+    fn mark_used_cap(&mut self, cap: &str) {
+        if !self.used_caps.contains(cap) {
+            let owned = cap.to_string();
+            self.used_caps.insert(owned.clone());
+            if self.probe_depth > 0 {
+                self.undo_log.push(UndoEntry::UsedCap(owned));
+            }
+        }
+    }
+
+    fn insert_readonly_lock_block(&mut self, id: usize) {
+        if self.readonly_lock_block_ids.insert(id) && self.probe_depth > 0 {
+            self.undo_log.push(UndoEntry::ReadonlyLockBlock(id));
+        }
+    }
+
+    fn insert_view_loop_iter(&mut self, id: usize) {
+        if self.view_loop_iters.insert(id) && self.probe_depth > 0 {
+            self.undo_log.push(UndoEntry::ViewLoopIter(id));
+        }
+    }
+
+    fn insert_system_callback(&mut self, id: usize, ty: Type) {
+        let prev = self.systems.callbacks.insert(id, ty);
+        if self.probe_depth > 0 {
+            self.undo_log.push(UndoEntry::SystemCallback(id, prev));
+        }
+    }
+
+    fn insert_system_operation(&mut self, id: usize, val: (String, String)) {
+        let prev = self.systems.operations.insert(id, val);
+        if self.probe_depth > 0 {
+            self.undo_log.push(UndoEntry::SystemOperation(id, prev));
+        }
+    }
+
+    fn insert_system_cleanup(&mut self, id: usize, val: (String, Type)) {
+        let prev = self.systems.cleanups.insert(id, val);
+        if self.probe_depth > 0 {
+            self.undo_log.push(UndoEntry::SystemCleanup(id, prev));
+        }
     }
 
     fn alloc_block_id(&mut self) -> usize {
@@ -360,8 +671,24 @@ impl CheckInfo {
             }
         };
         check_array_types(&resolved, &self.mono.concrete_structs, line, func, diags);
-        check_no_linear_in_collection(&resolved, &self.mono.concrete_structs, &self.mono.concrete_enums, line, func, diags);
-        check_chan_element_types(&resolved, &self.mono.concrete_structs, &self.mono.concrete_enums, line, func, diags);
+        check_no_linear_in_collection(
+            &resolved,
+            &self.mono.concrete_structs,
+            &self.mono.concrete_enums,
+            &self.type_props,
+            line,
+            func,
+            diags,
+        );
+        check_chan_element_types(
+            &resolved,
+            &self.mono.concrete_structs,
+            &self.mono.concrete_enums,
+            &self.type_props,
+            line,
+            func,
+            diags,
+        );
         resolved
     }
 }
@@ -385,6 +712,133 @@ struct VarState {
     readonly: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    static VAR_ENV_TX_CLONE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VAR_ENV_TX_CLONE_BINDINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Default)]
+struct VarEnv {
+    map: HashMap<String, VarState>,
+    undo: Vec<(String, Option<VarState>)>,
+    tx_depth: usize,
+}
+
+impl Clone for VarEnv {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        if self.tx_depth > 0 {
+            VAR_ENV_TX_CLONE_CALLS.with(|c| c.set(c.get() + 1));
+            VAR_ENV_TX_CLONE_BINDINGS.with(|c| c.set(c.get() + self.map.len()));
+        }
+        Self {
+            map: self.map.clone(),
+            undo: Vec::new(),
+            tx_depth: 0,
+        }
+    }
+}
+
+struct VarEnvTx {
+    undo_len: usize,
+}
+
+impl VarEnv {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn begin_tx(&mut self) -> VarEnvTx {
+        self.tx_depth += 1;
+        VarEnvTx {
+            undo_len: self.undo.len(),
+        }
+    }
+
+    fn rollback_tx(&mut self, tx: VarEnvTx) {
+        while self.undo.len() > tx.undo_len {
+            if let Some((k, prev)) = self.undo.pop() {
+                if let Some(st) = prev {
+                    self.map.insert(k, st);
+                } else {
+                    self.map.remove(&k);
+                }
+            }
+        }
+        self.tx_depth -= 1;
+    }
+
+    fn touched_keys_since(&self, tx: &VarEnvTx) -> Vec<String> {
+        let slice = &self.undo[tx.undo_len..];
+        if slice.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = HashSet::with_capacity(slice.len());
+        let mut out = Vec::with_capacity(slice.len());
+        for (k, _) in slice {
+            if seen.insert(k.as_str()) {
+                out.push(k.clone());
+            }
+        }
+        out
+    }
+
+    fn get(&self, key: &str) -> Option<&VarState> {
+        self.map.get(key)
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut VarState> {
+        if self.tx_depth > 0 {
+            if let Some(prev) = self.map.get(key) {
+                self.undo.push((key.to_string(), Some(prev.clone())));
+            }
+        }
+        self.map.get_mut(key)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn insert(&mut self, key: String, val: VarState) -> Option<VarState> {
+        let prev = self.map.insert(key.clone(), val);
+        if self.tx_depth > 0 {
+            self.undo.push((key, prev.clone()));
+        }
+        prev
+    }
+
+    fn iter(&self) -> std::collections::hash_map::Iter<'_, String, VarState> {
+        self.map.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a VarEnv {
+    type Item = (&'a String, &'a VarState);
+    type IntoIter = std::collections::hash_map::Iter<'a, String, VarState>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter()
+    }
+}
+
+impl std::ops::Index<&str> for VarEnv {
+    type Output = VarState;
+
+    fn index(&self, key: &str) -> &Self::Output {
+        &self.map[key]
+    }
+}
+
+impl std::ops::Index<&String> for VarEnv {
+    type Output = VarState;
+
+    fn index(&self, key: &String) -> &Self::Output {
+        &self.map[key]
+    }
+}
+
 struct CheckCtx<'a> {
     needs: &'a [String],
     ret_ty: &'a Type,
@@ -402,10 +856,10 @@ struct CheckCtx<'a> {
     loop_depth: usize,
     break_depth: usize,
     block_id: usize,
-    moved_outer: Option<&'a std::cell::RefCell<HashMap<usize, bool>>>,
-    loop_breaks: Option<&'a std::cell::RefCell<HashMap<usize, (Type, bool)>>>,
+    moved_outer: Option<&'a std::cell::RefCell<HashMap<usize, (String, bool)>>>,
+    loop_breaks: Option<&'a std::cell::RefCell<HashMap<usize, (String, Type, bool)>>>,
     in_place_target: bool,
-    old_env: Option<&'a HashMap<String, VarState>>,
+    old_env: Option<&'a VarEnv>,
 }
 
 fn check_visibility(callee_name: &str, callee: &FuncDef, line: usize, ctx: &CheckCtx, diags: &mut Vec<Diagnostic>) {
@@ -637,26 +1091,26 @@ fn lock_target_key(e: &Expr) -> Option<String> {
     }
 }
 
-fn is_readonly_lock_place(e: &Expr, env: &HashMap<String, VarState>, info: &CheckInfo) -> bool {
+fn is_readonly_lock_place(e: &Expr, env: &VarEnv, info: &CheckInfo) -> bool {
     root_var_name(e)
         .and_then(|n| env.get(n))
         .is_some_and(|st| info.readonly_lock_block_ids.contains(&st.created_block_id))
 }
 
-fn is_viewed_name(name: &str, env: &HashMap<String, VarState>, info: &CheckInfo) -> bool {
+fn is_viewed_name(name: &str, env: &VarEnv, info: &CheckInfo) -> bool {
     env.get(name)
         .is_some_and(|st| info.viewed_vars.iter().any(|(v, bid)| v == name && *bid == st.created_block_id))
 }
 
-fn is_viewed_place(e: &Expr, env: &HashMap<String, VarState>, info: &CheckInfo) -> bool {
+fn is_viewed_place(e: &Expr, env: &VarEnv, info: &CheckInfo) -> bool {
     root_var_name(e).is_some_and(|n| is_viewed_name(n, env, info))
 }
 
-fn readonly_place(e: &Expr, env: &HashMap<String, VarState>) -> bool {
+fn readonly_place(e: &Expr, env: &VarEnv) -> bool {
     root_var_name(e).and_then(|name| env.get(name)).is_some_and(|st| st.readonly)
 }
 
-fn is_mutable_place(e: &Expr, env: &HashMap<String, VarState>) -> bool {
+fn is_mutable_place(e: &Expr, env: &VarEnv) -> bool {
     match &e.kind {
         ExprKind::Var(n) => env.get(n).is_some_and(|st| st.mutable),
         ExprKind::Field(b, _) | ExprKind::Index(b, _) => is_mutable_place(b, env),
@@ -690,7 +1144,7 @@ fn simd_bytes_subview(e: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
 fn check_simd_load_src(
     src: &Expr,
     kind: SimdKind,
-    env: &mut HashMap<String, VarState>,
+    env: &mut VarEnv,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
     info: &mut CheckInfo,
@@ -736,7 +1190,7 @@ fn check_simd_load_src(
 fn check_simd_store_target(
     arg: &CallArg,
     lane: &Type,
-    env: &mut HashMap<String, VarState>,
+    env: &mut VarEnv,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
     info: &mut CheckInfo,
@@ -781,7 +1235,7 @@ fn check_simd_static(
     kind: SimdKind,
     method: &str,
     args: &[CallArg],
-    env: &mut HashMap<String, VarState>,
+    env: &mut VarEnv,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
     info: &mut CheckInfo,
@@ -1016,6 +1470,9 @@ pub fn check_with_intrinsics(
         next_block_id: 1,
         info: TypeInfo { source_labels, ..TypeInfo::new(expr_count) },
         mono: MonoState::from_program(&prepared, expr_count),
+        type_props: TypePropCache::new(),
+        probe_depth: 0,
+        undo_log: Vec::new(),
     };
     info.mono.resolve_existing_concrete_sigs(&mut info.info.expr_types);
     for &(name, args, ref ret) in intrinsics {
@@ -1234,7 +1691,7 @@ pub fn check_with_intrinsics(
     }
     let initial_funcs: Vec<String> = info.mono.concrete_func_order.clone();
     for fname in initial_funcs {
-        if let Some(f) = info.mono.concrete_funcs.get(&fname).cloned() {
+        if let Some(f) = info.mono.concrete_funcs.get_arc(&fname) {
             info.mono.checked_funcs.insert(fname.clone());
             check_func_def(&f, &f.name, false, &mut diags, &mut info);
         }
@@ -1267,7 +1724,7 @@ pub fn check_with_intrinsics(
     for t in &prog.tests {
         let test_label = format!("test \"{}\"", t.name);
         let mut test_needs: Vec<String> = vec!["io".into()];
-        let mut empty_env: HashMap<String, VarState> = HashMap::new();
+        let mut empty_env = VarEnv::new();
         let prov_ctx = CheckCtx {
             needs: &[],
             ret_ty: &Type::Void,
@@ -1336,7 +1793,7 @@ pub fn check_with_intrinsics(
                 }
             }
         }
-        let mut env: HashMap<String, VarState> = HashMap::new();
+        let mut env = VarEnv::new();
         let test_block_id = info.alloc_block_id();
         let test_ctx = CheckCtx {
             needs: &test_needs,
@@ -1376,7 +1833,7 @@ pub fn check_with_intrinsics(
     for fz in &prog.fuzzes {
         let fuzz_label = format!("fuzz \"{}\"", fz.name);
         let fuzz_needs: Vec<String> = vec!["io".into()];
-        let mut env: HashMap<String, VarState> = HashMap::new();
+        let mut env = VarEnv::new();
         for p in &fz.params {
             match p.ty {
                 Type::Bool => {
@@ -1482,7 +1939,7 @@ pub fn check_with_intrinsics(
             if !info.mono.checked_funcs.insert(fname.clone()) {
                 continue;
             }
-            if let Some(f) = info.mono.concrete_funcs.get(&fname).cloned() {
+            if let Some(f) = info.mono.concrete_funcs.get_arc(&fname) {
                 check_func_def(&f, &f.name, false, &mut diags, &mut info);
             }
         }
@@ -1580,7 +2037,7 @@ const INLINE_LIMIT: usize = 65_536;
 
 fn inline_layout(
     ty: &Type,
-    structs: &HashMap<String, StructDef>,
+    structs: &HashMap<String, Arc<StructDef>>,
     active: &mut HashSet<String>,
 ) -> Result<(usize, usize), &'static str> {
     if ty.is_numeric() || *ty == Type::Bool {
@@ -1627,7 +2084,7 @@ fn inline_layout(
     }
 }
 
-fn check_array_types(ty: &Type, structs: &HashMap<String, StructDef>, line: usize, func: &str, diags: &mut Vec<Diagnostic>) {
+fn check_array_types(ty: &Type, structs: &HashMap<String, Arc<StructDef>>, line: usize, func: &str, diags: &mut Vec<Diagnostic>) {
     match ty {
         Type::Array(_, _) => {
             if let Err(code) = inline_layout(ty, structs, &mut HashSet::new()) {
@@ -1723,7 +2180,7 @@ fn check_struct_invariants(
     diags: &mut Vec<Diagnostic>,
     info: &mut CheckInfo,
 ) {
-    let mut env: HashMap<String, VarState> = HashMap::new();
+    let mut env = VarEnv::new();
     for fd in &sd.fields {
         let fty = info.resolve_ty(&fd.ty, fd.line, &sd.name, diags);
         env.insert(
@@ -2022,8 +2479,8 @@ fn collect_inv_deps_in_expr(expr: &Expr, type_info: &TypeInfo, out_structs: &mut
 
 fn collect_structs_in_type(
     ty: &Type,
-    structs: &HashMap<String, StructDef>,
-    enums: &HashMap<String, EnumDef>,
+    structs: &HashMap<String, Arc<StructDef>>,
+    enums: &HashMap<String, Arc<EnumDef>>,
     seen: &mut HashSet<String>,
     out: &mut Vec<String>,
 ) {
@@ -2069,13 +2526,19 @@ fn collect_structs_in_type(
 
 fn check_recursive_struct_invariants(
     order: &[String],
-    structs: &HashMap<String, StructDef>,
-    enums: &HashMap<String, EnumDef>,
+    structs: &HashMap<String, Arc<StructDef>>,
+    enums: &HashMap<String, Arc<EnumDef>>,
     functions: &[FuncDef],
     impls: &[ImplDef],
     type_info: &TypeInfo,
     diags: &mut Vec<Diagnostic>,
 ) {
+    if !order
+        .iter()
+        .any(|s| structs.get(s).is_some_and(|sd| !sd.invariants.is_empty()))
+    {
+        return;
+    }
     let mut fn_structs: HashMap<String, Vec<String>> = HashMap::new();
     let mut fn_calls: HashMap<String, Vec<String>> = HashMap::new();
     let mut record_fn = |fname: String, f: &FuncDef| {
@@ -2208,14 +2671,14 @@ fn check_func_def(
         return;
     }
 
-    let mut env: HashMap<String, VarState> = HashMap::new();
+    let mut env = VarEnv::new();
     let mut seen_params: HashSet<&str> = HashSet::new();
     for p in &f.params {
         let pty = info.resolve_ty(&p.ty, f.line, label, diags);
         if p.access != ParamAccess::Legacy && p.access != ParamAccess::NoaliasMut && (p.is_mut || p.is_move) {
             err(diags, "readonly_mutation", f.line, label, format!("readonly parameter `{}` cannot take mutable access or ownership", p.name));
         }
-        let linear = is_linear(&pty, &info.mono.concrete_structs, &info.mono.concrete_enums);
+        let linear = is_linear(&pty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
         if linear && !p.is_move && !p.is_mut {
             err(
                 diags,
@@ -2355,6 +2818,7 @@ fn check_func_def(
     };
     info.used_caps.clear();
     let returned = check_block(&f.body, &mut env, &body_ctx, diags, info);
+    debug_assert_eq!(env.tx_depth, 0);
     check_unresolved_chans(label, diags, info);
     if !is_trait_impl
         && !f.source_file.as_deref().is_some_and(|s| s.starts_with("std/"))
@@ -2442,7 +2906,7 @@ fn check_enum_json_attr(ed: &EnumDef, diags: &mut Vec<Diagnostic>) {
 fn validate_json_default_expr(
     expr: &Expr,
     ty: &Type,
-    enums: &HashMap<String, EnumDef>,
+    enums: &HashMap<String, Arc<EnumDef>>,
 ) -> Result<(), String> {
     match &expr.kind {
         ExprKind::Int(_) => Ok(()),
@@ -2521,7 +2985,7 @@ fn check_struct_json_attrs(
         return;
     }
     let mut wire_seen: HashMap<String, String> = HashMap::new();
-    let mut empty_env: HashMap<String, VarState> = HashMap::new();
+    let mut empty_env = VarEnv::new();
     let def_ctx = CheckCtx {
         needs: &[],
         ret_ty: &Type::Void,
@@ -2593,8 +3057,8 @@ fn check_struct_json_attrs(
 
 fn validate_json_type(
     ty: &Type,
-    structs: &HashMap<String, StructDef>,
-    enums: &HashMap<String, EnumDef>,
+    structs: &HashMap<String, Arc<StructDef>>,
+    enums: &HashMap<String, Arc<EnumDef>>,
     visiting: &mut HashSet<String>,
 ) -> Result<(), String> {
     match ty {
@@ -2679,114 +3143,536 @@ fn is_ffi_ret_type(ty: &Type) -> bool {
     *ty == Type::Void || is_ffi_param_type(ty)
 }
 
-fn is_linear(ty: &Type, structs: &HashMap<String, StructDef>, enums: &HashMap<String, EnumDef>) -> bool {
-    fn inner(
-        ty: &Type,
-        structs: &HashMap<String, StructDef>,
-        enums: &HashMap<String, EnumDef>,
-        visited: &mut HashSet<String>,
-    ) -> bool {
-        match ty {
-            Type::Struct(name) => {
-                let key = format!("S:{name}");
-                if !visited.insert(key.clone()) {
-                    return false;
-                }
-                let res = structs.get(name.as_str()).is_some_and(|s| {
-                    s.linear || s.fields.iter().any(|f| inner(&f.ty, structs, enums, visited))
-                });
-                visited.remove(&key);
-                res
-            }
-            Type::Enum(name) => {
-                let key = format!("E:{name}");
-                if !visited.insert(key.clone()) {
-                    return false;
-                }
-                let res = enums.get(name.as_str()).is_some_and(|e| {
-                    e.variants
-                        .iter()
-                        .any(|v| v.fields.iter().any(|f| inner(f, structs, enums, visited)))
-                });
-                visited.remove(&key);
-                res
-            }
-            Type::Result(ok, err_t) => inner(ok, structs, enums, visited) || inner(err_t, structs, enums, visited),
-            Type::Option(sub) => inner(sub, structs, enums, visited),
-            Type::Tuple(elems) => elems.iter().any(|t| inner(t, structs, enums, visited)),
-            _ => false,
+const PROP_LINEAR: u8 = 0;
+const PROP_ARENA_FORBIDDEN: u8 = 1;
+const PROP_CHAN_UNCLONABLE: u8 = 2;
+const PROP_SHARED_COLLECTION: u8 = 3;
+
+struct TypePropCacheInner {
+    struct_props: HashMap<String, u8>,
+    enum_props: HashMap<String, u8>,
+    probe_undo: Vec<Vec<(bool, String, Option<u8>)>>,
+}
+
+impl TypePropCacheInner {
+    fn get(&self, is_enum: bool, name: &str, prop: u8) -> Option<bool> {
+        let map = if is_enum {
+            &self.enum_props
+        } else {
+            &self.struct_props
+        };
+        let byte = *map.get(name)?;
+        if (byte & (1u8 << prop)) != 0 {
+            Some((byte & (1u8 << (prop + 4))) != 0)
+        } else {
+            None
         }
     }
-    let mut visited = HashSet::new();
-    inner(ty, structs, enums, &mut visited)
+
+    fn set(&mut self, is_enum: bool, name: String, prop: u8, val: bool) {
+        let map = if is_enum {
+            &mut self.enum_props
+        } else {
+            &mut self.struct_props
+        };
+        let old = map.get(&name).copied();
+        let cleared = old.unwrap_or(0) & !(1u8 << (prop + 4));
+        let new_byte = cleared | (1u8 << prop) | if val { 1u8 << (prop + 4) } else { 0 };
+        if old != Some(new_byte) {
+            if let Some(frame) = self.probe_undo.last_mut() {
+                frame.push((is_enum, name.clone(), old));
+            }
+            map.insert(name, new_byte);
+        }
+    }
+}
+
+struct TypePropCache(std::cell::RefCell<TypePropCacheInner>);
+
+impl TypePropCache {
+    fn new() -> Self {
+        Self(std::cell::RefCell::new(TypePropCacheInner {
+            struct_props: HashMap::new(),
+            enum_props: HashMap::new(),
+            probe_undo: Vec::new(),
+        }))
+    }
+
+    fn begin_probe(&self) {
+        self.0.borrow_mut().probe_undo.push(Vec::new());
+    }
+
+    fn rollback_probe(&self) {
+        let mut inner = self.0.borrow_mut();
+        if let Some(frame) = inner.probe_undo.pop() {
+            for (is_enum, name, old) in frame.into_iter().rev() {
+                let map = if is_enum {
+                    &mut inner.enum_props
+                } else {
+                    &mut inner.struct_props
+                };
+                if let Some(b) = old {
+                    map.insert(name, b);
+                } else {
+                    map.remove(&name);
+                }
+            }
+        }
+    }
+
+    fn query_fast(
+        inner: &TypePropCacheInner,
+        prop: u8,
+        ty: &Type,
+        structs: &HashMap<String, Arc<StructDef>>,
+        enums: &HashMap<String, Arc<EnumDef>>,
+    ) -> Option<bool> {
+        match prop {
+            PROP_LINEAR => match ty {
+                Type::Struct(name) => match inner.get(false, name.as_str(), prop) {
+                    Some(v) => Some(v),
+                    None if !structs.contains_key(name.as_str()) => Some(false),
+                    None => None,
+                },
+                Type::Enum(name) => match inner.get(true, name.as_str(), prop) {
+                    Some(v) => Some(v),
+                    None if !enums.contains_key(name.as_str()) => Some(false),
+                    None => None,
+                },
+                Type::Result(ok, err_t) => {
+                    let a = Self::query_fast(inner, prop, ok, structs, enums)?;
+                    if a {
+                        return Some(true);
+                    }
+                    Self::query_fast(inner, prop, err_t, structs, enums)
+                }
+                Type::Option(sub) => Self::query_fast(inner, prop, sub, structs, enums),
+                Type::Tuple(elems) => {
+                    for t in elems {
+                        if Self::query_fast(inner, prop, t, structs, enums)? {
+                            return Some(true);
+                        }
+                    }
+                    Some(false)
+                }
+                _ => Some(false),
+            },
+            PROP_ARENA_FORBIDDEN => match ty {
+                Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+                | Type::F32
+                | Type::F64
+                | Type::Bool
+                | Type::Simd(_)
+                | Type::Mask(_) => Some(false),
+                Type::ArenaRef(sub) => {
+                    if !matches!(sub.as_ref(), Type::Struct(_)) {
+                        Some(true)
+                    } else {
+                        Self::query_fast(inner, prop, sub, structs, enums)
+                    }
+                }
+                Type::Struct(name) => match inner.get(false, name.as_str(), prop) {
+                    Some(v) => Some(v),
+                    None if !structs.contains_key(name.as_str()) => Some(true),
+                    None => None,
+                },
+                Type::Enum(name) => match inner.get(true, name.as_str(), prop) {
+                    Some(v) => Some(v),
+                    None if !enums.contains_key(name.as_str()) => Some(true),
+                    None => None,
+                },
+                Type::Option(sub) | Type::Array(sub, _) => {
+                    Self::query_fast(inner, prop, sub, structs, enums)
+                }
+                Type::Result(a, b) => {
+                    let x = Self::query_fast(inner, prop, a, structs, enums)?;
+                    if x {
+                        return Some(true);
+                    }
+                    Self::query_fast(inner, prop, b, structs, enums)
+                }
+                Type::Tuple(elems) => {
+                    for t in elems {
+                        if Self::query_fast(inner, prop, t, structs, enums)? {
+                            return Some(true);
+                        }
+                    }
+                    Some(false)
+                }
+                _ => Some(true),
+            },
+            PROP_CHAN_UNCLONABLE => match ty {
+                Type::Pool(_) | Type::StrBuf => Some(true),
+                Type::List(sub) | Type::Set(sub) | Type::Table(sub) | Type::Option(sub) => {
+                    Self::query_fast(inner, prop, sub, structs, enums)
+                }
+                Type::Map(k, v) | Type::Result(k, v) => {
+                    let a = Self::query_fast(inner, prop, k, structs, enums)?;
+                    if a {
+                        return Some(true);
+                    }
+                    Self::query_fast(inner, prop, v, structs, enums)
+                }
+                Type::Tuple(elems) => {
+                    for t in elems {
+                        if Self::query_fast(inner, prop, t, structs, enums)? {
+                            return Some(true);
+                        }
+                    }
+                    Some(false)
+                }
+                Type::Struct(name) => match inner.get(false, name.as_str(), prop) {
+                    Some(v) => Some(v),
+                    None if !structs.contains_key(name.as_str()) => Some(false),
+                    None => None,
+                },
+                Type::Enum(name) => match inner.get(true, name.as_str(), prop) {
+                    Some(v) => Some(v),
+                    None if !enums.contains_key(name.as_str()) => Some(false),
+                    None => None,
+                },
+                _ => Some(false),
+            },
+            _ => match ty {
+                Type::List(_)
+                | Type::Map(_, _)
+                | Type::Set(_)
+                | Type::Pool(_)
+                | Type::Table(_)
+                | Type::StrBuf => Some(true),
+                Type::Option(sub) => Self::query_fast(inner, prop, sub, structs, enums),
+                Type::Result(a, b) => {
+                    let x = Self::query_fast(inner, prop, a, structs, enums)?;
+                    if x {
+                        return Some(true);
+                    }
+                    Self::query_fast(inner, prop, b, structs, enums)
+                }
+                Type::Tuple(elems) => {
+                    for t in elems {
+                        if Self::query_fast(inner, prop, t, structs, enums)? {
+                            return Some(true);
+                        }
+                    }
+                    Some(false)
+                }
+                Type::Struct(name) => match inner.get(false, name.as_str(), prop) {
+                    Some(v) => Some(v),
+                    None if !structs.contains_key(name.as_str()) => Some(false),
+                    None => None,
+                },
+                Type::Enum(name) => match inner.get(true, name.as_str(), prop) {
+                    Some(v) => Some(v),
+                    None if !enums.contains_key(name.as_str()) => Some(false),
+                    None => None,
+                },
+                _ => Some(false),
+            },
+        }
+    }
+
+    fn query(
+        &self,
+        prop: u8,
+        ty: &Type,
+        structs: &HashMap<String, Arc<StructDef>>,
+        enums: &HashMap<String, Arc<EnumDef>>,
+    ) -> bool {
+        {
+            let inner = self.0.borrow();
+            if let Some(ans) = Self::query_fast(&inner, prop, ty, structs, enums) {
+                return ans;
+            }
+        }
+        let mut inner = self.0.borrow_mut();
+        let mut tarjan = PropTarjan {
+            prop,
+            structs,
+            enums,
+            cache: &mut inner,
+            indices: HashMap::new(),
+            nodes: Vec::new(),
+            lowlink: Vec::new(),
+            on_stack: Vec::new(),
+            node_hazard: Vec::new(),
+            node_incomplete: Vec::new(),
+            node_result: Vec::new(),
+            stack: Vec::new(),
+        };
+        tarjan.eval_type(ty, None)
+    }
+}
+
+struct PropTarjan<'a> {
+    prop: u8,
+    structs: &'a HashMap<String, Arc<StructDef>>,
+    enums: &'a HashMap<String, Arc<EnumDef>>,
+    cache: &'a mut TypePropCacheInner,
+    indices: HashMap<(bool, String), usize>,
+    nodes: Vec<(bool, String)>,
+    lowlink: Vec<usize>,
+    on_stack: Vec<bool>,
+    node_hazard: Vec<bool>,
+    node_incomplete: Vec<bool>,
+    node_result: Vec<bool>,
+    stack: Vec<usize>,
+}
+
+impl<'a> PropTarjan<'a> {
+    fn eval_node(&mut self, is_enum: bool, name: &str, caller: Option<usize>) -> bool {
+        if let Some(v) = self.cache.get(is_enum, name, self.prop) {
+            return v;
+        }
+        let missing = if is_enum {
+            !self.enums.contains_key(name)
+        } else {
+            !self.structs.contains_key(name)
+        };
+        if missing {
+            if let Some(ci) = caller {
+                self.node_incomplete[ci] = true;
+            }
+            return self.prop == PROP_ARENA_FORBIDDEN;
+        }
+        let key = (is_enum, name.to_string());
+        if let Some(&vi) = self.indices.get(&key) {
+            if self.on_stack[vi] {
+                if let Some(ci) = caller {
+                    self.lowlink[ci] = self.lowlink[ci].min(vi);
+                }
+                return false;
+            }
+            if self.node_incomplete[vi] {
+                if let Some(ci) = caller {
+                    self.node_incomplete[ci] = true;
+                }
+            }
+            return self.node_result[vi];
+        }
+        let vi = self.nodes.len();
+        self.nodes.push(key.clone());
+        self.indices.insert(key, vi);
+        self.lowlink.push(vi);
+        self.on_stack.push(true);
+        self.node_hazard.push(false);
+        self.node_incomplete.push(false);
+        self.node_result.push(false);
+        self.stack.push(vi);
+        let mut hazard = false;
+        if !is_enum {
+            let sd = &self.structs[name];
+            if (self.prop == PROP_LINEAR || self.prop == PROP_ARENA_FORBIDDEN) && sd.linear {
+                hazard = true;
+            }
+            for f in &sd.fields {
+                if self.eval_type(&f.ty, Some(vi)) {
+                    hazard = true;
+                }
+            }
+        } else {
+            let ed = &self.enums[name];
+            for v in &ed.variants {
+                for f in &v.fields {
+                    if self.eval_type(f, Some(vi)) {
+                        hazard = true;
+                    }
+                }
+            }
+        }
+        self.node_hazard[vi] = hazard;
+        if let Some(ci) = caller {
+            self.lowlink[ci] = self.lowlink[ci].min(self.lowlink[vi]);
+        }
+        if self.lowlink[vi] == vi {
+            let mut scc_hazard = false;
+            let mut scc_incomplete = false;
+            let mut popped = Vec::new();
+            while let Some(w) = self.stack.pop() {
+                self.on_stack[w] = false;
+                if self.node_hazard[w] {
+                    scc_hazard = true;
+                }
+                if self.node_incomplete[w] {
+                    scc_incomplete = true;
+                }
+                popped.push(w);
+                if w == vi {
+                    break;
+                }
+            }
+            for w in popped {
+                self.node_result[w] = scc_hazard;
+                self.node_incomplete[w] = scc_incomplete;
+                if !scc_incomplete {
+                    let (w_enum, ref w_name) = self.nodes[w];
+                    self.cache.set(w_enum, w_name.clone(), self.prop, scc_hazard);
+                }
+            }
+            if scc_incomplete {
+                if let Some(ci) = caller {
+                    self.node_incomplete[ci] = true;
+                }
+            }
+            scc_hazard
+        } else {
+            if self.node_incomplete[vi] {
+                if let Some(ci) = caller {
+                    self.node_incomplete[ci] = true;
+                }
+            }
+            hazard
+        }
+    }
+
+    fn eval_type(&mut self, ty: &Type, caller: Option<usize>) -> bool {
+        match self.prop {
+            PROP_LINEAR => match ty {
+                Type::Struct(name) => self.eval_node(false, name.as_str(), caller),
+                Type::Enum(name) => self.eval_node(true, name.as_str(), caller),
+                Type::Result(ok, err_t) => {
+                    let a = self.eval_type(ok, caller);
+                    let b = self.eval_type(err_t, caller);
+                    a || b
+                }
+                Type::Option(sub) => self.eval_type(sub, caller),
+                Type::Tuple(elems) => {
+                    let mut any = false;
+                    for t in elems {
+                        if self.eval_type(t, caller) {
+                            any = true;
+                        }
+                    }
+                    any
+                }
+                _ => false,
+            },
+            PROP_ARENA_FORBIDDEN => match ty {
+                Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+                | Type::F32
+                | Type::F64
+                | Type::Bool
+                | Type::Simd(_)
+                | Type::Mask(_) => false,
+                Type::ArenaRef(inner) => {
+                    !matches!(inner.as_ref(), Type::Struct(_)) || self.eval_type(inner, caller)
+                }
+                Type::Struct(name) => self.eval_node(false, name.as_str(), caller),
+                Type::Enum(name) => self.eval_node(true, name.as_str(), caller),
+                Type::Option(inner) | Type::Array(inner, _) => self.eval_type(inner, caller),
+                Type::Result(a, b) => {
+                    let x = self.eval_type(a, caller);
+                    let y = self.eval_type(b, caller);
+                    x || y
+                }
+                Type::Tuple(elems) => {
+                    let mut any = false;
+                    for t in elems {
+                        if self.eval_type(t, caller) {
+                            any = true;
+                        }
+                    }
+                    any
+                }
+                _ => true,
+            },
+            PROP_CHAN_UNCLONABLE => match ty {
+                Type::Pool(_) | Type::StrBuf => true,
+                Type::List(inner)
+                | Type::Set(inner)
+                | Type::Table(inner)
+                | Type::Option(inner) => self.eval_type(inner, caller),
+                Type::Map(k, v) | Type::Result(k, v) => {
+                    let a = self.eval_type(k, caller);
+                    let b = self.eval_type(v, caller);
+                    a || b
+                }
+                Type::Tuple(elems) => {
+                    let mut any = false;
+                    for t in elems {
+                        if self.eval_type(t, caller) {
+                            any = true;
+                        }
+                    }
+                    any
+                }
+                Type::Struct(name) => self.eval_node(false, name.as_str(), caller),
+                Type::Enum(name) => self.eval_node(true, name.as_str(), caller),
+                _ => false,
+            },
+            _ => match ty {
+                Type::List(_)
+                | Type::Map(_, _)
+                | Type::Set(_)
+                | Type::Pool(_)
+                | Type::Table(_)
+                | Type::StrBuf => true,
+                Type::Option(inner) => self.eval_type(inner, caller),
+                Type::Result(a, b) => {
+                    let x = self.eval_type(a, caller);
+                    let y = self.eval_type(b, caller);
+                    x || y
+                }
+                Type::Tuple(elems) => {
+                    let mut any = false;
+                    for t in elems {
+                        if self.eval_type(t, caller) {
+                            any = true;
+                        }
+                    }
+                    any
+                }
+                Type::Struct(name) => self.eval_node(false, name.as_str(), caller),
+                Type::Enum(name) => self.eval_node(true, name.as_str(), caller),
+                _ => false,
+            },
+        }
+    }
+}
+
+fn is_linear(
+    ty: &Type,
+    structs: &HashMap<String, Arc<StructDef>>,
+    enums: &HashMap<String, Arc<EnumDef>>,
+    cache: &TypePropCache,
+) -> bool {
+    cache.query(PROP_LINEAR, ty, structs, enums)
 }
 
 fn arena_payload_allowed(
     ty: &Type,
-    structs: &HashMap<String, StructDef>,
-    enums: &HashMap<String, EnumDef>,
-    visited: &mut HashSet<String>,
+    structs: &HashMap<String, Arc<StructDef>>,
+    enums: &HashMap<String, Arc<EnumDef>>,
+    cache: &TypePropCache,
 ) -> bool {
-    match ty {
-        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64
-        | Type::F32 | Type::F64 | Type::Bool | Type::Simd(_) | Type::Mask(_) => true,
-        Type::ArenaRef(inner) => {
-            matches!(inner.as_ref(), Type::Struct(_))
-                && arena_payload_allowed(inner, structs, enums, visited)
-        }
-        Type::Struct(name) => {
-            let key = format!("S:{name}");
-            if !visited.insert(key.clone()) {
-                return true;
-            }
-            let res = structs.get(name.as_str()).is_some_and(|s| {
-                !s.linear
-                    && s.fields
-                        .iter()
-                        .all(|f| arena_payload_allowed(&f.ty, structs, enums, visited))
-            });
-            visited.remove(&key);
-            res
-        }
-        Type::Enum(name) => {
-            let key = format!("E:{name}");
-            if !visited.insert(key.clone()) {
-                return true;
-            }
-            let res = enums.get(name.as_str()).is_some_and(|e| {
-                e.variants.iter().all(|v| {
-                    v.fields
-                        .iter()
-                        .all(|f| arena_payload_allowed(f, structs, enums, visited))
-                })
-            });
-            visited.remove(&key);
-            res
-        }
-        Type::Option(inner) => arena_payload_allowed(inner, structs, enums, visited),
-        Type::Result(a, b) => {
-            arena_payload_allowed(a, structs, enums, visited)
-                && arena_payload_allowed(b, structs, enums, visited)
-        }
-        Type::Tuple(elems) => elems
-            .iter()
-            .all(|t| arena_payload_allowed(t, structs, enums, visited)),
-        Type::Array(inner, _) => arena_payload_allowed(inner, structs, enums, visited),
-        _ => false,
-    }
+    !cache.query(PROP_ARENA_FORBIDDEN, ty, structs, enums)
 }
 
 fn check_no_linear_in_collection(
     ty: &Type,
-    structs: &HashMap<String, StructDef>,
-    enums: &HashMap<String, EnumDef>,
+    structs: &HashMap<String, Arc<StructDef>>,
+    enums: &HashMap<String, Arc<EnumDef>>,
+    cache: &TypePropCache,
     line: usize,
     func: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
     match ty {
         Type::List(inner) => {
-            if is_linear(inner, structs, enums) {
+            if is_linear(inner, structs, enums, cache) {
                 err(
                     diags,
                     "linear_in_collection",
@@ -2795,11 +3681,11 @@ fn check_no_linear_in_collection(
                     format!("cannot store linear type {} in list `[{}]`", inner.display(), inner.display()),
                 );
             } else {
-                check_no_linear_in_collection(inner, structs, enums, line, func, diags);
+                check_no_linear_in_collection(inner, structs, enums, cache, line, func, diags);
             }
         }
         Type::Map(k, v) => {
-            if is_linear(k, structs, enums) || is_linear(v, structs, enums) {
+            if is_linear(k, structs, enums, cache) || is_linear(v, structs, enums, cache) {
                 err(
                     diags,
                     "linear_in_collection",
@@ -2808,12 +3694,12 @@ fn check_no_linear_in_collection(
                     format!("cannot store linear type in map `Map<{}, {}>`", k.display(), v.display()),
                 );
             } else {
-                check_no_linear_in_collection(k, structs, enums, line, func, diags);
-                check_no_linear_in_collection(v, structs, enums, line, func, diags);
+                check_no_linear_in_collection(k, structs, enums, cache, line, func, diags);
+                check_no_linear_in_collection(v, structs, enums, cache, line, func, diags);
             }
         }
         Type::Set(inner) => {
-            if is_linear(inner, structs, enums) {
+            if is_linear(inner, structs, enums, cache) {
                 err(
                     diags,
                     "linear_in_collection",
@@ -2830,11 +3716,11 @@ fn check_no_linear_in_collection(
                     format!("set element must be int, bool, or str, got {}", inner.display()),
                 );
             } else {
-                check_no_linear_in_collection(inner, structs, enums, line, func, diags);
+                check_no_linear_in_collection(inner, structs, enums, cache, line, func, diags);
             }
         }
         Type::Pool(inner) => {
-            if is_linear(inner, structs, enums) {
+            if is_linear(inner, structs, enums, cache) {
                 err(
                     diags,
                     "linear_in_collection",
@@ -2843,11 +3729,11 @@ fn check_no_linear_in_collection(
                     format!("cannot store linear type {} in `Pool<{}>`", inner.display(), inner.display()),
                 );
             } else {
-                check_no_linear_in_collection(inner, structs, enums, line, func, diags);
+                check_no_linear_in_collection(inner, structs, enums, cache, line, func, diags);
             }
         }
         Type::Table(inner) => {
-            if is_linear(inner, structs, enums) {
+            if is_linear(inner, structs, enums, cache) {
                 err(
                     diags,
                     "linear_in_table",
@@ -2856,11 +3742,11 @@ fn check_no_linear_in_collection(
                     format!("cannot store linear type {} in `Table<{}>`", inner.display(), inner.display()),
                 );
             } else {
-                check_no_linear_in_collection(inner, structs, enums, line, func, diags);
+                check_no_linear_in_collection(inner, structs, enums, cache, line, func, diags);
             }
         }
         Type::Mutex(inner) => {
-            if is_linear(inner, structs, enums) {
+            if is_linear(inner, structs, enums, cache) {
                 err(
                     diags,
                     "linear_in_mutex",
@@ -2869,19 +3755,19 @@ fn check_no_linear_in_collection(
                     format!("cannot store linear type {} in `Mutex<{}>`", inner.display(), inner.display()),
                 );
             } else {
-                check_no_linear_in_collection(inner, structs, enums, line, func, diags);
+                check_no_linear_in_collection(inner, structs, enums, cache, line, func, diags);
             }
         }
         Type::Option(inner) | Type::Chan(inner) | Type::Id(inner) | Type::Idx(inner) => {
-            check_no_linear_in_collection(inner, structs, enums, line, func, diags);
+            check_no_linear_in_collection(inner, structs, enums, cache, line, func, diags);
         }
         Type::Result(ok, er) => {
-            check_no_linear_in_collection(ok, structs, enums, line, func, diags);
-            check_no_linear_in_collection(er, structs, enums, line, func, diags);
+            check_no_linear_in_collection(ok, structs, enums, cache, line, func, diags);
+            check_no_linear_in_collection(er, structs, enums, cache, line, func, diags);
         }
         Type::Tuple(elems) => {
             for e in elems {
-                check_no_linear_in_collection(e, structs, enums, line, func, diags);
+                check_no_linear_in_collection(e, structs, enums, cache, line, func, diags);
             }
         }
         _ => {}
@@ -2890,70 +3776,25 @@ fn check_no_linear_in_collection(
 
 fn contains_unclonable_chan_mut(
     ty: &Type,
-    structs: &HashMap<String, StructDef>,
-    enums: &HashMap<String, EnumDef>,
-    visited: &mut HashSet<String>,
+    structs: &HashMap<String, Arc<StructDef>>,
+    enums: &HashMap<String, Arc<EnumDef>>,
+    cache: &TypePropCache,
 ) -> bool {
-    match ty {
-        Type::Pool(_) | Type::StrBuf => true,
-        Type::List(inner) | Type::Set(inner) | Type::Table(inner) | Type::Option(inner) => {
-            contains_unclonable_chan_mut(inner, structs, enums, visited)
-        }
-        Type::Map(k, v) => {
-            contains_unclonable_chan_mut(k, structs, enums, visited)
-                || contains_unclonable_chan_mut(v, structs, enums, visited)
-        }
-        Type::Result(ok, err_t) => {
-            contains_unclonable_chan_mut(ok, structs, enums, visited)
-                || contains_unclonable_chan_mut(err_t, structs, enums, visited)
-        }
-        Type::Tuple(elems) => elems
-            .iter()
-            .any(|t| contains_unclonable_chan_mut(t, structs, enums, visited)),
-        Type::Struct(sname) => {
-            let key = format!("S:{sname}");
-            if !visited.insert(key.clone()) {
-                return false;
-            }
-            let res = structs.get(sname.as_str()).is_some_and(|sd| {
-                sd.fields
-                    .iter()
-                    .any(|f| contains_unclonable_chan_mut(&f.ty, structs, enums, visited))
-            });
-            visited.remove(&key);
-            res
-        }
-        Type::Enum(ename) => {
-            let key = format!("E:{ename}");
-            if !visited.insert(key.clone()) {
-                return false;
-            }
-            let res = enums.get(ename.as_str()).is_some_and(|ed| {
-                ed.variants.iter().any(|v| {
-                    v.fields
-                        .iter()
-                        .any(|f| contains_unclonable_chan_mut(f, structs, enums, visited))
-                })
-            });
-            visited.remove(&key);
-            res
-        }
-        _ => false,
-    }
+    cache.query(PROP_CHAN_UNCLONABLE, ty, structs, enums)
 }
 
 fn check_chan_element_types(
     ty: &Type,
-    structs: &HashMap<String, StructDef>,
-    enums: &HashMap<String, EnumDef>,
+    structs: &HashMap<String, Arc<StructDef>>,
+    enums: &HashMap<String, Arc<EnumDef>>,
+    cache: &TypePropCache,
     line: usize,
     func: &str,
     diags: &mut Vec<Diagnostic>,
 ) {
     match ty {
         Type::Chan(inner) => {
-            let mut visited = HashSet::new();
-            if contains_unclonable_chan_mut(inner, structs, enums, &mut visited) {
+            if contains_unclonable_chan_mut(inner, structs, enums, cache) {
                 err(
                     diags,
                     "chan_shared_mut",
@@ -2962,22 +3803,22 @@ fn check_chan_element_types(
                     format!("cannot send `{}` (contains Pool or StrBuf) over a channel", inner.display()),
                 );
             }
-            check_chan_element_types(inner, structs, enums, line, func, diags);
+            check_chan_element_types(inner, structs, enums, cache, line, func, diags);
         }
         Type::List(inner) | Type::Set(inner) | Type::Table(inner) | Type::Option(inner) | Type::Pool(inner) | Type::Id(inner) | Type::Idx(inner) => {
-            check_chan_element_types(inner, structs, enums, line, func, diags);
+            check_chan_element_types(inner, structs, enums, cache, line, func, diags);
         }
         Type::Map(k, v) => {
-            check_chan_element_types(k, structs, enums, line, func, diags);
-            check_chan_element_types(v, structs, enums, line, func, diags);
+            check_chan_element_types(k, structs, enums, cache, line, func, diags);
+            check_chan_element_types(v, structs, enums, cache, line, func, diags);
         }
         Type::Result(ok, er) => {
-            check_chan_element_types(ok, structs, enums, line, func, diags);
-            check_chan_element_types(er, structs, enums, line, func, diags);
+            check_chan_element_types(ok, structs, enums, cache, line, func, diags);
+            check_chan_element_types(er, structs, enums, cache, line, func, diags);
         }
         Type::Tuple(elems) => {
             for e in elems {
-                check_chan_element_types(e, structs, enums, line, func, diags);
+                check_chan_element_types(e, structs, enums, cache, line, func, diags);
             }
         }
         _ => {}
@@ -2986,17 +3827,19 @@ fn check_chan_element_types(
 
 fn contains_shared_mut_collection(
     ty: &Type,
-    structs: &HashMap<String, StructDef>,
-    enums: &HashMap<String, EnumDef>,
-    visited: &mut HashSet<String>,
+    structs: &HashMap<String, Arc<StructDef>>,
+    enums: &HashMap<String, Arc<EnumDef>>,
+    cache: &TypePropCache,
 ) -> bool {
-    visit_shared_collections(ty, structs, enums, visited, &mut |_| true)
+    cache.query(PROP_SHARED_COLLECTION, ty, structs, enums)
 }
 
+#[allow(dead_code)]
 fn visit_shared_collections<'a>(
     ty: &'a Type,
-    structs: &'a HashMap<String, StructDef>,
-    enums: &'a HashMap<String, EnumDef>,
+    structs: &'a HashMap<String, Arc<StructDef>>,
+    enums: &'a HashMap<String, Arc<EnumDef>>,
+    cache: &TypePropCache,
     visited: &mut HashSet<String>,
     visit: &mut impl FnMut(&'a Type) -> bool,
 ) -> bool {
@@ -3006,31 +3849,44 @@ fn visit_shared_collections<'a>(
     };
     shared || match ty {
         Type::List(inner) | Type::Set(inner) | Type::Pool(inner) | Type::Table(inner) | Type::Option(inner) => {
-            visit_shared_collections(inner, structs, enums, visited, visit)
+            visit_shared_collections(inner, structs, enums, cache, visited, visit)
         }
         Type::Map(left, right) | Type::Result(left, right) => {
-            visit_shared_collections(left, structs, enums, visited, visit)
-                || visit_shared_collections(right, structs, enums, visited, visit)
+            visit_shared_collections(left, structs, enums, cache, visited, visit)
+                || visit_shared_collections(right, structs, enums, cache, visited, visit)
         }
-        Type::Tuple(elems) => elems.iter().any(|t| visit_shared_collections(t, structs, enums, visited, visit)),
+        Type::Tuple(elems) => elems
+            .iter()
+            .any(|t| visit_shared_collections(t, structs, enums, cache, visited, visit)),
         Type::Struct(name) => {
+            if !cache.query(PROP_SHARED_COLLECTION, ty, structs, enums) {
+                return false;
+            }
             let key = format!("S:{name}");
             if !visited.insert(key.clone()) {
                 return false;
             }
             let found = structs.get(name).is_some_and(|sd| {
-                sd.fields.iter().any(|f| visit_shared_collections(&f.ty, structs, enums, visited, visit))
+                sd.fields
+                    .iter()
+                    .any(|f| visit_shared_collections(&f.ty, structs, enums, cache, visited, visit))
             });
             visited.remove(&key);
             found
         }
         Type::Enum(name) => {
+            if !cache.query(PROP_SHARED_COLLECTION, ty, structs, enums) {
+                return false;
+            }
             let key = format!("E:{name}");
             if !visited.insert(key.clone()) {
                 return false;
             }
             let found = enums.get(name).is_some_and(|ed| {
-                ed.variants.iter().flat_map(|v| &v.fields).any(|t| visit_shared_collections(t, structs, enums, visited, visit))
+                ed.variants
+                    .iter()
+                    .flat_map(|v| &v.fields)
+                    .any(|t| visit_shared_collections(t, structs, enums, cache, visited, visit))
             });
             visited.remove(&key);
             found
@@ -3063,7 +3919,7 @@ fn move_var_in_env(
     v: &str,
     line: usize,
     require_owned: bool,
-    env: &mut HashMap<String, VarState>,
+    env: &mut VarEnv,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -3099,7 +3955,7 @@ fn move_var_in_env(
             );
         }
         if let Some(track) = ctx.moved_outer {
-            track.borrow_mut().insert(st.binding_id, true);
+            track.borrow_mut().insert(st.binding_id, (v.to_string(), true));
         }
         st.moved = true;
     }
@@ -3111,8 +3967,9 @@ fn display_var_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-fn check_block_local_linear(
-    env: &HashMap<String, VarState>,
+fn check_block_local_linear_touched(
+    env: &VarEnv,
+    touched: &[String],
     block_id: usize,
     line: usize,
     ctx: &CheckCtx,
@@ -3120,27 +3977,30 @@ fn check_block_local_linear(
     diags: &mut Vec<Diagnostic>,
     info: &CheckInfo,
 ) {
-    for (k, st) in env {
-        if st.created_block_id == block_id && st.linear && !st.moved {
-            let display = display_var_name(k);
-            linear_error(
-                diags,
-                line,
-                ctx.func,
-                ctx.current_module,
-                &st.ty,
-                info,
-                format!(
-                    "linear value `{display}` ({}) created in {context_label} was never consumed",
-                    st.ty.display()
-                ),
-            );
+    for k in touched {
+        if let Some(st) = env.get(k) {
+            if st.created_block_id == block_id && st.linear && !st.moved {
+                let display = display_var_name(k);
+                linear_error(
+                    diags,
+                    line,
+                    ctx.func,
+                    ctx.current_module,
+                    &st.ty,
+                    info,
+                    format!(
+                        "linear value `{display}` ({}) created in {context_label} was never consumed",
+                        st.ty.display()
+                    ),
+                );
+            }
         }
     }
 }
 
-fn check_loop_local_linear(
-    env: &HashMap<String, VarState>,
+fn check_loop_local_linear_touched(
+    env: &VarEnv,
+    touched: &[String],
     block_id: usize,
     loop_depth: usize,
     line: usize,
@@ -3149,21 +4009,23 @@ fn check_loop_local_linear(
     diags: &mut Vec<Diagnostic>,
     info: &CheckInfo,
 ) {
-    for (k, st) in env {
-        if st.linear && !st.moved && (st.created_block_id == block_id || st.live_loop_depth >= loop_depth) {
-            let display = display_var_name(k);
-            linear_error(
-                diags,
-                line,
-                ctx.func,
-                ctx.current_module,
-                &st.ty,
-                info,
-                format!(
-                    "linear value `{display}` ({}) created in {context_label} was never consumed",
-                    st.ty.display()
-                ),
-            );
+    for k in touched {
+        if let Some(st) = env.get(k) {
+            if st.linear && !st.moved && (st.created_block_id == block_id || st.live_loop_depth >= loop_depth) {
+                let display = display_var_name(k);
+                linear_error(
+                    diags,
+                    line,
+                    ctx.func,
+                    ctx.current_module,
+                    &st.ty,
+                    info,
+                    format!(
+                        "linear value `{display}` ({}) created in {context_label} was never consumed",
+                        st.ty.display()
+                    ),
+                );
+            }
         }
     }
 }
@@ -3171,23 +4033,24 @@ fn check_loop_local_linear(
 fn uncovered_variants_have_linear(
     ty: &Type,
     covered: &HashSet<String>,
-    structs: &HashMap<String, StructDef>,
-    enums: &HashMap<String, EnumDef>,
+    structs: &HashMap<String, Arc<StructDef>>,
+    enums: &HashMap<String, Arc<EnumDef>>,
+    cache: &TypePropCache,
 ) -> bool {
-    if !is_linear(ty, structs, enums) {
+    if !is_linear(ty, structs, enums, cache) {
         return false;
     }
     match ty {
-        Type::Option(inner) => !covered.contains("Some") && is_linear(inner, structs, enums),
+        Type::Option(inner) => !covered.contains("Some") && is_linear(inner, structs, enums, cache),
         Type::Result(ok_ty, err_ty) => {
-            (!covered.contains("Ok") && is_linear(ok_ty, structs, enums))
-                || (!covered.contains("Err") && is_linear(err_ty, structs, enums))
+            (!covered.contains("Ok") && is_linear(ok_ty, structs, enums, cache))
+                || (!covered.contains("Err") && is_linear(err_ty, structs, enums, cache))
         }
         Type::Enum(ename) => {
             if let Some(edef) = enums.get(ename.as_str()) {
                 edef.variants.iter().any(|v| {
                     !covered.contains(&v.name)
-                        && v.fields.iter().any(|f| is_linear(f, structs, enums))
+                        && v.fields.iter().any(|f| is_linear(f, structs, enums, cache))
                 })
             } else {
                 true
@@ -3217,7 +4080,7 @@ fn check_inflight_linear(
 }
 
 fn check_linear_shadow(
-    env: &HashMap<String, VarState>,
+    env: &VarEnv,
     name: &str,
     block_id: usize,
     line: usize,
@@ -3255,28 +4118,28 @@ fn is_partially_untyped_expr(e: &Expr) -> bool {
     }
 }
 
-fn propagate_concrete_branch_type(e: &Expr, concrete: &Type, types: &mut TypeInfo) {
-    let cur = types.expr_type(e.id).clone();
+fn propagate_concrete_branch_type(e: &Expr, concrete: &Type, info: &mut CheckInfo) {
+    let cur = info.info.expr_type(e.id).clone();
     let next = merge_type(&cur, concrete);
-    if next != cur && e.id < types.expr_types.len() {
-        types.expr_types[e.id] = next;
+    if next != cur && e.id < info.info.expr_types.len() {
+        info.set(e.id, next);
     }
     match &e.kind {
         ExprKind::TupleLit(elems) => {
             if let Type::Tuple(tys) = concrete {
                 for (el, ty) in elems.iter().zip(tys) {
-                    propagate_concrete_branch_type(el, ty, types);
+                    propagate_concrete_branch_type(el, ty, info);
                 }
             }
         }
         ExprKind::If(_, t, Some(el)) => {
-            propagate_concrete_branch_type(t, concrete, types);
-            propagate_concrete_branch_type(el, concrete, types);
+            propagate_concrete_branch_type(t, concrete, info);
+            propagate_concrete_branch_type(el, concrete, info);
         }
         ExprKind::Match(_, arms) => {
             for arm in arms {
                 if let Some(v) = &arm.value {
-                    propagate_concrete_branch_type(v, concrete, types);
+                    propagate_concrete_branch_type(v, concrete, info);
                 }
             }
         }
@@ -3314,23 +4177,23 @@ fn merge_type(existing: &Type, incoming: &Type) -> Type {
 }
 
 fn has_cap(needs: &[String], cap: &str, info: &mut CheckInfo) -> bool {
-    info.used_caps.insert(cap.to_string());
+    info.mark_used_cap(cap);
     needs.iter().any(|n| n == cap)
 }
 
 fn has_async_or_par(needs: &[String], info: &mut CheckInfo) -> bool {
     if needs.iter().any(|n| n == "async") {
-        info.used_caps.insert("async".to_string());
+        info.mark_used_cap("async");
         true
     } else if needs.iter().any(|n| n == "par") {
-        info.used_caps.insert("par".to_string());
+        info.mark_used_cap("par");
         true
     } else {
         false
     }
 }
 
-fn insert_var(env: &mut HashMap<String, VarState>, name: String, st: VarState) {
+fn insert_var(env: &mut VarEnv, name: String, st: VarState) {
     let new_block = st.created_block_id;
     if let Some(old) = env.insert(name.clone(), st) {
         if old.linear && !old.moved && old.created_block_id != new_block {
@@ -3339,7 +4202,7 @@ fn insert_var(env: &mut HashMap<String, VarState>, name: String, st: VarState) {
     }
 }
 
-fn check_linear_consumed(env: &HashMap<String, VarState>, line: usize, ctx: &CheckCtx, diags: &mut Vec<Diagnostic>, info: &CheckInfo) {
+fn check_linear_consumed(env: &VarEnv, line: usize, ctx: &CheckCtx, diags: &mut Vec<Diagnostic>, info: &CheckInfo) {
     for (name, st) in env {
         if st.linear && !st.moved {
             let display = display_var_name(name);
@@ -3357,7 +4220,7 @@ fn check_linear_consumed(env: &HashMap<String, VarState>, line: usize, ctx: &Che
 }
 
 fn find_unique_variant<'a>(
-    enums: &'a HashMap<String, EnumDef>,
+    enums: &'a HashMap<String, Arc<EnumDef>>,
     vname: &str,
 ) -> Option<(&'a str, &'a VariantDef)> {
     let mut found = None;
@@ -3374,7 +4237,7 @@ fn find_unique_variant<'a>(
 
 fn check_block(
     stmts: &[Stmt],
-    env: &mut HashMap<String, VarState>,
+    env: &mut VarEnv,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
     info: &mut CheckInfo,
@@ -3384,7 +4247,7 @@ fn check_block(
 
 fn check_block_inner(
     stmts: &[Stmt],
-    env: &mut HashMap<String, VarState>,
+    env: &mut VarEnv,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
     info: &mut CheckInfo,
@@ -3446,7 +4309,7 @@ fn check_block_inner(
                     info.systems.used = true;
                     systems::check_scoped(expr, &final_ty, name, ctx, diags, info);
                 }
-                let linear = is_linear(&final_ty, &info.mono.concrete_structs, &info.mono.concrete_enums);
+                let linear = is_linear(&final_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
                 if linear && !ctx.in_spec {
                     if let ExprKind::Var(src) = &expr.kind {
                         move_var_in_env(src, stmt.line, true, env, ctx, diags);
@@ -3538,7 +4401,7 @@ fn check_block_inner(
                         vec![Type::Unknown; binds.len()]
                     }
                 };
-                if !ctx.in_spec && elem_tys.iter().any(|t| is_linear(t, &info.mono.concrete_structs, &info.mono.concrete_enums)) {
+                if !ctx.in_spec && elem_tys.iter().any(|t| is_linear(t, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props)) {
                     if let ExprKind::Var(src) = &expr.kind {
                         move_var_in_env(src, stmt.line, true, env, ctx, diags);
                     }
@@ -3546,7 +4409,7 @@ fn check_block_inner(
                 let mut seen_names: HashSet<&str> = HashSet::new();
                 for (idx, bind) in binds.iter().enumerate() {
                     let elem_ty = elem_tys.get(idx).cloned().unwrap_or(Type::Unknown);
-                    let linear = is_linear(&elem_ty, &info.mono.concrete_structs, &info.mono.concrete_enums);
+                    let linear = is_linear(&elem_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
                     if bind.name == "_" {
                         if linear {
                             linear_error(
@@ -3616,7 +4479,7 @@ fn check_block_inner(
                     cur
                 });
                 let (ty, region) = check_expr(expr, expected_ty.as_ref(), env, ctx, diags, info);
-                if !ctx.in_spec && is_linear(&ty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                if !ctx.in_spec && is_linear(&ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                     if let ExprKind::Var(src) = &expr.kind {
                         if src != name {
                             move_var_in_env(src, stmt.line, true, env, ctx, diags);
@@ -3680,7 +4543,7 @@ fn check_block_inner(
                                 }
                                 st.moved = false;
                                 if let Some(track) = ctx.moved_outer {
-                                    track.borrow_mut().insert(st.binding_id, false);
+                                    track.borrow_mut().insert(st.binding_id, (name.clone(), false));
                                 }
                                 st.region = region;
                             }
@@ -3736,7 +4599,7 @@ fn check_block_inner(
                 }
                 let expected = if expected_field_ty == Type::Unknown { None } else { Some(&expected_field_ty) };
                 let (rty, rreg) = check_expr(rhs, expected, env, ctx, diags, info);
-                if !ctx.in_spec && is_linear(&rty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                if !ctx.in_spec && is_linear(&rty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                     if let ExprKind::Var(src) = &rhs.kind {
                         move_var_in_env(src, rhs.line, true, env, ctx, diags);
                     }
@@ -3778,7 +4641,7 @@ fn check_block_inner(
                     let rname = root_moved_name.unwrap_or("");
                     err(diags, "use_after_move", stmt.line, ctx.func, format!("cannot assign field `{field}` of moved value `{rname}`"));
                 }
-                if !ctx.in_spec && is_linear(&live_field_ty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                if !ctx.in_spec && is_linear(&live_field_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                     linear_error(
                         diags,
                         stmt.line,
@@ -3796,8 +4659,8 @@ fn check_block_inner(
                     chain.push(field.as_str());
                     if let Some(root_st) = env.get_mut(root_name) {
                         let was_root_linear = root_st.linear;
-                        let was_field_linear = is_linear(&live_field_ty, &info.mono.concrete_structs, &info.mono.concrete_enums);
-                        let now_field_linear = is_linear(&rty, &info.mono.concrete_structs, &info.mono.concrete_enums);
+                        let was_field_linear = is_linear(&live_field_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
+                        let now_field_linear = is_linear(&rty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
                         if let Some(new_root_ty) = refine_tuple_field_type(&root_st.ty, &chain, &rty) {
                             update_var_type(root_st, &new_root_ty, info);
                             update_field_chain_expr_types(base, &new_root_ty, &chain[..base_chain_len], info);
@@ -3870,7 +4733,7 @@ fn check_block_inner(
                         }
                     }
                 }
-                if !ctx.in_spec && is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                if !ctx.in_spec && is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                     let code = if is_table { "linear_in_table" } else { "linear_in_collection" };
                     let msg = if is_table {
                         format!("cannot store linear type {} in `Table<{}>`", vty.display(), vty.display())
@@ -4044,56 +4907,47 @@ fn check_block_inner(
                 let else_moved = std::cell::RefCell::new(HashMap::new());
                 let then_ctx = CheckCtx { block_id: then_block_id, moved_outer: Some(&then_moved), ..*ctx };
                 let else_ctx = CheckCtx { block_id: else_block_id, moved_outer: Some(&else_moved), ..*ctx };
-                let mut then_env = env.clone();
-                let mut else_env = env.clone();
-                let t_ret = check_block(then_b, &mut then_env, &then_ctx, diags, info);
-                let e_ret = check_block(else_b, &mut else_env, &else_ctx, diags, info);
+                let then_tx = env.begin_tx();
+                let t_ret = check_block(then_b, env, &then_ctx, diags, info);
                 let t_div = t_ret || block_does_not_fallthrough(then_b);
+                let then_delta = if !t_div {
+                    let touched = env.touched_keys_since(&then_tx);
+                    check_block_local_linear_touched(env, &touched, then_block_id, stmt.line, ctx, "`if` branch", diags, info);
+                    Some(capture_branch_delta_from_touched(env, touched, ctx.loop_depth))
+                } else {
+                    None
+                };
+                env.rollback_tx(then_tx);
+                let else_tx = env.begin_tx();
+                let e_ret = check_block(else_b, env, &else_ctx, diags, info);
                 let e_div = e_ret || block_does_not_fallthrough(else_b);
-                if !t_div {
-                    check_block_local_linear(&then_env, then_block_id, stmt.line, ctx, "`if` branch", diags, info);
-                }
-                if !e_div {
-                    check_block_local_linear(&else_env, else_block_id, stmt.line, ctx, "`else` branch", diags, info);
-                }
+                let else_delta = if !e_div {
+                    let touched = env.touched_keys_since(&else_tx);
+                    check_block_local_linear_touched(env, &touched, else_block_id, stmt.line, ctx, "`else` branch", diags, info);
+                    Some(capture_branch_delta_from_touched(env, touched, ctx.loop_depth))
+                } else {
+                    None
+                };
+                env.rollback_tx(else_tx);
                 if t_div && e_div {
                     return true;
                 }
-                let then_falls = !t_div;
-                let else_falls = !e_div;
-                if then_falls {
-                    propagate_branch_env(env, &then_env, ctx.loop_depth, info);
+                if let Some(ref delta) = then_delta {
+                    apply_branch_delta(env, delta, info);
                 }
-                if else_falls {
-                    propagate_branch_env(env, &else_env, ctx.loop_depth, info);
+                if let Some(ref delta) = else_delta {
+                    apply_branch_delta(env, delta, info);
                 }
-                let t_map = then_moved.borrow();
-                let e_map = else_moved.borrow();
-                let outer_keys: Vec<(String, usize)> = env
-                    .iter()
-                    .filter(|(k, _)| !k.starts_with('\0'))
-                    .map(|(k, v)| (k.clone(), v.binding_id))
-                    .collect();
-                for (k, orig_id) in outer_keys {
-                    let orig_moved = env[&k].moved;
-                    let tm = t_map.get(&orig_id).copied().unwrap_or(orig_moved);
-                    let em = e_map.get(&orig_id).copied().unwrap_or(orig_moved);
-                    if !t_div && !e_div && tm != em && env[&k].linear {
-                        err(diags, "linear_branch_mismatch", stmt.line, ctx.func, format!("linear value `{k}` consumed in only one branch of `if`"));
-                    }
-                    let merged = if t_div { em } else if e_div { tm } else { tm || em };
-                    if let Some(st) = env.get_mut(&k) {
-                        if orig_moved && !merged {
-                            st.live_loop_depth = ctx.loop_depth;
-                        }
-                        st.moved = merged;
-                    }
-                    if merged != orig_moved || t_map.contains_key(&orig_id) || e_map.contains_key(&orig_id) {
-                        if let Some(parent) = ctx.moved_outer {
-                            parent.borrow_mut().insert(orig_id, merged);
-                        }
-                    }
-                }
+                merge_two_branch_moves(
+                    env,
+                    &then_moved.borrow(),
+                    &else_moved.borrow(),
+                    t_div,
+                    e_div,
+                    stmt.line,
+                    ctx,
+                    diags,
+                );
             }
             StmtKind::While(cond, invariants, body) => {
                 let cond_block_id = info.alloc_block_id();
@@ -4106,22 +4960,6 @@ fn check_block_inner(
                     loop_breaks: Some(&loop_breaks),
                     ..*ctx
                 };
-                let mut cond_env = env.clone();
-                let (cty, _) = check_expr(cond, Some(&Type::Bool), &mut cond_env, &cond_ctx, diags, info);
-                if !cty.matches(&Type::Bool) {
-                    err(diags, "type_mismatch", cond.line, ctx.func, format!("while condition must be bool, got {}", cty.display()));
-                }
-                check_loop_local_linear(&cond_env, cond_block_id, cond_ctx.loop_depth, cond.line, ctx, "`while` condition", diags, info);
-                propagate_branch_env(env, &cond_env, ctx.loop_depth, info);
-                let cmap = cond_moved.borrow();
-                for (_, st) in env.iter_mut() {
-                    if cmap.get(&st.binding_id).copied() == Some(true) {
-                        st.moved = true;
-                        if let Some(parent) = ctx.moved_outer {
-                            parent.borrow_mut().insert(st.binding_id, true);
-                        }
-                    }
-                }
                 let loop_block_id = info.alloc_block_id();
                 let loop_ctx = CheckCtx {
                     loop_depth: ctx.loop_depth + 1,
@@ -4130,23 +4968,47 @@ fn check_block_inner(
                     loop_breaks: Some(&loop_breaks),
                     ..*ctx
                 };
-                let mut body_env = env.clone();
-                propagate_assigned_linear_depth(&mut body_env, &cond_env, loop_ctx.loop_depth);
-                let inv_ctx = CheckCtx { in_spec: true, in_ensures: true, ..*ctx };
-                let mut inv_env = body_env.clone();
-                for inv in invariants {
-                    let (ity, _) = check_expr(inv, Some(&Type::Bool), &mut inv_env, &inv_ctx, diags, info);
-                    if !ity.matches(&Type::Bool) {
-                        err(diags, "type_mismatch", inv.line, ctx.func, format!("invariant clause must be bool, got {}", ity.display()));
-                    }
+                let cond_tx = env.begin_tx();
+                let (cty, _) = check_expr(cond, Some(&Type::Bool), env, &cond_ctx, diags, info);
+                if !cty.matches(&Type::Bool) {
+                    err(diags, "type_mismatch", cond.line, ctx.func, format!("while condition must be bool, got {}", cty.display()));
                 }
-                let body_ret = check_block(body, &mut body_env, &loop_ctx, diags, info);
-                if !body_ret {
-                    check_loop_local_linear(&body_env, loop_block_id, loop_ctx.loop_depth, stmt.line, ctx, "`while` loop", diags, info);
-                    if !block_always_exits_loop(body) {
-                        check_loop_refined_linear_overwrite(loop_ctx.loop_depth, &body_env, stmt.line, ctx, diags, info);
-                        propagate_branch_env(env, &body_env, ctx.loop_depth, info);
+                let cond_touched = env.touched_keys_since(&cond_tx);
+                check_loop_local_linear_touched(env, &cond_touched, cond_block_id, cond_ctx.loop_depth, cond.line, ctx, "`while` condition", diags, info);
+                let cond_assigned = capture_assigned_linear_depths(env, &cond_touched, loop_ctx.loop_depth);
+                let cond_delta = capture_branch_delta_from_touched(env, cond_touched, ctx.loop_depth);
+                env.rollback_tx(cond_tx);
+                apply_branch_delta(env, &cond_delta, info);
+                apply_true_moves(env, &cond_moved.borrow(), ctx);
+                let body_tx = env.begin_tx();
+                apply_assigned_linear_depths(env, &cond_assigned);
+                if !invariants.is_empty() {
+                    let inv_ctx = CheckCtx { in_spec: true, in_ensures: true, ..*ctx };
+                    let inv_tx = env.begin_tx();
+                    for inv in invariants {
+                        let (ity, _) = check_expr(inv, Some(&Type::Bool), env, &inv_ctx, diags, info);
+                        if !ity.matches(&Type::Bool) {
+                            err(diags, "type_mismatch", inv.line, ctx.func, format!("invariant clause must be bool, got {}", ity.display()));
+                        }
                     }
+                    env.rollback_tx(inv_tx);
+                }
+                let body_ret = check_block(body, env, &loop_ctx, diags, info);
+                let body_delta = if !body_ret {
+                    let body_touched = env.touched_keys_since(&body_tx);
+                    check_loop_local_linear_touched(env, &body_touched, loop_block_id, loop_ctx.loop_depth, stmt.line, ctx, "`while` loop", diags, info);
+                    if !block_always_exits_loop(body) {
+                        check_loop_refined_linear_overwrite_touched(loop_ctx.loop_depth, env, &body_touched, stmt.line, ctx, diags, info);
+                        Some(capture_branch_delta_from_touched(env, body_touched, ctx.loop_depth))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                env.rollback_tx(body_tx);
+                if let Some(ref delta) = body_delta {
+                    apply_branch_delta(env, delta, info);
                 }
                 propagate_loop_breaks(&loop_breaks, env, ctx, info);
             }
@@ -4161,24 +5023,6 @@ fn check_block_inner(
                     loop_breaks: Some(&loop_breaks),
                     ..*ctx
                 };
-                let mut cond_env = env.clone();
-                let (sty, sreg) = check_expr(expr, None, &mut cond_env, &cond_ctx, diags, info);
-                if is_linear(&sty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
-                    if let ExprKind::Var(v) = &expr.kind {
-                        move_var_in_env(v, stmt.line, true, &mut cond_env, &cond_ctx, diags);
-                    }
-                }
-                check_loop_local_linear(&cond_env, cond_block_id, cond_ctx.loop_depth, expr.line, ctx, "`while let` condition", diags, info);
-                propagate_branch_env(env, &cond_env, ctx.loop_depth, info);
-                let cmap = cond_moved.borrow();
-                for (_, st) in env.iter_mut() {
-                    if cmap.get(&st.binding_id).copied() == Some(true) {
-                        st.moved = true;
-                        if let Some(parent) = ctx.moved_outer {
-                            parent.borrow_mut().insert(st.binding_id, true);
-                        }
-                    }
-                }
                 let loop_block_id = info.alloc_block_id();
                 let loop_ctx = CheckCtx {
                     loop_depth: ctx.loop_depth + 1,
@@ -4187,11 +5031,25 @@ fn check_block_inner(
                     loop_breaks: Some(&loop_breaks),
                     ..*ctx
                 };
-                let mut body_env = env.clone();
-                propagate_assigned_linear_depth(&mut body_env, &cond_env, loop_ctx.loop_depth);
+                let cond_tx = env.begin_tx();
+                let (sty, sreg) = check_expr(expr, None, env, &cond_ctx, diags, info);
+                if is_linear(&sty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
+                    if let ExprKind::Var(v) = &expr.kind {
+                        move_var_in_env(v, stmt.line, true, env, &cond_ctx, diags);
+                    }
+                }
+                let cond_touched = env.touched_keys_since(&cond_tx);
+                check_loop_local_linear_touched(env, &cond_touched, cond_block_id, cond_ctx.loop_depth, expr.line, ctx, "`while let` condition", diags, info);
+                let cond_assigned = capture_assigned_linear_depths(env, &cond_touched, loop_ctx.loop_depth);
+                let cond_delta = capture_branch_delta_from_touched(env, cond_touched, ctx.loop_depth);
+                env.rollback_tx(cond_tx);
+                apply_branch_delta(env, &cond_delta, info);
+                apply_true_moves(env, &cond_moved.borrow(), ctx);
+                let body_tx = env.begin_tx();
+                apply_assigned_linear_depths(env, &cond_assigned);
                 match pat {
                     Pattern::Wildcard => {
-                        if !ctx.in_spec && is_linear(&sty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                        if !ctx.in_spec && is_linear(&sty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                             linear_error(
                                 diags,
                                 stmt.line,
@@ -4232,14 +5090,14 @@ fn check_block_inner(
                                     err(diags, "arity_mismatch", stmt.line, ctx.func, format!("variant `Result.{vname}` has 1 payload, pattern binds {}", binds.len()));
                                 } else {
                                     let breg = if bty.is_scalar() { 0 } else { sreg };
-                                    let linear = is_linear(bty, &info.mono.concrete_structs, &info.mono.concrete_enums);
+                                    let linear = is_linear(bty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
                                     if binds[0] == "_" {
                                         if linear {
                                             linear_error(diags, stmt.line, ctx.func, ctx.current_module, bty, info, format!("cannot discard linear payload ({}) with `_`", bty.display()));
                                         }
                                     } else {
                                         insert_var(
-                                            &mut body_env,
+                                            env,
                                             binds[0].clone(),
                                             VarState {
                                                 inferred_collection: None,
@@ -4277,14 +5135,14 @@ fn check_block_inner(
                                         err(diags, "arity_mismatch", stmt.line, ctx.func, format!("variant `Option.Some` has 1 payload, pattern binds {}", binds.len()));
                                     } else {
                                         let breg = if inner_ty.is_scalar() { 0 } else { sreg };
-                                        let linear = is_linear(inner_ty, &info.mono.concrete_structs, &info.mono.concrete_enums);
+                                        let linear = is_linear(inner_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
                                         if binds[0] == "_" {
                                             if linear {
                                                 linear_error(diags, stmt.line, ctx.func, ctx.current_module, inner_ty, info, format!("cannot discard linear payload ({}) with `_`", inner_ty.display()));
                                             }
                                         } else {
                                             insert_var(
-                                                &mut body_env,
+                                                env,
                                                 binds[0].clone(),
                                                 VarState {
                                                     inferred_collection: None,
@@ -4337,7 +5195,7 @@ fn check_block_inner(
                                     let mut seen_binds: HashSet<&str> = HashSet::new();
                                     for (bname, bty) in binds.iter().zip(&vdef.fields) {
                                         let breg = if bty.is_scalar() { 0 } else { sreg };
-                                        let linear = is_linear(bty, &info.mono.concrete_structs, &info.mono.concrete_enums);
+                                        let linear = is_linear(bty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
                                         if bname == "_" {
                                             if linear {
                                                 linear_error(diags, stmt.line, ctx.func, ctx.current_module, bty, info, format!("cannot discard linear payload ({}) with `_`", bty.display()));
@@ -4346,7 +5204,7 @@ fn check_block_inner(
                                             err(diags, "duplicate_binding", stmt.line, ctx.func, format!("duplicate binding `{bname}` in pattern `{ename}.{vname}`"));
                                         } else {
                                             insert_var(
-                                                &mut body_env,
+                                                env,
                                                 bname.clone(),
                                                 VarState {
                                                     inferred_collection: None,
@@ -4387,6 +5245,7 @@ fn check_block_inner(
                             &covered,
                             &info.mono.concrete_structs,
                             &info.mono.concrete_enums,
+                            &info.type_props,
                         ) {
                             linear_error(
                                 diags,
@@ -4400,23 +5259,32 @@ fn check_block_inner(
                         }
                     }
                 }
-                let body_ret = check_block(body, &mut body_env, &loop_ctx, diags, info);
-                if !body_ret {
-                    check_loop_local_linear(&body_env, loop_block_id, loop_ctx.loop_depth, stmt.line, ctx, "`while let` loop", diags, info);
+                let body_ret = check_block(body, env, &loop_ctx, diags, info);
+                let body_delta = if !body_ret {
+                    let body_touched = env.touched_keys_since(&body_tx);
+                    check_loop_local_linear_touched(env, &body_touched, loop_block_id, loop_ctx.loop_depth, stmt.line, ctx, "`while let` loop", diags, info);
                     if !block_always_exits_loop(body) {
-                        check_loop_refined_linear_overwrite(loop_ctx.loop_depth, &body_env, stmt.line, ctx, diags, info);
-                        propagate_branch_env(env, &body_env, ctx.loop_depth, info);
+                        check_loop_refined_linear_overwrite_touched(loop_ctx.loop_depth, env, &body_touched, stmt.line, ctx, diags, info);
+                        Some(capture_branch_delta_from_touched(env, body_touched, ctx.loop_depth))
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                env.rollback_tx(body_tx);
+                if let Some(ref delta) = body_delta {
+                    apply_branch_delta(env, delta, info);
                 }
                 propagate_loop_breaks(&loop_breaks, env, ctx, info);
             }
             StmtKind::For(var, iter, invariants, body) => {
                 if matches!(iter.kind, ExprKind::MethodCall(..) | ExprKind::Pipe(..)) {
-                    info.text_uses.insert(iter.id, library::Use::Loop);
+                    info.insert_text_use(iter.id, library::Use::Loop);
                 }
                 let viewed_target = if let ExprKind::MethodCall(base, method, _) = &iter.kind {
                     if method == "view" {
-                        info.view_loop_iters.insert(iter.id);
+                        info.insert_view_loop_iter(iter.id);
                         root_var_name(base)
                             .and_then(|n| env.get(n).map(|st| (n.to_string(), st.created_block_id)))
                     } else {
@@ -4434,10 +5302,10 @@ fn check_block_inner(
                     }
                 };
                 let loop_block_id = info.alloc_block_id();
-                let mut body_env = env.clone();
+                let body_tx = env.begin_tx();
                 let var_reg = if elem_ty.is_scalar() { 0 } else { ireg };
                 insert_var(
-                    &mut body_env,
+                    env,
                     var.clone(),
                     VarState {
                         inferred_collection: None,
@@ -4468,24 +5336,36 @@ fn check_block_inner(
                 if let Some(target) = viewed_target.clone() {
                     info.viewed_vars.push(target);
                 }
-                let inv_ctx = CheckCtx { in_spec: true, in_ensures: true, ..*ctx };
-                let mut inv_env = body_env.clone();
-                for inv in invariants {
-                    let (ity, _) = check_expr(inv, Some(&Type::Bool), &mut inv_env, &inv_ctx, diags, info);
-                    if !ity.matches(&Type::Bool) {
-                        err(diags, "type_mismatch", inv.line, ctx.func, format!("invariant clause must be bool, got {}", ity.display()));
+                if !invariants.is_empty() {
+                    let inv_ctx = CheckCtx { in_spec: true, in_ensures: true, ..*ctx };
+                    let inv_tx = env.begin_tx();
+                    for inv in invariants {
+                        let (ity, _) = check_expr(inv, Some(&Type::Bool), env, &inv_ctx, diags, info);
+                        if !ity.matches(&Type::Bool) {
+                            err(diags, "type_mismatch", inv.line, ctx.func, format!("invariant clause must be bool, got {}", ity.display()));
+                        }
                     }
+                    env.rollback_tx(inv_tx);
                 }
-                let body_ret = check_block(body, &mut body_env, &loop_ctx, diags, info);
+                let body_ret = check_block(body, env, &loop_ctx, diags, info);
                 if viewed_target.is_some() {
                     info.viewed_vars.pop();
                 }
-                if !body_ret {
-                    check_loop_local_linear(&body_env, loop_block_id, loop_ctx.loop_depth, stmt.line, ctx, "`for` loop", diags, info);
+                let body_delta = if !body_ret {
+                    let body_touched = env.touched_keys_since(&body_tx);
+                    check_loop_local_linear_touched(env, &body_touched, loop_block_id, loop_ctx.loop_depth, stmt.line, ctx, "`for` loop", diags, info);
                     if !block_always_exits_loop(body) {
-                        check_loop_refined_linear_overwrite(loop_ctx.loop_depth, &body_env, stmt.line, ctx, diags, info);
-                        propagate_branch_env(env, &body_env, ctx.loop_depth, info);
+                        check_loop_refined_linear_overwrite_touched(loop_ctx.loop_depth, env, &body_touched, stmt.line, ctx, diags, info);
+                        Some(capture_branch_delta_from_touched(env, body_touched, ctx.loop_depth))
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                env.rollback_tx(body_tx);
+                if let Some(ref delta) = body_delta {
+                    apply_branch_delta(env, delta, info);
                 }
                 propagate_loop_breaks(&loop_breaks, env, ctx, info);
             }
@@ -4521,9 +5401,9 @@ fn check_block_inner(
                     Type::I64
                 };
                 let loop_block_id = info.alloc_block_id();
-                let mut body_env = env.clone();
+                let body_tx = env.begin_tx();
                 insert_var(
-                    &mut body_env,
+                    env,
                     var.clone(),
                     VarState {
                         inferred_collection: None,
@@ -4543,13 +5423,16 @@ fn check_block_inner(
                         binding_id: info.alloc_binding_id(),
                     },
                 );
-                let inv_ctx = CheckCtx { in_spec: true, in_ensures: true, ..*ctx };
-                let mut inv_env = body_env.clone();
-                for inv in invariants {
-                    let (ity, _) = check_expr(inv, Some(&Type::Bool), &mut inv_env, &inv_ctx, diags, info);
-                    if !ity.matches(&Type::Bool) {
-                        err(diags, "type_mismatch", inv.line, ctx.func, format!("invariant clause must be bool, got {}", ity.display()));
+                if !invariants.is_empty() {
+                    let inv_ctx = CheckCtx { in_spec: true, in_ensures: true, ..*ctx };
+                    let inv_tx = env.begin_tx();
+                    for inv in invariants {
+                        let (ity, _) = check_expr(inv, Some(&Type::Bool), env, &inv_ctx, diags, info);
+                        if !ity.matches(&Type::Bool) {
+                            err(diags, "type_mismatch", inv.line, ctx.func, format!("invariant clause must be bool, got {}", ity.display()));
+                        }
                     }
+                    env.rollback_tx(inv_tx);
                 }
                 let loop_breaks = std::cell::RefCell::new(HashMap::new());
                 let loop_ctx = CheckCtx {
@@ -4559,13 +5442,22 @@ fn check_block_inner(
                     loop_breaks: Some(&loop_breaks),
                     ..*ctx
                 };
-                let body_ret = check_block(body, &mut body_env, &loop_ctx, diags, info);
-                if !body_ret {
-                    check_loop_local_linear(&body_env, loop_block_id, loop_ctx.loop_depth, stmt.line, ctx, "`for` loop", diags, info);
+                let body_ret = check_block(body, env, &loop_ctx, diags, info);
+                let body_delta = if !body_ret {
+                    let body_touched = env.touched_keys_since(&body_tx);
+                    check_loop_local_linear_touched(env, &body_touched, loop_block_id, loop_ctx.loop_depth, stmt.line, ctx, "`for` loop", diags, info);
                     if !block_always_exits_loop(body) {
-                        check_loop_refined_linear_overwrite(loop_ctx.loop_depth, &body_env, stmt.line, ctx, diags, info);
-                        propagate_branch_env(env, &body_env, ctx.loop_depth, info);
+                        check_loop_refined_linear_overwrite_touched(loop_ctx.loop_depth, env, &body_touched, stmt.line, ctx, diags, info);
+                        Some(capture_branch_delta_from_touched(env, body_touched, ctx.loop_depth))
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                env.rollback_tx(body_tx);
+                if let Some(ref delta) = body_delta {
+                    apply_branch_delta(env, delta, info);
                 }
                 propagate_loop_breaks(&loop_breaks, env, ctx, info);
             }
@@ -4596,10 +5488,10 @@ fn check_block_inner(
                                     .borrow_mut()
                                     .entry(st.binding_id)
                                     .and_modify(|e| {
-                                        e.0 = merge_type(&e.0, &st.ty);
-                                        e.1 = e.1 || written_here;
+                                        e.1 = merge_type(&e.1, &st.ty);
+                                        e.2 = e.2 || written_here;
                                     })
-                                    .or_insert_with(|| (st.ty.clone(), written_here));
+                                    .or_insert_with(|| (display_var_name(name).to_owned(), st.ty.clone(), written_here));
                             }
                         }
                     }
@@ -4615,28 +5507,23 @@ fn check_block_inner(
             }
             StmtKind::Match(scrutinee, arms) => {
                 let (sty, sreg) = check_expr(scrutinee, None, env, ctx, diags, info);
-                if is_linear(&sty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                if is_linear(&sty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                     if let ExprKind::Var(v) = &scrutinee.kind {
                         move_var_in_env(v, stmt.line, true, env, ctx, diags);
                     }
                 }
-                let outer_keys: Vec<(String, usize)> = env
-                    .iter()
-                    .filter(|(k, _)| !k.starts_with('\0'))
-                    .map(|(k, v)| (k.clone(), v.binding_id))
-                    .collect();
                 let mut covered_variants: HashSet<String> = HashSet::new();
                 let mut covered_bools: HashSet<bool> = HashSet::new();
                 let mut has_wildcard = false;
                 let mut all_ret = !arms.is_empty();
-                let mut non_ret_moves: Vec<HashMap<usize, bool>> = Vec::new();
-                let mut fallthrough_envs: Vec<HashMap<String, VarState>> = Vec::new();
+                let mut non_ret_moves: Vec<HashMap<usize, (String, bool)>> = Vec::new();
+                let mut fallthrough_deltas: Vec<BranchDelta> = Vec::new();
 
                 for arm in arms {
                     let arm_block_id = info.alloc_block_id();
                     let arm_moved = std::cell::RefCell::new(HashMap::new());
                     let arm_ctx = CheckCtx { block_id: arm_block_id, moved_outer: Some(&arm_moved), ..*ctx };
-                    let mut arm_env = env.clone();
+                    let arm_tx = env.begin_tx();
                     match &arm.pattern {
                         Pattern::Wildcard => {
                             if !ctx.in_spec
@@ -4645,6 +5532,7 @@ fn check_block_inner(
                                     &covered_variants,
                                     &info.mono.concrete_structs,
                                     &info.mono.concrete_enums,
+                                    &info.type_props,
                                 )
                             {
                                 linear_error(
@@ -4689,14 +5577,14 @@ fn check_block_inner(
                                         err(diags, "arity_mismatch", arm.line, ctx.func, format!("variant `Result.{vname}` has 1 payload, pattern binds {}", binds.len()));
                                     } else {
                                         let breg = if bty.is_scalar() { 0 } else { sreg };
-                                        let linear = is_linear(bty, &info.mono.concrete_structs, &info.mono.concrete_enums);
+                                        let linear = is_linear(bty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
                                         if binds[0] == "_" {
                                             if linear {
                                                 linear_error(diags, arm.line, ctx.func, ctx.current_module, bty, info, format!("cannot discard linear payload ({}) with `_`", bty.display()));
                                             }
                                         } else {
                                             insert_var(
-                                                &mut arm_env,
+                                                env,
                                                 binds[0].clone(),
                                                 VarState {
                                                     inferred_collection: None,
@@ -4735,14 +5623,14 @@ fn check_block_inner(
                                             err(diags, "arity_mismatch", arm.line, ctx.func, format!("variant `Option.Some` has 1 payload, pattern binds {}", binds.len()));
                                         } else {
                                             let breg = if inner_ty.is_scalar() { 0 } else { sreg };
-                                            let linear = is_linear(inner_ty, &info.mono.concrete_structs, &info.mono.concrete_enums);
+                                            let linear = is_linear(inner_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
                                             if binds[0] == "_" {
                                                 if linear {
                                                     linear_error(diags, arm.line, ctx.func, ctx.current_module, inner_ty, info, format!("cannot discard linear payload ({}) with `_`", inner_ty.display()));
                                                 }
                                             } else {
                                                 insert_var(
-                                                    &mut arm_env,
+                                                    env,
                                                     binds[0].clone(),
                                                     VarState {
                                                         inferred_collection: None,
@@ -4797,7 +5685,7 @@ fn check_block_inner(
                                         let mut seen_binds: HashSet<&str> = HashSet::new();
                                         for (bname, bty) in binds.iter().zip(&vdef.fields) {
                                             let breg = if bty.is_scalar() { 0 } else { sreg };
-                                            let linear = is_linear(bty, &info.mono.concrete_structs, &info.mono.concrete_enums);
+                                            let linear = is_linear(bty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
                                             if bname == "_" {
                                                 if linear {
                                                     linear_error(diags, arm.line, ctx.func, ctx.current_module, bty, info, format!("cannot discard linear payload ({}) with `_`", bty.display()));
@@ -4806,7 +5694,7 @@ fn check_block_inner(
                                                 err(diags, "duplicate_binding", arm.line, ctx.func, format!("duplicate binding `{bname}` in pattern `{ename}.{vname}`"));
                                             } else {
                                                 insert_var(
-                                                    &mut arm_env,
+                                                    env,
                                                     bname.clone(),
                                                     VarState {
                                                         inferred_collection: None,
@@ -4839,14 +5727,16 @@ fn check_block_inner(
                             }
                         },
                     }
-                    let arm_ret = check_block(&arm.body, &mut arm_env, &arm_ctx, diags, info);
+                    let arm_ret = check_block(&arm.body, env, &arm_ctx, diags, info);
                     let arm_div = arm_ret || block_does_not_fallthrough(&arm.body);
                     if !arm_div {
-                        check_block_local_linear(&arm_env, arm_block_id, arm.line, ctx, "`match` arm", diags, info);
+                        let touched = env.touched_keys_since(&arm_tx);
+                        check_block_local_linear_touched(env, &touched, arm_block_id, arm.line, ctx, "`match` arm", diags, info);
                         all_ret = false;
                         non_ret_moves.push(arm_moved.into_inner());
-                        fallthrough_envs.push(arm_env);
+                        fallthrough_deltas.push(capture_branch_delta_from_touched(env, touched, ctx.loop_depth));
                     }
+                    env.rollback_tx(arm_tx);
                 }
 
                 if !has_wildcard {
@@ -4890,32 +5780,10 @@ fn check_block_inner(
                 if all_ret {
                     return true;
                 }
-                for fenv in &fallthrough_envs {
-                    propagate_branch_env(env, fenv, ctx.loop_depth, info);
+                for delta in &fallthrough_deltas {
+                    apply_branch_delta(env, delta, info);
                 }
-                for (k, orig_id) in outer_keys {
-                    let orig_moved = env[&k].moved;
-                    let states: Vec<bool> = non_ret_moves
-                        .iter()
-                        .map(|m| m.get(&orig_id).copied().unwrap_or(orig_moved))
-                        .collect();
-                    let any_m = states.iter().any(|&m| m);
-                    let all_m = states.iter().all(|&m| m);
-                    if any_m != all_m && env[&k].linear {
-                        err(diags, "linear_branch_mismatch", stmt.line, ctx.func, format!("linear value `{k}` consumed in only some `match` arms"));
-                    }
-                    if let Some(st) = env.get_mut(&k) {
-                        if orig_moved && !any_m {
-                            st.live_loop_depth = ctx.loop_depth;
-                        }
-                        st.moved = any_m;
-                    }
-                    if any_m != orig_moved || non_ret_moves.iter().any(|m| m.contains_key(&orig_id)) {
-                        if let Some(parent) = ctx.moved_outer {
-                            parent.borrow_mut().insert(orig_id, any_m);
-                        }
-                    }
-                }
+                merge_multi_branch_moves(env, &non_ret_moves, stmt.line, ctx, "only some `match` arms", diags);
             }
             StmtKind::Arena(body) | StmtKind::Handle(_, _, body) | StmtKind::Block(body) => {
                 let mut needs = ctx.needs.to_vec();
@@ -4927,34 +5795,24 @@ fn check_block_inner(
                 let inner_block_id = info.alloc_block_id();
                 let inner_moved = std::cell::RefCell::new(HashMap::new());
                 let inner_ctx = CheckCtx { needs: &needs, arena_depth: ctx.arena_depth + usize::from(arena), block_id: inner_block_id, moved_outer: Some(&inner_moved), ..*ctx };
-                let outer_keys: Vec<(String, usize)> = env
-                    .iter()
-                    .filter(|(k, _)| !k.starts_with('\0'))
-                    .map(|(k, v)| (k.clone(), v.binding_id))
-                    .collect();
-                let mut inner_env = env.clone();
-                let ret = check_block(body, &mut inner_env, &inner_ctx, diags, info);
+                let inner_tx = env.begin_tx();
+                let ret = check_block(body, env, &inner_ctx, diags, info);
                 if ret {
+                    env.rollback_tx(inner_tx);
                     return true;
                 }
-                if !block_does_not_fallthrough(body) {
-                    propagate_branch_env(env, &inner_env, ctx.loop_depth, info);
+                let touched = env.touched_keys_since(&inner_tx);
+                check_block_local_linear_touched(env, &touched, inner_block_id, stmt.line, ctx, if arena { "`arena` block" } else { "`handle` block" }, diags, info);
+                let delta = if !block_does_not_fallthrough(body) {
+                    Some(capture_branch_delta_from_touched(env, touched, ctx.loop_depth))
+                } else {
+                    None
+                };
+                env.rollback_tx(inner_tx);
+                if let Some(ref delta) = delta {
+                    apply_branch_delta(env, delta, info);
                 }
-                check_block_local_linear(&inner_env, inner_block_id, stmt.line, ctx, if arena { "`arena` block" } else { "`handle` block" }, diags, info);
-                let imap = inner_moved.borrow();
-                for (k, orig_id) in outer_keys {
-                    if let Some(&m) = imap.get(&orig_id) {
-                        if let Some(outer_st) = env.get_mut(&k) {
-                            if outer_st.moved && !m {
-                                outer_st.live_loop_depth = ctx.loop_depth;
-                            }
-                            outer_st.moved = m;
-                        }
-                        if let Some(parent) = ctx.moved_outer {
-                            parent.borrow_mut().insert(orig_id, m);
-                        }
-                    }
-                }
+                apply_single_block_moves(env, &inner_moved.borrow(), ctx);
             }
             StmtKind::Scope(body) => {
                 if !has_async_or_par(ctx.needs, info) {
@@ -4963,34 +5821,24 @@ fn check_block_inner(
                 let inner_block_id = info.alloc_block_id();
                 let inner_moved = std::cell::RefCell::new(HashMap::new());
                 let inner_ctx = CheckCtx { scope_depth: ctx.scope_depth + 1, block_id: inner_block_id, moved_outer: Some(&inner_moved), ..*ctx };
-                let outer_keys: Vec<(String, usize)> = env
-                    .iter()
-                    .filter(|(k, _)| !k.starts_with('\0'))
-                    .map(|(k, v)| (k.clone(), v.binding_id))
-                    .collect();
-                let mut inner_env = env.clone();
-                let ret = check_block(body, &mut inner_env, &inner_ctx, diags, info);
+                let inner_tx = env.begin_tx();
+                let ret = check_block(body, env, &inner_ctx, diags, info);
                 if ret {
+                    env.rollback_tx(inner_tx);
                     return true;
                 }
-                if !block_does_not_fallthrough(body) {
-                    propagate_branch_env(env, &inner_env, ctx.loop_depth, info);
+                let touched = env.touched_keys_since(&inner_tx);
+                check_block_local_linear_touched(env, &touched, inner_block_id, stmt.line, ctx, "`scope` block", diags, info);
+                let delta = if !block_does_not_fallthrough(body) {
+                    Some(capture_branch_delta_from_touched(env, touched, ctx.loop_depth))
+                } else {
+                    None
+                };
+                env.rollback_tx(inner_tx);
+                if let Some(ref delta) = delta {
+                    apply_branch_delta(env, delta, info);
                 }
-                check_block_local_linear(&inner_env, inner_block_id, stmt.line, ctx, "`scope` block", diags, info);
-                let imap = inner_moved.borrow();
-                for (k, orig_id) in outer_keys {
-                    if let Some(&m) = imap.get(&orig_id) {
-                        if let Some(outer_st) = env.get_mut(&k) {
-                            if outer_st.moved && !m {
-                                outer_st.live_loop_depth = ctx.loop_depth;
-                            }
-                            outer_st.moved = m;
-                        }
-                        if let Some(parent) = ctx.moved_outer {
-                            parent.borrow_mut().insert(orig_id, m);
-                        }
-                    }
-                }
+                apply_single_block_moves(env, &inner_moved.borrow(), ctx);
             }
             StmtKind::Lock { mutex, binding, is_mut, body } => {
                 if ctx.in_spec {
@@ -5032,18 +5880,13 @@ fn check_block_inner(
                 let bind_block_id = info.alloc_block_id();
                 let body_block_id = info.alloc_block_id();
                 if !*is_mut {
-                    info.readonly_lock_block_ids.insert(bind_block_id);
+                    info.insert_readonly_lock_block(bind_block_id);
                 }
                 let inner_moved = std::cell::RefCell::new(HashMap::new());
                 let inner_ctx = CheckCtx { block_id: body_block_id, moved_outer: Some(&inner_moved), ..*ctx };
-                let outer_keys: Vec<(String, usize)> = env
-                    .iter()
-                    .filter(|(k, _)| !k.starts_with('\0'))
-                    .map(|(k, v)| (k.clone(), v.binding_id))
-                    .collect();
-                let mut inner_env = env.clone();
+                let inner_tx = env.begin_tx();
                 insert_var(
-                    &mut inner_env,
+                    env,
                     binding.clone(),
                     VarState {
                         inferred_collection: None,
@@ -5063,31 +5906,26 @@ fn check_block_inner(
                         binding_id: info.alloc_binding_id(),
                     },
                 );
-                let ret = check_block(body, &mut inner_env, &inner_ctx, diags, info);
+                let ret = check_block(body, env, &inner_ctx, diags, info);
                 if pushed {
                     info.locked_targets.pop();
                 }
                 if ret {
+                    env.rollback_tx(inner_tx);
                     return true;
                 }
-                if !block_does_not_fallthrough(body) {
-                    propagate_branch_env(env, &inner_env, ctx.loop_depth, info);
+                let touched = env.touched_keys_since(&inner_tx);
+                check_block_local_linear_touched(env, &touched, body_block_id, stmt.line, ctx, "`lock` block", diags, info);
+                let delta = if !block_does_not_fallthrough(body) {
+                    Some(capture_branch_delta_from_touched(env, touched, ctx.loop_depth))
+                } else {
+                    None
+                };
+                env.rollback_tx(inner_tx);
+                if let Some(ref delta) = delta {
+                    apply_branch_delta(env, delta, info);
                 }
-                check_block_local_linear(&inner_env, body_block_id, stmt.line, ctx, "`lock` block", diags, info);
-                let imap = inner_moved.borrow();
-                for (k, orig_id) in outer_keys {
-                    if let Some(&m) = imap.get(&orig_id) {
-                        if let Some(outer_st) = env.get_mut(&k) {
-                            if outer_st.moved && !m {
-                                outer_st.live_loop_depth = ctx.loop_depth;
-                            }
-                            outer_st.moved = m;
-                        }
-                        if let Some(parent) = ctx.moved_outer {
-                            parent.borrow_mut().insert(orig_id, m);
-                        }
-                    }
-                }
+                apply_single_block_moves(env, &inner_moved.borrow(), ctx);
             }
             StmtKind::Spawn(fname, args) => {
                 if ctx.scope_depth == 0 {
@@ -5097,7 +5935,7 @@ fn check_block_inner(
                     err(diags, "missing_capability", stmt.line, ctx.func, "`spawn` requires `needs { async }` or `needs { par }` on enclosing function");
                 }
                 let resolved = info.resolve_func_name(fname, ctx);
-                let Some(callee) = resolved.as_deref().and_then(|r| info.mono.concrete_funcs.get(r)).cloned() else {
+                let Some(callee) = resolved.as_deref().and_then(|r| info.mono.concrete_funcs.get_arc(r)) else {
                     if info.priv_func_names.contains(fname) {
                         err(diags, "private_function", stmt.line, ctx.func, format!("cannot call private function `{fname}` outside its defining module"));
                     } else {
@@ -5125,11 +5963,9 @@ fn check_block_inner(
                     if !aty.matches(&param.ty) {
                         err(diags, "type_mismatch", arg.expr.line, ctx.func, format!("arg `{}` to `{fname}` expects {}, got {}", param.name, param.ty.display(), aty.display()));
                     }
-                    let mut v1 = HashSet::new();
-                    let mut v2 = HashSet::new();
                     if param.is_mut
-                        || contains_shared_mut_collection(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums, &mut v1)
-                        || contains_shared_mut_collection(&param.ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &mut v2)
+                        || contains_shared_mut_collection(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props)
+                        || contains_shared_mut_collection(&param.ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props)
                     {
                         err(
                             diags,
@@ -5150,7 +5986,7 @@ fn check_block_inner(
                         if let ExprKind::Var(v) = &arg.expr.kind {
                             move_var_in_env(v, arg.expr.line, true, env, ctx, diags);
                         }
-                        if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                        if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                             info.in_flight_linear.push(ctx.loop_depth);
                         }
                     }
@@ -5167,38 +6003,57 @@ fn check_block_inner(
                     moved_outer: Some(&moved_track),
                     ..*ctx
                 };
-                let mut defer_env = env.clone();
-                let _ = check_block(body, &mut defer_env, &defer_ctx, diags, info);
-                check_block_local_linear(&defer_env, defer_block_id, stmt.line, ctx, "`defer`", diags, info);
-                propagate_branch_env(env, &defer_env, ctx.loop_depth, info);
+                let defer_tx = env.begin_tx();
+                let _ = check_block(body, env, &defer_ctx, diags, info);
+                let touched = env.touched_keys_since(&defer_tx);
+                check_block_local_linear_touched(env, &touched, defer_block_id, stmt.line, ctx, "`defer`", diags, info);
+                let delta = capture_branch_delta_from_touched(env, touched, ctx.loop_depth);
+                env.rollback_tx(defer_tx);
+                apply_branch_delta(env, &delta, info);
                 let moved_map = moved_track.borrow();
-                for (name, st) in env.iter_mut() {
-                    if name.starts_with('\0') {
-                        continue;
-                    }
-                    if let Some(&m) = moved_map.get(&st.binding_id) {
-                        if st.linear {
-                            st.deferred_moved = true;
-                        }
-                        if st.linear && !m {
+                if !moved_map.is_empty() {
+                    let mut affected: Vec<(usize, String, bool)> = moved_map
+                        .iter()
+                        .filter(|(_, (name, _))| !name.starts_with('\0'))
+                        .map(|(&id, (name, m))| (id, name.clone(), *m))
+                        .collect();
+                    affected.sort_unstable_by_key(|(id, _, _)| *id);
+                    for (orig_id, name, m) in affected {
+                        let Some((is_lin, orig_moved, orig_deferred, ty_clone)) = env
+                            .get(&name)
+                            .filter(|st| st.binding_id == orig_id)
+                            .map(|st| (st.linear, st.moved, st.deferred_moved, st.ty.clone()))
+                        else {
+                            continue;
+                        };
+                        let next_moved = if is_lin && !m {
                             linear_error(
                                 diags,
                                 stmt.line,
                                 ctx.func,
                                 ctx.current_module,
-                                &st.ty,
+                                &ty_clone,
                                 info,
-                                format!("linear value `{name}` ({}) reassigned in `defer` was never consumed", st.ty.display()),
+                                format!("linear value `{name}` ({}) reassigned in `defer` was never consumed", ty_clone.display()),
                             );
-                            st.moved = true;
-                            if let Some(parent) = ctx.moved_outer {
-                                parent.borrow_mut().insert(st.binding_id, true);
-                            }
+                            true
                         } else {
-                            st.moved = m;
-                            if let Some(parent) = ctx.moved_outer {
-                                parent.borrow_mut().insert(st.binding_id, m);
+                            m
+                        };
+                        let needs_deferred = is_lin && !orig_deferred;
+                        let needs_moved = next_moved != orig_moved;
+                        if needs_deferred || needs_moved {
+                            if let Some(st) = env.get_mut(&name) {
+                                if needs_deferred {
+                                    st.deferred_moved = true;
+                                }
+                                if needs_moved {
+                                    st.moved = next_moved;
+                                }
                             }
+                        }
+                        if let Some(parent) = ctx.moved_outer {
+                            parent.borrow_mut().insert(orig_id, (name, next_moved));
                         }
                     }
                 }
@@ -5210,7 +6065,7 @@ fn check_block_inner(
                 let (ty, region) = match opt {
                     Some(e) => {
                         let (t, r) = check_expr(e, Some(ctx.ret_ty), env, ctx, diags, info);
-                        if !ctx.in_spec && is_linear(&t, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                        if !ctx.in_spec && is_linear(&t, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                             if let ExprKind::Var(v) = &e.kind {
                                 if let Some(st) = env.get_mut(v) {
                                     if st.scoped {
@@ -5225,7 +6080,7 @@ fn check_block_inner(
                                         );
                                     } else {
                                         if let Some(track) = ctx.moved_outer {
-                                            track.borrow_mut().insert(st.binding_id, true);
+                                            track.borrow_mut().insert(st.binding_id, (v.clone(), true));
                                         }
                                         st.moved = true;
                                     }
@@ -5251,7 +6106,7 @@ fn check_block_inner(
             }
             StmtKind::Expr(e) => {
                 let (ty, _) = check_expr(e, None, env, ctx, diags, info);
-                if is_linear(&ty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                if is_linear(&ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                     linear_error(diags, stmt.line, ctx.func, ctx.current_module, &ty, info, format!("discarded linear value of type {}", ty.display()));
                 } else if matches!(ty, Type::Result(_, _)) {
                     let message = format!("unused Result value of type {} must be handled", ty.display());
@@ -5449,7 +6304,7 @@ fn extract_field_chain(expr: &Expr) -> Option<(&str, Vec<&str>)> {
 fn lookup_field_type(
     ty: &Type,
     fields: &[&str],
-    structs: &HashMap<String, StructDef>,
+    structs: &HashMap<String, Arc<StructDef>>,
 ) -> Option<Type> {
     if fields.is_empty() {
         return Some(ty.clone());
@@ -5505,81 +6360,399 @@ fn refine_tuple_field_type(ty: &Type, fields: &[&str], leaf: &Type) -> Option<Ty
     None
 }
 
-fn propagate_branch_env(
-    dst: &mut HashMap<String, VarState>,
-    src: &HashMap<String, VarState>,
+struct BranchDelta {
+    touched: Vec<String>,
+    by_id: HashMap<usize, (Type, bool, usize)>,
+}
+
+fn capture_branch_delta(env: &VarEnv, tx: &VarEnvTx, max_depth: usize) -> BranchDelta {
+    let touched = env.touched_keys_since(tx);
+    capture_branch_delta_from_touched(env, touched, max_depth)
+}
+
+fn capture_branch_delta_from_touched(
+    env: &VarEnv,
+    touched: Vec<String>,
     max_depth: usize,
-    info: &mut CheckInfo,
-) {
-    let mut src_by_id: HashMap<usize, (&Type, bool, usize)> = HashMap::new();
-    for st in src.values() {
-        let depth = if max_depth > 0 { st.assigned_linear_depth.min(max_depth) } else { 0 };
-        src_by_id
-            .entry(st.binding_id)
-            .and_modify(|e| {
-                e.1 = e.1 || st.linear;
-                e.2 = e.2.max(depth);
-            })
-            .or_insert((&st.ty, st.linear, depth));
+) -> BranchDelta {
+    if touched.is_empty() {
+        return BranchDelta {
+            touched,
+            by_id: HashMap::new(),
+        };
     }
-    for st in dst.values_mut() {
-        if let Some((sty, slinear, sdepth)) = src_by_id.get(&st.binding_id) {
-            let merged = merge_type(&st.ty, sty);
-            if merged != st.ty {
-                st.ty = merged;
-                if let Some(origin) = st.inferred_collection {
-                    set_refined_origin(origin, &st.ty, info);
+    let mut by_id: HashMap<usize, (Type, bool, usize)> = HashMap::with_capacity(touched.len());
+    for k in &touched {
+        if let Some(st) = env.get(k) {
+            let depth = if max_depth > 0 { st.assigned_linear_depth.min(max_depth) } else { 0 };
+            by_id
+                .entry(st.binding_id)
+                .and_modify(|e| {
+                    e.0 = merge_type(&e.0, &st.ty);
+                    e.1 = e.1 || st.linear;
+                    e.2 = e.2.max(depth);
+                })
+                .or_insert((st.ty.clone(), st.linear, depth));
+        }
+    }
+    BranchDelta { touched, by_id }
+}
+
+fn apply_branch_delta(env: &mut VarEnv, delta: &BranchDelta, info: &mut CheckInfo) {
+    if delta.by_id.is_empty() {
+        return;
+    }
+    for k in &delta.touched {
+        if let Some(st) = env.get(k) {
+            if let Some((sty, slinear, sdepth)) = delta.by_id.get(&st.binding_id) {
+                let merged = merge_type(&st.ty, sty);
+                let needs_ty = merged != st.ty;
+                let needs_linear = *slinear && !st.linear;
+                let needs_depth = *sdepth > st.assigned_linear_depth;
+                if needs_ty || needs_linear || needs_depth {
+                    if let Some(dst) = env.get_mut(k) {
+                        if needs_ty {
+                            dst.ty = merged;
+                            if let Some(origin) = dst.inferred_collection {
+                                set_refined_origin(origin, &dst.ty, info);
+                            }
+                        }
+                        if needs_linear {
+                            dst.linear = true;
+                        }
+                        if needs_depth {
+                            dst.assigned_linear_depth = *sdepth;
+                        }
+                    }
                 }
             }
-            if *slinear {
-                st.linear = true;
-            }
-            st.assigned_linear_depth = st.assigned_linear_depth.max(*sdepth);
         }
     }
 }
 
-fn propagate_assigned_linear_depth(
-    dst: &mut HashMap<String, VarState>,
-    src: &HashMap<String, VarState>,
+struct AssignedDepthDelta {
+    touched: Vec<String>,
+    by_id: HashMap<usize, usize>,
+}
+
+fn capture_assigned_linear_depths(
+    env: &VarEnv,
+    touched: &[String],
     max_depth: usize,
-) {
-    if max_depth == 0 {
-        return;
+) -> AssignedDepthDelta {
+    if max_depth == 0 || touched.is_empty() {
+        return AssignedDepthDelta {
+            touched: Vec::new(),
+            by_id: HashMap::new(),
+        };
     }
-    let mut src_depth: HashMap<usize, usize> = HashMap::new();
-    for st in src.values() {
-        if st.assigned_linear_depth > 0 {
-            let clamped = st.assigned_linear_depth.min(max_depth);
-            let e = src_depth.entry(st.binding_id).or_insert(0);
-            *e = (*e).max(clamped);
+    let mut by_id: HashMap<usize, usize> = HashMap::new();
+    for k in touched {
+        if let Some(st) = env.get(k) {
+            if st.assigned_linear_depth > 0 {
+                let clamped = st.assigned_linear_depth.min(max_depth);
+                let e = by_id.entry(st.binding_id).or_insert(0);
+                *e = (*e).max(clamped);
+            }
         }
     }
-    for st in dst.values_mut() {
-        if let Some(&d) = src_depth.get(&st.binding_id) {
-            st.assigned_linear_depth = st.assigned_linear_depth.max(d);
+    if by_id.is_empty() {
+        return AssignedDepthDelta {
+            touched: Vec::new(),
+            by_id,
+        };
+    }
+    AssignedDepthDelta {
+        touched: touched.to_vec(),
+        by_id,
+    }
+}
+
+fn apply_assigned_linear_depths(env: &mut VarEnv, delta: &AssignedDepthDelta) {
+    if delta.by_id.is_empty() {
+        return;
+    }
+    for k in &delta.touched {
+        if let Some(st) = env.get(k) {
+            if let Some(&d) = delta.by_id.get(&st.binding_id) {
+                if d > st.assigned_linear_depth {
+                    if let Some(dst) = env.get_mut(k) {
+                        dst.assigned_linear_depth = dst.assigned_linear_depth.max(d);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn merge_two_branch_moves(
+    env: &mut VarEnv,
+    t_map: &HashMap<usize, (String, bool)>,
+    e_map: &HashMap<usize, (String, bool)>,
+    t_div: bool,
+    e_div: bool,
+    line: usize,
+    ctx: &CheckCtx,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if t_map.is_empty() && e_map.is_empty() {
+        return;
+    }
+    let mut affected: Vec<(usize, String)> = Vec::with_capacity(t_map.len() + e_map.len());
+    for (&id, (k, _)) in t_map {
+        if !k.starts_with('\0') {
+            affected.push((id, k.clone()));
+        }
+    }
+    for (&id, (k, _)) in e_map {
+        if !k.starts_with('\0') && !t_map.contains_key(&id) {
+            affected.push((id, k.clone()));
+        }
+    }
+    affected.sort_unstable_by_key(|(id, _)| *id);
+    for (orig_id, k) in affected {
+        let Some((orig_moved, is_lin)) = env
+            .get(&k)
+            .filter(|st| st.binding_id == orig_id)
+            .map(|st| (st.moved, st.linear))
+        else {
+            continue;
+        };
+        let tm = t_map.get(&orig_id).map(|(_, m)| *m).unwrap_or(orig_moved);
+        let em = e_map.get(&orig_id).map(|(_, m)| *m).unwrap_or(orig_moved);
+        if !t_div && !e_div && tm != em && is_lin {
+            err(diags, "linear_branch_mismatch", line, ctx.func, format!("linear value `{k}` consumed in only one branch of `if`"));
+        }
+        let merged = if t_div { em } else if e_div { tm } else { tm || em };
+        if merged != orig_moved {
+            if let Some(st) = env.get_mut(&k) {
+                if orig_moved && !merged {
+                    st.live_loop_depth = ctx.loop_depth;
+                }
+                st.moved = merged;
+            }
+        }
+        if let Some(parent) = ctx.moved_outer {
+            parent.borrow_mut().insert(orig_id, (k, merged));
+        }
+    }
+}
+
+fn merge_multi_branch_moves(
+    env: &mut VarEnv,
+    non_ret_moves: &[HashMap<usize, (String, bool)>],
+    line: usize,
+    ctx: &CheckCtx,
+    msg_suffix: &str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if non_ret_moves.is_empty() || non_ret_moves.iter().all(|m| m.is_empty()) {
+        return;
+    }
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut affected: Vec<(usize, String)> = Vec::new();
+    for m in non_ret_moves {
+        for (&id, (k, _)) in m {
+            if !k.starts_with('\0') && seen.insert(id) {
+                affected.push((id, k.clone()));
+            }
+        }
+    }
+    affected.sort_unstable_by_key(|(id, _)| *id);
+    for (orig_id, k) in affected {
+        let Some((orig_moved, is_lin)) = env
+            .get(&k)
+            .filter(|st| st.binding_id == orig_id)
+            .map(|st| (st.moved, st.linear))
+        else {
+            continue;
+        };
+        let mut any_m = false;
+        let mut all_m = true;
+        for m in non_ret_moves {
+            let v = m.get(&orig_id).map(|(_, mv)| *mv).unwrap_or(orig_moved);
+            any_m = any_m || v;
+            all_m = all_m && v;
+        }
+        if any_m != all_m && is_lin {
+            err(
+                diags,
+                "linear_branch_mismatch",
+                line,
+                ctx.func,
+                format!("linear value `{k}` consumed in {msg_suffix}"),
+            );
+        }
+        if any_m != orig_moved {
+            if let Some(st) = env.get_mut(&k) {
+                if orig_moved && !any_m {
+                    st.live_loop_depth = ctx.loop_depth;
+                }
+                st.moved = any_m;
+            }
+        }
+        if let Some(parent) = ctx.moved_outer {
+            parent.borrow_mut().insert(orig_id, (k, any_m));
+        }
+    }
+}
+
+fn merge_conditional_moves(
+    env: &mut VarEnv,
+    r_map: &HashMap<usize, (String, bool)>,
+    line: usize,
+    ctx: &CheckCtx,
+    msg_suffix: &str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if r_map.is_empty() {
+        return;
+    }
+    let mut affected: Vec<(usize, String, bool)> = r_map
+        .iter()
+        .filter(|(_, (k, _))| !k.starts_with('\0'))
+        .map(|(&id, (k, m))| (id, k.clone(), *m))
+        .collect();
+    affected.sort_unstable_by_key(|(id, _, _)| *id);
+    for (orig_id, k, rm) in affected {
+        let Some((orig_moved, is_lin)) = env
+            .get(&k)
+            .filter(|st| st.binding_id == orig_id)
+            .map(|st| (st.moved, st.linear))
+        else {
+            continue;
+        };
+        if rm != orig_moved && is_lin {
+            err(
+                diags,
+                "linear_branch_mismatch",
+                line,
+                ctx.func,
+                format!("linear value `{k}` {msg_suffix}"),
+            );
+        }
+        let merged = orig_moved || rm;
+        if merged != orig_moved {
+            if let Some(st) = env.get_mut(&k) {
+                st.moved = merged;
+            }
+        }
+        if let Some(parent) = ctx.moved_outer {
+            parent.borrow_mut().insert(orig_id, (k, merged));
+        }
+    }
+}
+
+fn apply_single_block_moves(
+    env: &mut VarEnv,
+    imap: &HashMap<usize, (String, bool)>,
+    ctx: &CheckCtx,
+) {
+    if imap.is_empty() {
+        return;
+    }
+    let mut affected: Vec<(usize, String, bool)> = imap
+        .iter()
+        .filter(|(_, (k, _))| !k.starts_with('\0'))
+        .map(|(&id, (k, m))| (id, k.clone(), *m))
+        .collect();
+    affected.sort_unstable_by_key(|(id, _, _)| *id);
+    for (orig_id, k, m) in affected {
+        let Some(orig_moved) = env
+            .get(&k)
+            .filter(|st| st.binding_id == orig_id)
+            .map(|st| st.moved)
+        else {
+            continue;
+        };
+        if m != orig_moved {
+            if let Some(outer_st) = env.get_mut(&k) {
+                if orig_moved && !m {
+                    outer_st.live_loop_depth = ctx.loop_depth;
+                }
+                outer_st.moved = m;
+            }
+        }
+        if let Some(parent) = ctx.moved_outer {
+            parent.borrow_mut().insert(orig_id, (k, m));
+        }
+    }
+}
+
+fn apply_true_moves(
+    env: &mut VarEnv,
+    mmap: &HashMap<usize, (String, bool)>,
+    ctx: &CheckCtx,
+) {
+    if mmap.is_empty() {
+        return;
+    }
+    let mut affected: Vec<(usize, String)> = mmap
+        .iter()
+        .filter(|(_, (k, m))| *m && !k.starts_with('\0'))
+        .map(|(&id, (k, _))| (id, k.clone()))
+        .collect();
+    affected.sort_unstable_by_key(|(id, _)| *id);
+    for (orig_id, k) in affected {
+        let Some(orig_moved) = env
+            .get(&k)
+            .filter(|st| st.binding_id == orig_id)
+            .map(|st| st.moved)
+        else {
+            continue;
+        };
+        if !orig_moved {
+            if let Some(st) = env.get_mut(&k) {
+                st.moved = true;
+            }
+        }
+        if let Some(parent) = ctx.moved_outer {
+            parent.borrow_mut().insert(orig_id, (k, true));
         }
     }
 }
 
 fn propagate_loop_breaks(
-    loop_breaks: &std::cell::RefCell<HashMap<usize, (Type, bool)>>,
-    env: &mut HashMap<String, VarState>,
+    loop_breaks: &std::cell::RefCell<HashMap<usize, (String, Type, bool)>>,
+    env: &mut VarEnv,
     ctx: &CheckCtx,
     info: &mut CheckInfo,
 ) {
-    for (bid, (bty, written_here)) in loop_breaks.borrow().iter() {
-        for st in env.values_mut() {
-            if st.binding_id == *bid {
-                let merged = merge_type(&st.ty, bty);
-                if merged != st.ty {
+    let breaks = loop_breaks.borrow();
+    if breaks.is_empty() {
+        return;
+    }
+    let mut affected: Vec<(usize, String, Type, bool)> = breaks
+        .iter()
+        .map(|(&id, (k, ty, w))| (id, k.clone(), ty.clone(), *w))
+        .collect();
+    affected.sort_unstable_by_key(|(id, _, _, _)| *id);
+    for (orig_id, k, bty, written_here) in affected {
+        let Some((needs_ty, merged, needs_linear, needs_depth)) = env
+            .get(&k)
+            .filter(|st| st.binding_id == orig_id)
+            .map(|st| {
+                let merged = merge_type(&st.ty, &bty);
+                let needs_ty = merged != st.ty;
+                let needs_linear = !st.linear;
+                let needs_depth = written_here && ctx.loop_depth > st.assigned_linear_depth;
+                (needs_ty, merged, needs_linear, needs_depth)
+            })
+        else {
+            continue;
+        };
+        if needs_ty || needs_linear || needs_depth {
+            if let Some(st) = env.get_mut(&k) {
+                if needs_ty {
                     st.ty = merged;
                     if let Some(origin) = st.inferred_collection {
                         set_refined_origin(origin, &st.ty, info);
                     }
                 }
-                st.linear = true;
-                if *written_here && ctx.loop_depth > 0 {
+                if needs_linear {
+                    st.linear = true;
+                }
+                if needs_depth {
                     st.assigned_linear_depth = st.assigned_linear_depth.max(ctx.loop_depth);
                 }
             }
@@ -5612,26 +6785,29 @@ fn block_always_exits_loop(stmts: &[Stmt]) -> bool {
     false
 }
 
-fn check_loop_refined_linear_overwrite(
+fn check_loop_refined_linear_overwrite_touched(
     loop_depth: usize,
-    body_env: &HashMap<String, VarState>,
+    body_env: &VarEnv,
+    touched: &[String],
     line: usize,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
     info: &CheckInfo,
 ) {
-    for (name, inner) in body_env {
-        if inner.linear && !inner.moved && inner.assigned_linear_depth >= loop_depth {
-            let display = display_var_name(name);
-            linear_error(
-                diags,
-                line,
-                ctx.func,
-                ctx.current_module,
-                &inner.ty,
-                info,
-                format!("cannot overwrite unconsumed linear value `{display}` ({}) in loop", inner.ty.display()),
-            );
+    for name in touched {
+        if let Some(inner) = body_env.get(name) {
+            if inner.linear && !inner.moved && inner.assigned_linear_depth >= loop_depth {
+                let display = display_var_name(name);
+                linear_error(
+                    diags,
+                    line,
+                    ctx.func,
+                    ctx.current_module,
+                    &inner.ty,
+                    info,
+                    format!("cannot overwrite unconsumed linear value `{display}` ({}) in loop", inner.ty.display()),
+                );
+            }
         }
     }
 }
@@ -5640,12 +6816,11 @@ fn update_var_type(st: &mut VarState, new_ty: &Type, info: &mut CheckInfo) {
     let merged = merge_type(&st.ty, new_ty);
     if merged != st.ty {
         st.ty = merged;
-        st.linear = is_linear(&st.ty, &info.mono.concrete_structs, &info.mono.concrete_enums);
+        st.linear = is_linear(&st.ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
         if let Some(origin) = st.inferred_collection {
             set_refined_origin(origin, &st.ty, info);
         }
-        let entry = info.refined_types.entry(st.binding_id).or_insert_with(|| st.ty.clone());
-        *entry = merge_type(entry, &st.ty);
+        info.refine_binding_type(st.binding_id, &st.ty);
     }
 }
 
@@ -5769,23 +6944,49 @@ fn substitute_partial_type(ty: &Type, bindings: &HashMap<String, Type>, tparams:
 fn probe_expr_type(
     expr: &Expr,
     hint: Option<&Type>,
-    env: &HashMap<String, VarState>,
+    env: &mut VarEnv,
     ctx: &CheckCtx,
-    info: &CheckInfo,
+    info: &mut CheckInfo,
 ) -> Type {
-    let mut probe_env = env.clone();
+    match &expr.kind {
+        ExprKind::Bool(_) => return Type::Bool,
+        ExprKind::Str(_) | ExprKind::RawStr(_, _) => return Type::Str,
+        ExprKind::Var(name) => {
+            if let Some(st) = env.get(name) {
+                let mut ty = if let Some(origin) = st.inferred_collection {
+                    merge_type(info.info.expr_type(origin), &st.ty)
+                } else {
+                    st.ty.clone()
+                };
+                if let Some(prev) = info.refined_types.get(&st.binding_id) {
+                    ty = merge_type(&ty, prev);
+                }
+                if st.inferred_collection.is_none() || !type_has_unknown(&ty) {
+                    return demangle_probe_type(&ty, &info.mono);
+                }
+            }
+        }
+        _ => {}
+    }
+    let tx = info.begin_probe();
+    let env_tx = env.begin_tx();
     let mut probe_diags = Vec::new();
-    let mut probe_info = info.clone();
-    let resolved_hint = hint.map(|h| resolve_concrete_generics(h, expr.line, ctx.func, &mut probe_diags, &mut probe_info));
-    let ty = check_expr(expr, resolved_hint.as_ref(), &mut probe_env, ctx, &mut probe_diags, &mut probe_info).0;
-    demangle_probe_type(&ty, &probe_info.mono)
+    let probe_ctx = CheckCtx { moved_outer: None, loop_breaks: None, ..*ctx };
+    let resolved_hint = hint.map(|h| resolve_concrete_generics(h, expr.line, ctx.func, &mut probe_diags, info));
+    let ty = check_expr(expr, resolved_hint.as_ref(), env, &probe_ctx, &mut probe_diags, info).0;
+    let out = demangle_probe_type(&ty, &info.mono);
+    env.rollback_tx(env_tx);
+    info.rollback_probe(tx);
+    out
 }
 
-fn refine_var_type(expr: &Expr, expected: &Type, env: &mut HashMap<String, VarState>, info: &mut CheckInfo) {
+fn refine_var_type(expr: &Expr, expected: &Type, env: &mut VarEnv, info: &mut CheckInfo) {
     if let ExprKind::Var(name) = &expr.kind {
-        if let Some(st) = env.get_mut(name) {
+        if let Some(st) = env.get(name) {
             if type_has_unknown(&st.ty) && st.ty.matches(expected) {
-                update_var_type(st, expected, info);
+                if let Some(st_mut) = env.get_mut(name) {
+                    update_var_type(st_mut, expected, info);
+                }
             }
         }
     }
@@ -5795,7 +6996,7 @@ fn check_callback(
     cb: &Expr,
     arg_ty: &Type,
     require_pure: bool,
-    env: &mut HashMap<String, VarState>,
+    env: &mut VarEnv,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
     info: &mut CheckInfo,
@@ -5812,7 +7013,7 @@ fn check_callback(
                 CheckCtx { ret_ty: &Type::Void, loop_depth: ctx.loop_depth + 1, break_depth: 0, ..*ctx }
             };
             let lam_param_linear = !ctx.in_spec
-                && is_linear(arg_ty, &info.mono.concrete_structs, &info.mono.concrete_enums);
+                && is_linear(arg_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
             if lam_param_linear {
                 err(
                     diags,
@@ -5833,9 +7034,9 @@ fn check_callback(
                 loop_breaks: None,
                 ..lam_ctx
             };
-            let mut lam_env = env.clone();
+            let env_tx = env.begin_tx();
             insert_var(
-                &mut lam_env,
+                env,
                 params[0].clone(),
                 VarState {
                     inferred_collection: None,
@@ -5855,44 +7056,122 @@ fn check_callback(
                     binding_id: info.alloc_binding_id(),
                 },
             );
-            let (rt, rr) = check_expr(body, None, &mut lam_env, &lam_ctx, diags, info);
-            check_loop_local_linear(&lam_env, lam_block_id, lam_ctx.loop_depth, cb.line, ctx, "callback", diags, info);
-            check_loop_refined_linear_overwrite(lam_ctx.loop_depth, &lam_env, cb.line, ctx, diags, info);
-            propagate_branch_env(env, &lam_env, ctx.loop_depth, info);
+            let (rt, rr) = check_expr(body, None, env, &lam_ctx, diags, info);
+            let touched = env.touched_keys_since(&env_tx);
+            for k in &touched {
+                if let Some(st) = env.get(k) {
+                    if st.linear && !st.moved && (st.created_block_id == lam_block_id || st.live_loop_depth >= lam_ctx.loop_depth) {
+                        let display = display_var_name(k);
+                        linear_error(
+                            diags,
+                            cb.line,
+                            ctx.func,
+                            ctx.current_module,
+                            &st.ty,
+                            info,
+                            format!(
+                                "linear value `{display}` ({}) created in callback was never consumed",
+                                st.ty.display()
+                            ),
+                        );
+                    }
+                    if st.linear && !st.moved && st.assigned_linear_depth >= lam_ctx.loop_depth {
+                        let display = display_var_name(k);
+                        linear_error(
+                            diags,
+                            cb.line,
+                            ctx.func,
+                            ctx.current_module,
+                            &st.ty,
+                            info,
+                            format!("cannot overwrite unconsumed linear value `{display}` ({}) in loop", st.ty.display()),
+                        );
+                    }
+                }
+            }
+            let max_depth = ctx.loop_depth;
+            let mut touched_by_id: HashMap<usize, (Type, bool, usize)> = HashMap::new();
+            for k in &touched {
+                if let Some(st) = env.get(k) {
+                    let depth = if max_depth > 0 { st.assigned_linear_depth.min(max_depth) } else { 0 };
+                    touched_by_id
+                        .entry(st.binding_id)
+                        .and_modify(|e| {
+                            e.0 = merge_type(&e.0, &st.ty);
+                            e.1 = e.1 || st.linear;
+                            e.2 = e.2.max(depth);
+                        })
+                        .or_insert((st.ty.clone(), st.linear, depth));
+                }
+            }
+            env.rollback_tx(env_tx);
+            for k in &touched {
+                if let Some(st) = env.get(k) {
+                    if let Some((sty, slinear, sdepth)) = touched_by_id.get(&st.binding_id) {
+                        let merged = merge_type(&st.ty, sty);
+                        let needs_ty = merged != st.ty;
+                        let needs_linear = *slinear && !st.linear;
+                        let needs_depth = *sdepth > st.assigned_linear_depth;
+                        if needs_ty || needs_linear || needs_depth {
+                            if let Some(dst) = env.get_mut(k) {
+                                if needs_ty {
+                                    dst.ty = merged;
+                                    if let Some(origin) = dst.inferred_collection {
+                                        set_refined_origin(origin, &dst.ty, info);
+                                    }
+                                }
+                                if needs_linear {
+                                    dst.linear = true;
+                                }
+                                if needs_depth {
+                                    dst.assigned_linear_depth = *sdepth;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             info.set(cb.id, rt.clone());
             let lmap = lam_moved.borrow();
-            for (k, outer) in env.iter_mut() {
-                if k == &params[0] {
-                    continue;
-                }
-                let Some(&moved_now) = lmap.get(&outer.binding_id) else { continue };
-                if !moved_now || outer.moved {
-                    continue;
-                }
-                if outer.linear {
-                    err(
-                        diags,
-                        "linear_moved_in_callback",
-                        cb.line,
-                        ctx.func,
-                        format!(
-                            "cannot move linear value `{k}` ({}) into a callback that may run many times or zero times",
-                            outer.ty.display()
-                        ),
-                    );
-                }
-                outer.moved = true;
-                if let Some(parent) = ctx.moved_outer {
-                    parent.borrow_mut().insert(outer.binding_id, true);
+            if !lmap.is_empty() {
+                let mut affected: Vec<(usize, String)> = lmap
+                    .iter()
+                    .filter(|(_, (k, m))| *m && k != &params[0] && !k.starts_with('\0'))
+                    .map(|(&id, (k, _))| (id, k.clone()))
+                    .collect();
+                affected.sort_unstable_by_key(|(id, _)| *id);
+                for (bid, k) in affected {
+                    let Some(outer) = env.get(&k) else { continue };
+                    if outer.binding_id != bid || outer.moved {
+                        continue;
+                    }
+                    if outer.linear {
+                        err(
+                            diags,
+                            "linear_moved_in_callback",
+                            cb.line,
+                            ctx.func,
+                            format!(
+                                "cannot move linear value `{k}` ({}) into a callback that may run many times or zero times",
+                                outer.ty.display()
+                            ),
+                        );
+                    }
+                    if let Some(outer_mut) = env.get_mut(&k) {
+                        outer_mut.moved = true;
+                    }
+                    if let Some(parent) = ctx.moved_outer {
+                        parent.borrow_mut().insert(bid, (k, true));
+                    }
                 }
             }
             (rt, rr)
         }
         ExprKind::Var(fname) => {
             let resolved = info.resolve_func_name(fname, ctx);
-            if let Some(callee) = resolved.as_deref().and_then(|r| info.mono.concrete_funcs.get(r)).cloned() {
+            if let Some(callee) = resolved.as_deref().and_then(|r| info.mono.concrete_funcs.get_arc(r)) {
                 check_visibility(fname, &callee, cb.line, ctx, diags);
-                info.info.call_targets.insert(cb.id, callee.name.clone());
+                info.insert_call_target(cb.id, callee.name.clone());
                 if ctx.in_spec {
                     if !callee.needs.is_empty() || callee.params.iter().any(|p| p.is_mut) || callee.extern_c.is_some() {
                         err(
@@ -5920,7 +7199,7 @@ fn check_callback(
                     err(diags, "type_mismatch", cb.line, ctx.func, format!("callback `{fname}` expects {}, got {}", callee.params[0].ty.display(), arg_ty.display()));
                 }
                 if callee.needs.iter().any(|need| info.systems.effects.contains_key(need)) {
-                    info.systems.callbacks.insert(cb.id, arg_ty.clone());
+                    info.insert_system_callback(cb.id, arg_ty.clone());
                 }
                 info.set(cb.id, callee.ret.clone());
                 (callee.ret.clone(), 0)
@@ -5939,7 +7218,7 @@ fn check_callback(
     }
 }
 
-fn is_borrowed_place(expr: &Expr, env: &HashMap<String, VarState>) -> bool {
+fn is_borrowed_place(expr: &Expr, env: &VarEnv) -> bool {
     match &expr.kind {
         ExprKind::Var(name) => env.contains_key(name),
         ExprKind::Field(base, _) => is_borrowed_place(base, env),
@@ -5950,14 +7229,14 @@ fn is_borrowed_place(expr: &Expr, env: &HashMap<String, VarState>) -> bool {
 fn check_temp_linear_borrow(
     expr: &Expr,
     ty: &Type,
-    env: &HashMap<String, VarState>,
+    env: &VarEnv,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
     info: &CheckInfo,
     context: &str,
 ) {
     if !ctx.in_spec
-        && is_linear(ty, &info.mono.concrete_structs, &info.mono.concrete_enums)
+        && is_linear(ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props)
         && !is_borrowed_place(expr, env)
     {
         linear_error(
@@ -6084,7 +7363,7 @@ fn check_call_args_against_params(
     args: &[CallArg],
     _call_id: usize,
     line: usize,
-    env: &mut HashMap<String, VarState>,
+    env: &mut VarEnv,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
     info: &mut CheckInfo,
@@ -6169,7 +7448,7 @@ fn check_call_args_against_params(
                 if let ExprKind::Var(v) = &self_expr.kind {
                     move_var_in_env(v, line, true, env, ctx, diags);
                 }
-                if is_linear(self_ty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                if is_linear(self_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                     info.in_flight_linear.push(ctx.loop_depth);
                 }
             } else {
@@ -6242,7 +7521,7 @@ fn check_call_args_against_params(
             if let ExprKind::Var(v) = &arg.expr.kind {
                 move_var_in_env(v, arg.expr.line, true, env, ctx, diags);
             }
-            if is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+            if is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                 info.in_flight_linear.push(ctx.loop_depth);
             }
         } else {
@@ -6268,7 +7547,7 @@ fn check_call_args_against_params(
 fn check_expr(
     expr: &Expr,
     expected: Option<&Type>,
-    env: &mut HashMap<String, VarState>,
+    env: &mut VarEnv,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
     info: &mut CheckInfo,
@@ -6281,7 +7560,7 @@ fn check_expr(
 fn check_expr_inner(
     expr: &Expr,
     expected: Option<&Type>,
-    env: &mut HashMap<String, VarState>,
+    env: &mut VarEnv,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
     info: &mut CheckInfo,
@@ -6378,7 +7657,7 @@ fn check_expr_inner(
                 } else {
                     val_ty = merge_type(&val_ty, &vt);
                 }
-                if !ctx.in_spec && is_linear(&vt, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                if !ctx.in_spec && is_linear(&vt, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                     saw_linear_val = true;
                     if let ExprKind::Var(vn) = &v.kind {
                         move_var_in_env(vn, v.line, true, env, ctx, diags);
@@ -6387,7 +7666,7 @@ fn check_expr_inner(
                 }
             }
             info.in_flight_linear.truncate(inflight_mark);
-            if !ctx.in_spec && (saw_linear_val || is_linear(&val_ty, &info.mono.concrete_structs, &info.mono.concrete_enums)) {
+            if !ctx.in_spec && (saw_linear_val || is_linear(&val_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props)) {
                 err(
                     diags,
                     "linear_in_collection",
@@ -6456,7 +7735,7 @@ fn check_expr_inner(
                 } else {
                     elem_ty = merge_type(&elem_ty, &t);
                 }
-                if !ctx.in_spec && is_linear(&t, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                if !ctx.in_spec && is_linear(&t, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                     saw_linear = true;
                     if let ExprKind::Var(v) = &item.kind {
                         move_var_in_env(v, item.line, true, env, ctx, diags);
@@ -6465,7 +7744,7 @@ fn check_expr_inner(
                 }
             }
             info.in_flight_linear.truncate(inflight_mark);
-            if !ctx.in_spec && (saw_linear || is_linear(&elem_ty, &info.mono.concrete_structs, &info.mono.concrete_enums)) {
+            if !ctx.in_spec && (saw_linear || is_linear(&elem_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props)) {
                 err(
                     diags,
                     "linear_in_collection",
@@ -6490,7 +7769,7 @@ fn check_expr_inner(
                 let (t, r) = check_expr(item, hint, env, ctx, diags, info);
                 max_reg = max_reg.max(r);
                 elem_origins.push(info.collection_origins.get(&item.id).copied().unwrap_or(item.id));
-                if !ctx.in_spec && is_linear(&t, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                if !ctx.in_spec && is_linear(&t, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                     if let ExprKind::Var(v) = &item.kind {
                         move_var_in_env(v, item.line, true, env, ctx, diags);
                     }
@@ -6500,15 +7779,20 @@ fn check_expr_inner(
             }
             info.in_flight_linear.truncate(inflight_mark);
             for (idx, co) in elem_origins.iter().enumerate() {
-                info.parent_tuple_origin.entry(*co).or_default().push((expr.id, idx));
+                info.push_parent_tuple_origin(*co, (expr.id, idx));
             }
-            info.tuple_elem_origins.insert(expr.id, elem_origins);
+            info.insert_tuple_elem_origins(expr.id, elem_origins);
             (Type::Tuple(tys), max_reg)
         }
         ExprKind::Lambda(_, _) => {
             if !info.systems.effects.is_empty() {
+                let tx = info.begin_probe();
+                let env_tx = env.begin_tx();
                 let mut probe_diags = Vec::new();
-                check_callback(expr, &Type::Unknown, true, &mut env.clone(), ctx, &mut probe_diags, &mut info.clone());
+                let probe_ctx = CheckCtx { moved_outer: None, loop_breaks: None, ..*ctx };
+                check_callback(expr, &Type::Unknown, true, env, &probe_ctx, &mut probe_diags, info);
+                env.rollback_tx(env_tx);
+                info.rollback_probe(tx);
                 if let Some(diag) = probe_diags.into_iter().find(|d| d.code == "handler_escape") {
                     diags.push(diag);
                     return (Type::Unknown, 0);
@@ -6518,12 +7802,13 @@ fn check_expr_inner(
             (Type::Unknown, 0)
         }
         ExprKind::Var(name) => {
-            if let Some(st) = env.get_mut(name) {
+            if let Some(st) = env.get(name) {
                 if !ctx.in_spec && st.moved {
                     err(diags, "use_after_move", expr.line, ctx.func, format!("use of moved value `{name}`"));
                 }
+                let reg = st.region;
                 if let Some(origin) = st.inferred_collection {
-                    info.collection_origins.insert(expr.id, origin);
+                    info.insert_collection_origin(expr.id, origin);
                     let mut ty = merge_type(info.info.expr_type(origin), &st.ty);
                     if let Some(prev) = info.refined_types.get(&st.binding_id) {
                         ty = merge_type(&ty, prev);
@@ -6531,16 +7816,18 @@ fn check_expr_inner(
                     if let Some(hint) = expected {
                         if ty.matches(hint) {
                             ty = merge_type(&ty, hint);
-                            update_var_type(st, &ty, info);
+                            if let Some(st_mut) = env.get_mut(name) {
+                                update_var_type(st_mut, &ty, info);
+                            }
                         }
                     }
-                    return (ty, st.region);
+                    return (ty, reg);
                 }
                 let ty = match info.refined_types.get(&st.binding_id) {
                     Some(prev) => merge_type(&st.ty, prev),
                     None => st.ty.clone(),
                 };
-                return (ty, st.region);
+                return (ty, reg);
             }
             if name == "None" {
                 let inner = match expected {
@@ -6609,7 +7896,7 @@ fn check_expr_inner(
                     if let Some(sd) = info.mono.concrete_structs.get(sname.as_str()) {
                         check_opaque_access(sd, expr.line, ctx, diags);
                         if let Some(fd) = sd.fields.iter().find(|f| f.name == *field) {
-                            if !ctx.in_spec && !ctx.in_place_target && is_linear(&fd.ty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                            if !ctx.in_spec && !ctx.in_place_target && is_linear(&fd.ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                                 err(
                                     diags,
                                     "linear_field_move",
@@ -6628,7 +7915,7 @@ fn check_expr_inner(
                 if let Some(sd) = info.mono.concrete_structs.get(sname.as_str()) {
                     check_opaque_access(sd, expr.line, ctx, diags);
                     if let Some(fd) = sd.fields.iter().find(|f| f.name == *field) {
-                        if !ctx.in_spec && !ctx.in_place_target && is_linear(&fd.ty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                        if !ctx.in_spec && !ctx.in_place_target && is_linear(&fd.ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                             err(
                                 diags,
                                 "linear_field_move",
@@ -6645,7 +7932,7 @@ fn check_expr_inner(
             } else if let Type::Tuple(elems) = &bty {
                 if let Ok(idx) = field.parse::<usize>() && idx < elems.len() {
                     let elem = elems[idx].clone();
-                    if !ctx.in_spec && !ctx.in_place_target && is_linear(&elem, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && !ctx.in_place_target && is_linear(&elem, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_field_move",
@@ -6694,7 +7981,7 @@ fn check_expr_inner(
         }
         ExprKind::Index(base, idx) => {
             if matches!(idx.kind, ExprKind::Int(0)) && matches!(base.kind, ExprKind::MethodCall(..)) {
-                info.text_uses.insert(base.id, library::Use::First);
+                info.insert_text_use(base.id, library::Use::First);
             }
             let idx_ctx = CheckCtx { in_place_target: false, ..*ctx };
             let (bty, breg) = check_expr(base, None, env, ctx, diags, info);
@@ -6770,7 +8057,7 @@ fn check_expr_inner(
                         return (Type::Mutex(Box::new(Type::Unknown)), 0);
                     }
                     let elem = info.resolve_ty(&targs[0], expr.line, ctx.func, diags);
-                    if !ctx.in_spec && !ctx.in_place_target && is_linear(&elem, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && !ctx.in_place_target && is_linear(&elem, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_in_mutex",
@@ -6806,7 +8093,7 @@ fn check_expr_inner(
                         }
                     }
                     let elem = info.resolve_ty(&targs[0], expr.line, ctx.func, diags);
-                    if !ctx.in_spec && !ctx.in_place_target && is_linear(&elem, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && !ctx.in_place_target && is_linear(&elem, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_in_collection",
@@ -6826,7 +8113,7 @@ fn check_expr_inner(
                         err(diags, "arity_mismatch", expr.line, ctx.func, "`Set<T>.new()` takes 0 arguments");
                     }
                     let elem = info.resolve_ty(&targs[0], expr.line, ctx.func, diags);
-                    if !ctx.in_spec && !ctx.in_place_target && is_linear(&elem, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && !ctx.in_place_target && is_linear(&elem, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_in_collection",
@@ -6854,7 +8141,7 @@ fn check_expr_inner(
                         err(diags, "arity_mismatch", expr.line, ctx.func, "`Table<T>.new()` takes 0 arguments");
                     }
                     let elem = info.resolve_ty(&targs[0], expr.line, ctx.func, diags);
-                    if !ctx.in_spec && !ctx.in_place_target && is_linear(&elem, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && !ctx.in_place_target && is_linear(&elem, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_in_table",
@@ -6875,7 +8162,7 @@ fn check_expr_inner(
                             if let Some((mdef, fn_name)) = info.mono.concrete_methods.get(&(mangled.clone(), method.clone())).cloned() {
                                 let has_self = mdef.params.first().is_some_and(|p| p.name == "self");
                                 if !has_self {
-                                    info.info.method_targets.insert(
+                                    info.insert_method_target(
                                         expr.id,
                                         MethodResolution { func_name: fn_name, has_self: false },
                                     );
@@ -6908,7 +8195,7 @@ fn check_expr_inner(
                     if vreg > 0 {
                         err(diags, "arena_escape", args[0].expr.line, ctx.func, "cannot store arena-allocated value in `Mutex`");
                     }
-                    if !ctx.in_spec && is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_in_mutex",
@@ -6960,12 +8247,11 @@ fn check_expr_inner(
                             return (Type::List(Box::new(Type::Unknown)), ctx.arena_depth);
                         };
                         if !elem_ty.is_scalar() || elem_ty == Type::Str || elem_ty == Type::StrBuf {
-                            let mut visited = HashSet::new();
-                            if !arena_payload_allowed(&elem_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &mut visited) {
+                            if !arena_payload_allowed(&elem_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                                 err(diags, "arena_payload", expr.line, ctx.func, format!("list element type {} is not a drop-free arena payload", elem_ty.display()));
                             }
                         }
-                        if !ctx.in_spec && is_linear(&elem_ty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                        if !ctx.in_spec && is_linear(&elem_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                             err(diags, "arena_payload", expr.line, ctx.func, format!("list element type {} carries linear data", elem_ty.display()));
                         }
                         let (cty, _) = check_expr(&args[0].expr, Some(&Type::I64), env, ctx, diags, info);
@@ -6989,9 +8275,8 @@ fn check_expr_inner(
                             err(diags, "type_inference", expr.line, ctx.func, "`arena.alloc(value)` needs a concrete drop-free struct type");
                             return (Type::ArenaRef(Box::new(Type::Unknown)), ctx.arena_depth);
                         }
-                        let mut visited = HashSet::new();
                         let is_struct = matches!(vty, Type::Struct(_));
-                        if !is_struct || !arena_payload_allowed(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums, &mut visited) {
+                        if !is_struct || !arena_payload_allowed(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                             err(diags, "arena_payload", expr.line, ctx.func, format!("`arena.alloc(value)` requires a concrete drop-free struct, got {}", vty.display()));
                         }
                         return (Type::ArenaRef(Box::new(vty)), ctx.arena_depth);
@@ -7010,7 +8295,7 @@ fn check_expr_inner(
                     };
                     let (ity, _) = check_expr(&args[1].expr, elem_hint, env, ctx, diags, info);
                     let elem_ty = if ity == Type::Unknown { Type::I64 } else { ity };
-                    if !ctx.in_spec && is_linear(&elem_ty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&elem_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_in_collection",
@@ -7087,7 +8372,7 @@ fn check_expr_inner(
                                 return (Type::Result(Box::new(Type::Void), Box::new(exp_err.cloned().unwrap_or(Type::Unknown))), 0);
                             }
                             let (aty, areg) = check_expr(&args[0].expr, exp_ok, env, ctx, diags, info);
-                            if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                            if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                                 if let ExprKind::Var(v) = &args[0].expr.kind {
                                     move_var_in_env(v, args[0].expr.line, true, env, ctx, diags);
                                 }
@@ -7100,7 +8385,7 @@ fn check_expr_inner(
                                 return (Type::Result(Box::new(Type::Unknown), Box::new(Type::Unknown)), 0);
                             }
                             let (aty, areg) = check_expr(&args[0].expr, exp_err, env, ctx, diags, info);
-                            if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                            if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                                 if let ExprKind::Var(v) = &args[0].expr.kind {
                                     move_var_in_env(v, args[0].expr.line, true, env, ctx, diags);
                                 }
@@ -7125,7 +8410,7 @@ fn check_expr_inner(
                                 return (Type::Option(Box::new(Type::Unknown)), 0);
                             }
                             let (aty, areg) = check_expr(&args[0].expr, exp_inner, env, ctx, diags, info);
-                            if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                            if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                                 if let ExprKind::Var(v) = &args[0].expr.kind {
                                     move_var_in_env(v, args[0].expr.line, true, env, ctx, diags);
                                 }
@@ -7157,7 +8442,7 @@ fn check_expr_inner(
                             if !aty.matches(exp) {
                                 err(diags, "type_mismatch", a.expr.line, ctx.func, format!("variant `{ename}.{method}` expects {}, got {}", exp.display(), aty.display()));
                             }
-                            if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                            if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                                 if let ExprKind::Var(v) = &a.expr.kind {
                                     move_var_in_env(v, a.expr.line, true, env, ctx, diags);
                                 }
@@ -7174,7 +8459,7 @@ fn check_expr_inner(
                     if let Some((mdef, mangled)) = info.mono.concrete_methods.get(&(ename.clone(), method.clone())).cloned() {
                         let has_self = mdef.params.first().is_some_and(|p| p.name == "self");
                         if !has_self {
-                            info.info.method_targets.insert(
+                            info.insert_method_target(
                                 expr.id,
                                 MethodResolution { func_name: mangled, has_self: false },
                             );
@@ -7192,33 +8477,28 @@ fn check_expr_inner(
                             }
                         }
                         if inferred.is_none() {
-                            if let Some(impls) = info.mono.generic_impls.get(ename.as_str()).cloned() {
-                                for imp in impls {
-                                    if let Some(m) = imp.methods.iter().find(|m| m.name == *method) {
-                                        let mut bindings = HashMap::new();
-                                        if let Some(exp) = expected {
-                                            info.mono.unify_type(&m.ret, exp, &template.type_params, &mut bindings);
-                                        }
-                                        for (a, p) in args.iter().zip(&m.params) {
-                                            if template.type_params.iter().all(|tp| bindings.get(tp).is_some_and(|t| !type_has_unknown(t))) {
-                                                break;
-                                            }
-                                            let p_hint = substitute_partial_type(&p.ty, &bindings, &template.type_params);
-                                            let hint_opt = if p_hint == Type::Unknown { None } else { Some(&p_hint) };
-                                            let aty = probe_expr_type(&a.expr, hint_opt, env, ctx, info);
-                                            info.mono.unify_type(&p.ty, &aty, &template.type_params, &mut bindings);
-                                        }
-                                        if template.type_params.iter().all(|tp| bindings.contains_key(tp)) {
-                                            inferred = Some(
-                                                template
-                                                    .type_params
-                                                    .iter()
-                                                    .map(|tp| resolve_concrete_generics(&bindings[tp], expr.line, ctx.func, diags, info))
-                                                    .collect(),
-                                            );
-                                        }
+                            if let Some(m) = info.mono.generic_impl_methods.get(&(ename.clone(), method.clone())).cloned() {
+                                let mut bindings = HashMap::new();
+                                if let Some(exp) = expected {
+                                    info.mono.unify_type(&m.ret, exp, &template.type_params, &mut bindings);
+                                }
+                                for (a, p) in args.iter().zip(&m.params) {
+                                    if template.type_params.iter().all(|tp| bindings.get(tp).is_some_and(|t| !type_has_unknown(t))) {
                                         break;
                                     }
+                                    let p_hint = substitute_partial_type(&p.ty, &bindings, &template.type_params);
+                                    let hint_opt = if p_hint == Type::Unknown { None } else { Some(&p_hint) };
+                                    let aty = probe_expr_type(&a.expr, hint_opt, env, ctx, info);
+                                    info.mono.unify_type(&p.ty, &aty, &template.type_params, &mut bindings);
+                                }
+                                if template.type_params.iter().all(|tp| bindings.contains_key(tp)) {
+                                    inferred = Some(
+                                        template
+                                            .type_params
+                                            .iter()
+                                            .map(|tp| resolve_concrete_generics(&bindings[tp], expr.line, ctx.func, diags, info))
+                                            .collect(),
+                                    );
                                 }
                             }
                         }
@@ -7227,7 +8507,7 @@ fn check_expr_inner(
                                 if let Some((mdef, fn_name)) = info.mono.concrete_methods.get(&(mangled.clone(), method.clone())).cloned() {
                                     let has_self = mdef.params.first().is_some_and(|p| p.name == "self");
                                     if !has_self {
-                                        info.info.method_targets.insert(
+                                        info.insert_method_target(
                                             expr.id,
                                             MethodResolution { func_name: fn_name, has_self: false },
                                         );
@@ -7248,7 +8528,7 @@ fn check_expr_inner(
                 if let Some((mdef, mangled)) = info.mono.concrete_methods.get(&(sname.clone(), method.clone())).cloned() {
                     let has_self = mdef.params.first().is_some_and(|p| p.name == "self");
                     if has_self {
-                        info.info.method_targets.insert(
+                        info.insert_method_target(
                             expr.id,
                             MethodResolution { func_name: mangled, has_self: true },
                         );
@@ -7269,6 +8549,7 @@ fn check_expr_inner(
                 }
             }
             if bty == Type::Str {
+                info.record_text_op_undo(expr.id);
                 if let Some(result) = library::text_method(expr, method, args, env, ctx, diags, info) {
                     return result;
                 }
@@ -7287,7 +8568,7 @@ fn check_expr_inner(
                     }
                     let eh = if **elem == Type::Unknown { None } else { Some(elem.as_ref()) };
                     let (vty, vreg) = check_expr(&args[0].expr, eh, env, ctx, diags, info);
-                    if !ctx.in_spec && is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_in_collection",
@@ -7346,7 +8627,7 @@ fn check_expr_inner(
                     }
                     let eh = if **elem == Type::Unknown { None } else { Some(elem.as_ref()) };
                     let (vty, vreg) = check_expr(&args[1].expr, eh, env, ctx, diags, info);
-                    if !ctx.in_spec && is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_in_collection",
@@ -7414,7 +8695,7 @@ fn check_expr_inner(
                     }
                     let eh = if **elem == Type::Unknown { None } else { Some(elem.as_ref()) };
                     let (vty, vreg) = check_expr(&args[0].expr, eh, env, ctx, diags, info);
-                    if !ctx.in_spec && is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_in_table",
@@ -7477,42 +8758,28 @@ fn check_expr_inner(
                     let hint = if **inner == Type::Unknown { expected } else { Some(inner.as_ref()) };
                     let def_moved = std::cell::RefCell::new(HashMap::new());
                     let def_ctx = CheckCtx { moved_outer: Some(&def_moved), ..*ctx };
-                    let mut def_env = env.clone();
-                    let (dty, dreg) = check_expr(&args[0].expr, hint, &mut def_env, &def_ctx, diags, info);
-                    if !ctx.in_spec && !expr_always_diverges(&args[0].expr) {
-                        propagate_branch_env(env, &def_env, ctx.loop_depth, info);
-                        let d_map = def_moved.borrow();
-                        let outer_keys: Vec<(String, usize)> = env
-                            .iter()
-                            .filter(|(k, _)| !k.starts_with('\0'))
-                            .map(|(k, v)| (k.clone(), v.binding_id))
-                            .collect();
-                        for (k, orig_id) in outer_keys {
-                            let orig_moved = env[&k].moved;
-                            let dm = d_map.get(&orig_id).copied().unwrap_or(orig_moved);
-                            if dm != orig_moved && env[&k].linear {
-                                err(
-                                    diags,
-                                    "linear_branch_mismatch",
-                                    args[0].expr.line,
-                                    ctx.func,
-                                    format!("linear value `{k}` consumed conditionally in the lazy `.unwrap_or(...)` default"),
-                                );
-                            }
-                            if dm != orig_moved || d_map.contains_key(&orig_id) {
-                                let merged = orig_moved || dm;
-                                if let Some(st) = env.get_mut(&k) {
-                                    st.moved = merged;
-                                }
-                                if let Some(parent) = ctx.moved_outer {
-                                    parent.borrow_mut().insert(orig_id, merged);
-                                }
-                            }
-                        }
+                    let def_tx = env.begin_tx();
+                    let (dty, dreg) = check_expr(&args[0].expr, hint, env, &def_ctx, diags, info);
+                    let def_delta = if !ctx.in_spec && !expr_always_diverges(&args[0].expr) {
+                        Some(capture_branch_delta(env, &def_tx, ctx.loop_depth))
+                    } else {
+                        None
+                    };
+                    env.rollback_tx(def_tx);
+                    if let Some(ref delta) = def_delta {
+                        apply_branch_delta(env, delta, info);
+                        merge_conditional_moves(
+                            env,
+                            &def_moved.borrow(),
+                            args[0].expr.line,
+                            ctx,
+                            "consumed conditionally in the lazy `.unwrap_or(...)` default",
+                            diags,
+                        );
                     }
                     if !ctx.in_spec
-                        && (is_linear(&bty, &info.mono.concrete_structs, &info.mono.concrete_enums)
-                            || is_linear(&dty, &info.mono.concrete_structs, &info.mono.concrete_enums))
+                        && (is_linear(&bty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props)
+                            || is_linear(&dty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props))
                     {
                         err(
                             diags,
@@ -7699,7 +8966,7 @@ fn check_expr_inner(
                     let vh = if **vty == Type::Unknown { None } else { Some(vty.as_ref()) };
                     let (kt, kreg) = check_expr(&args[0].expr, kh, env, ctx, diags, info);
                     let (vt, vreg) = check_expr(&args[1].expr, vh, env, ctx, diags, info);
-                    if !ctx.in_spec && is_linear(&vt, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&vt, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_in_collection",
@@ -7809,7 +9076,7 @@ fn check_expr_inner(
                     }
                     let kh = if **kty == Type::Unknown { None } else { Some(kty.as_ref()) };
                     let (kt, kreg) = check_expr(&args[0].expr, kh, env, ctx, diags, info);
-                    if !ctx.in_spec && is_linear(&kt, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&kt, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_in_collection",
@@ -7936,7 +9203,7 @@ fn check_expr_inner(
                             Type::Unknown
                         }
                     };
-                    if !ctx.in_spec && is_linear(&oelem, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&oelem, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_in_collection",
@@ -7979,6 +9246,7 @@ fn check_expr_inner(
                     (Type::Option(Box::new(elem.as_ref().clone())), reg)
                 }
                 (Type::List(elem), "contains") => {
+                    info.record_method_target_undo(expr.id);
                     library::list_contains(expr, elem, args, env, ctx, diags, info);
                     (Type::Bool, 0)
                 }
@@ -8004,6 +9272,7 @@ fn check_expr_inner(
                     } else if !ctx.in_spec && is_readonly_lock_place(base, env, info) {
                         err(diags, "cannot_mutate_borrow", expr.line, ctx.func, format!("cannot call `.{method}()` on read-only locked list"));
                     }
+                    info.record_method_target_undo(expr.id);
                     library::sort(expr, base, elem, method, args, env, ctx, diags, info);
                     (Type::Void, 0)
                 }
@@ -8020,7 +9289,7 @@ fn check_expr_inner(
                     }
                     let eh = if **elem == Type::Unknown { None } else { Some(elem.as_ref()) };
                     let (vty, vreg) = check_expr(&args[0].expr, eh, env, ctx, diags, info);
-                    if !ctx.in_spec && is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_in_collection",
@@ -8058,7 +9327,7 @@ fn check_expr_inner(
                         return (Type::List(Box::new(Type::Unknown)), 0);
                     }
                     let (out_ty, out_reg) = check_callback(&args[0].expr, elem, false, env, ctx, diags, info);
-                    if !ctx.in_spec && is_linear(&out_ty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&out_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_in_collection",
@@ -8363,37 +9632,19 @@ fn check_expr_inner(
                 let (lt, _) = check_expr(l, Some(&Type::Bool), env, ctx, diags, info);
                 let rhs_moved = std::cell::RefCell::new(HashMap::new());
                 let rhs_ctx = CheckCtx { moved_outer: Some(&rhs_moved), ..*ctx };
-                let mut rhs_env = env.clone();
-                let (rt, _) = check_expr(r, Some(&Type::Bool), &mut rhs_env, &rhs_ctx, diags, info);
-                propagate_branch_env(env, &rhs_env, ctx.loop_depth, info);
-                let r_map = rhs_moved.borrow();
-                let outer_keys: Vec<(String, usize)> = env
-                    .iter()
-                    .filter(|(k, _)| !k.starts_with('\0'))
-                    .map(|(k, v)| (k.clone(), v.binding_id))
-                    .collect();
-                for (k, orig_id) in outer_keys {
-                    let orig_moved = env[&k].moved;
-                    let rm = r_map.get(&orig_id).copied().unwrap_or(orig_moved);
-                    if rm != orig_moved && env[&k].linear {
-                        err(
-                            diags,
-                            "linear_branch_mismatch",
-                            r.line,
-                            ctx.func,
-                            format!("linear value `{k}` consumed conditionally in short-circuit expression"),
-                        );
-                    }
-                    if rm != orig_moved || r_map.contains_key(&orig_id) {
-                        let merged = orig_moved || rm;
-                        if let Some(st) = env.get_mut(&k) {
-                            st.moved = merged;
-                        }
-                        if let Some(parent) = ctx.moved_outer {
-                            parent.borrow_mut().insert(orig_id, merged);
-                        }
-                    }
-                }
+                let rhs_tx = env.begin_tx();
+                let (rt, _) = check_expr(r, Some(&Type::Bool), env, &rhs_ctx, diags, info);
+                let rhs_delta = capture_branch_delta(env, &rhs_tx, ctx.loop_depth);
+                env.rollback_tx(rhs_tx);
+                apply_branch_delta(env, &rhs_delta, info);
+                merge_conditional_moves(
+                    env,
+                    &rhs_moved.borrow(),
+                    r.line,
+                    ctx,
+                    "consumed conditionally in short-circuit expression",
+                    diags,
+                );
                 if lt == Type::Error || rt == Type::Error {
                     return (Type::Error, 0);
                 }
@@ -8454,7 +9705,7 @@ fn check_expr_inner(
                 }
                 match info.mono.instantiate_struct(name, &concrete_args, &mut info.info.expr_types) {
                     Ok(mangled) => {
-                        info.info.struct_targets.insert(expr.id, mangled.clone());
+                        info.insert_struct_target(expr.id, mangled.clone());
                         mangled
                     }
                     Err(msg) => {
@@ -8489,7 +9740,7 @@ fn check_expr_inner(
                         err(diags, "type_mismatch", fexpr.line, ctx.func, format!("field `{fname}` expects {}, got {}", def.ty.display(), fty.display()));
                     }
                     refine_var_type(fexpr, &def.ty, env, info);
-                    if !ctx.in_spec && is_linear(&fty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&fty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         if let ExprKind::Var(v) = &fexpr.kind {
                             move_var_in_env(v, fexpr.line, true, env, ctx, diags);
                         }
@@ -8526,15 +9777,15 @@ fn check_expr_inner(
                 targs: &[Type],
                 args: &[CallArg],
                 expected: Option<&Type>,
-                env: &mut HashMap<String, VarState>,
+                env: &mut VarEnv,
                 ctx: &CheckCtx,
                 diags: &mut Vec<Diagnostic>,
                 info: &mut CheckInfo,
             ) -> (Type, usize) {
             if let Some(resolved_name) = info.resolve_func_name(name, ctx) {
-                if let Some(callee) = info.mono.concrete_funcs.get(&resolved_name).cloned() {
+                if let Some(callee) = info.mono.concrete_funcs.get_arc(&resolved_name) {
                     if callee.extern_c.is_some() {
-                        info.info.call_targets.insert(expr.id, resolved_name);
+                        info.insert_call_target(expr.id, resolved_name);
                         return check_call_args_against_params(name, &callee, None, args, expr.id, expr.line, env, ctx, diags, info);
                     }
                 }
@@ -8615,7 +9866,7 @@ fn check_expr_inner(
                         return (Type::Result(Box::new(Type::Void), Box::new(exp_err.cloned().unwrap_or(Type::Unknown))), 0);
                     }
                     let (aty, areg) = check_expr(&args[0].expr, exp_ok, env, ctx, diags, info);
-                    if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         if let ExprKind::Var(v) = &args[0].expr.kind {
                             move_var_in_env(v, args[0].expr.line, true, env, ctx, diags);
                         }
@@ -8628,7 +9879,7 @@ fn check_expr_inner(
                         return (Type::Result(Box::new(Type::Unknown), Box::new(Type::Unknown)), 0);
                     }
                     let (aty, areg) = check_expr(&args[0].expr, exp_err, env, ctx, diags, info);
-                    if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         if let ExprKind::Var(v) = &args[0].expr.kind {
                             move_var_in_env(v, args[0].expr.line, true, env, ctx, diags);
                         }
@@ -8645,7 +9896,7 @@ fn check_expr_inner(
                         _ => None,
                     };
                     let (aty, areg) = check_expr(&args[0].expr, exp_inner, env, ctx, diags, info);
-                    if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         if let ExprKind::Var(v) = &args[0].expr.kind {
                             move_var_in_env(v, args[0].expr.line, true, env, ctx, diags);
                         }
@@ -9665,8 +10916,8 @@ fn check_expr_inner(
                             if region > 0 {
                                 err(diags, "arena_escape", arg.expr.line, ctx.func, "cannot send arena-allocated value over channel");
                             }
-                            if contains_unclonable_chan_mut(&actual, &info.mono.concrete_structs, &info.mono.concrete_enums, &mut HashSet::new())
-                                || is_linear(&actual, &info.mono.concrete_structs, &info.mono.concrete_enums)
+                            if contains_unclonable_chan_mut(&actual, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props)
+                                || is_linear(&actual, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props)
                             {
                                 err(diags, "chan_shared_mut", arg.expr.line, ctx.func, format!("cannot send `{}` over a cancellable channel", actual.display()));
                             }
@@ -10536,7 +11787,7 @@ fn check_expr_inner(
                             if let ExprKind::Var(v) = &a.expr.kind {
                                 move_var_in_env(v, a.expr.line, true, env, ctx, diags);
                             }
-                            if is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                            if is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                                 info.in_flight_linear.push(ctx.loop_depth);
                             }
                         }
@@ -10674,7 +11925,7 @@ fn check_expr_inner(
                         let hint = if elem_ty == Type::Unknown { None } else { Some(&elem_ty) };
                         let (t, r) = check_expr(&a.expr, hint, env, ctx, diags, info);
                         max_reg = max_reg.max(r);
-                        if !ctx.in_spec && is_linear(&t, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                        if !ctx.in_spec && is_linear(&t, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                             saw_linear = true;
                             if let ExprKind::Var(v) = &a.expr.kind {
                                 move_var_in_env(v, a.expr.line, true, env, ctx, diags);
@@ -10690,7 +11941,7 @@ fn check_expr_inner(
                         }
                     }
                     info.in_flight_linear.truncate(inflight_mark);
-                    if !ctx.in_spec && (saw_linear || is_linear(&elem_ty, &info.mono.concrete_structs, &info.mono.concrete_enums)) {
+                    if !ctx.in_spec && (saw_linear || is_linear(&elem_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props)) {
                         err(
                             diags,
                             "linear_in_collection",
@@ -10914,7 +12165,7 @@ fn check_expr_inner(
                     if vreg > 0 {
                         err(diags, "arena_escape", args[0].expr.line, ctx.func, "cannot store arena-allocated value in `Mutex`");
                     }
-                    if !ctx.in_spec && is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         err(
                             diags,
                             "linear_in_mutex",
@@ -10970,12 +12221,11 @@ fn check_expr_inner(
                         err(diags, "arena_escape", args[1].expr.line, ctx.func, "cannot send arena-allocated value over channel");
                     }
                     if !ctx.in_spec {
-                        let mut visited = HashSet::new();
                         if contains_unclonable_chan_mut(
                             &vty,
                             &info.mono.concrete_structs,
                             &info.mono.concrete_enums,
-                            &mut visited,
+                            &info.type_props,
                         ) {
                             err(
                                 diags,
@@ -10985,7 +12235,7 @@ fn check_expr_inner(
                                 format!("cannot send `{}` (contains Pool or StrBuf) over a channel", vty.display()),
                             );
                         }
-                        if is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                        if is_linear(&vty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                             if let ExprKind::Var(v) = &args[1].expr.kind {
                                 move_var_in_env(v, args[1].expr.line, true, env, ctx, diags);
                             }
@@ -11067,7 +12317,7 @@ fn check_expr_inner(
                     }
                     if let Type::List(elem) = lty {
                         let (out_ty, _) = check_callback(&args[1].expr, &elem, true, env, ctx, diags, info);
-                        if !ctx.in_spec && is_linear(&out_ty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                        if !ctx.in_spec && is_linear(&out_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                             err(
                                 diags,
                                 "linear_in_collection",
@@ -11099,7 +12349,7 @@ fn check_expr_inner(
                     }
                     if let Type::List(elem) = lty {
                         let (out_ty, _) = check_callback(&args[2].expr, &elem, true, env, ctx, diags, info);
-                        if !ctx.in_spec && is_linear(&out_ty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                        if !ctx.in_spec && is_linear(&out_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                             err(
                                 diags,
                                 "linear_in_collection",
@@ -11151,7 +12401,7 @@ fn check_expr_inner(
                     if !aty.matches(exp) {
                         err(diags, "type_mismatch", a.expr.line, ctx.func, format!("variant `{ename}.{name}` expects {}, got {}", exp.display(), aty.display()));
                     }
-                    if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                    if !ctx.in_spec && is_linear(&aty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                         if let ExprKind::Var(v) = &a.expr.kind {
                             move_var_in_env(v, a.expr.line, true, env, ctx, diags);
                         }
@@ -11251,8 +12501,8 @@ fn check_expr_inner(
                 }
                 match info.mono.instantiate_func(resolved_name, &concrete_args, &mut info.info.expr_types) {
                     Ok(mangled) => {
-                        info.info.call_targets.insert(expr.id, mangled.clone());
-                        let callee = info.mono.concrete_funcs[&mangled].clone();
+                        info.insert_call_target(expr.id, mangled.clone());
+                        let callee = info.mono.concrete_funcs.get_arc(&mangled).unwrap();
                         return check_call_args_against_params(&mangled, &callee, None, args, expr.id, expr.line, env, ctx, diags, info);
                     }
                     Err(msg) => {
@@ -11267,17 +12517,16 @@ fn check_expr_inner(
 
             let callee = if let Some(f) = resolved_fn
                 .as_deref()
-                .and_then(|r| info.mono.concrete_funcs.get(r))
-                .cloned()
+                .and_then(|r| info.mono.concrete_funcs.get_arc(r))
                 .or_else(|| library::function(info, name))
             {
-                info.info.call_targets.insert(expr.id, f.name.clone());
+                info.insert_call_target(expr.id, f.name.clone());
                 f
             } else if let Some(command) = Command::lookup(name) {
                 if ctx.in_spec {
                     err(diags, "impure_contract", expr.line, ctx.func, format!("`{name}` cannot be used in a contract or invariant"));
                 }
-                command.signature(name)
+                Arc::new(command.signature(name))
             } else if info.priv_func_names.contains(name) {
                 err(diags, "private_function", expr.line, ctx.func, format!("cannot call private function `{name}` outside its defining module"));
                 return (Type::I64, 0);
@@ -11296,91 +12545,85 @@ fn check_expr_inner(
             }
             let Some(else_e) = else_opt else {
                 err(diags, "missing_else", expr.line, ctx.func, "`if` expression requires an `else` branch");
-                let mut then_env = env.clone();
-                return check_expr(then_e, expected, &mut then_env, ctx, diags, info);
+                let tx = env.begin_tx();
+                let res = check_expr(then_e, expected, env, ctx, diags, info);
+                env.rollback_tx(tx);
+                return res;
             };
             let then_moved = std::cell::RefCell::new(HashMap::new());
             let else_moved = std::cell::RefCell::new(HashMap::new());
-            let then_ctx = CheckCtx { moved_outer: Some(&then_moved), ..*ctx };
-            let else_ctx = CheckCtx { moved_outer: Some(&else_moved), ..*ctx };
-            let mut then_env = env.clone();
-            let mut else_env = env.clone();
-            let ((tt, tr), (et, er)) = if expected.is_some() {
-                let t = check_expr(then_e, expected, &mut then_env, &then_ctx, diags, info);
-                let e = check_expr(else_e, expected, &mut else_env, &else_ctx, diags, info);
+            let eval_arm = |arm_e: &Expr,
+                            arm_expected: Option<&Type>,
+                            arm_moved: &std::cell::RefCell<HashMap<usize, (String, bool)>>,
+                            env: &mut VarEnv,
+                            diags: &mut Vec<Diagnostic>,
+                            info: &mut CheckInfo|
+             -> ((Type, usize), Option<BranchDelta>) {
+                let arm_ctx = CheckCtx { moved_outer: Some(arm_moved), ..*ctx };
+                let tx = env.begin_tx();
+                let (ty, reg) = check_expr(arm_e, arm_expected, env, &arm_ctx, diags, info);
+                if !ctx.in_spec && is_linear(&ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
+                    if let ExprKind::Var(v) = &arm_e.kind {
+                        move_var_in_env(v, arm_e.line, true, env, &arm_ctx, diags);
+                    }
+                }
+                let delta = if !expr_always_diverges(arm_e) {
+                    Some(capture_branch_delta(env, &tx, ctx.loop_depth))
+                } else {
+                    None
+                };
+                env.rollback_tx(tx);
+                ((ty, reg), delta)
+            };
+            let (((tt, tr), then_delta), ((et, er), else_delta)) = if expected.is_some() {
+                let t = eval_arm(then_e, expected, &then_moved, env, diags, info);
+                let e = eval_arm(else_e, expected, &else_moved, env, diags, info);
                 (t, e)
             } else if is_untyped_int_expr(then_e) && !is_untyped_int_expr(else_e) {
-                let e = check_expr(else_e, None, &mut else_env, &else_ctx, diags, info);
-                let th = if e.0.is_int() { Some(&e.0) } else { None };
-                let t = check_expr(then_e, th, &mut then_env, &then_ctx, diags, info);
+                let e = eval_arm(else_e, None, &else_moved, env, diags, info);
+                let th = if e.0.0.is_int() { Some(&e.0.0) } else { None };
+                let t = eval_arm(then_e, th, &then_moved, env, diags, info);
                 (t, e)
             } else if is_untyped_float_expr(then_e) && !is_untyped_float_expr(else_e) {
-                let e = check_expr(else_e, None, &mut else_env, &else_ctx, diags, info);
-                let th = if e.0.is_float() { Some(&e.0) } else { None };
-                let t = check_expr(then_e, th, &mut then_env, &then_ctx, diags, info);
+                let e = eval_arm(else_e, None, &else_moved, env, diags, info);
+                let th = if e.0.0.is_float() { Some(&e.0.0) } else { None };
+                let t = eval_arm(then_e, th, &then_moved, env, diags, info);
                 (t, e)
             } else if is_untyped_chan_expr(then_e) && !is_untyped_chan_expr(else_e) {
-                let e = check_expr(else_e, None, &mut else_env, &else_ctx, diags, info);
-                let th = matches!(e.0, Type::Chan(_)).then_some(&e.0);
-                let t = check_expr(then_e, th, &mut then_env, &then_ctx, diags, info);
+                let e = eval_arm(else_e, None, &else_moved, env, diags, info);
+                let th = matches!(e.0.0, Type::Chan(_)).then_some(&e.0.0);
+                let t = eval_arm(then_e, th, &then_moved, env, diags, info);
                 (t, e)
             } else if is_partially_untyped_expr(then_e) && !is_partially_untyped_expr(else_e) {
-                let e = check_expr(else_e, None, &mut else_env, &else_ctx, diags, info);
-                let th = if e.0 != Type::Unknown { Some(&e.0) } else { None };
-                let t = check_expr(then_e, th, &mut then_env, &then_ctx, diags, info);
+                let e = eval_arm(else_e, None, &else_moved, env, diags, info);
+                let th = if e.0.0 != Type::Unknown { Some(&e.0.0) } else { None };
+                let t = eval_arm(then_e, th, &then_moved, env, diags, info);
                 (t, e)
             } else {
-                let t = check_expr(then_e, None, &mut then_env, &then_ctx, diags, info);
-                let eh = if t.0 != Type::Unknown { Some(&t.0) } else { None };
-                let e = check_expr(else_e, eh, &mut else_env, &else_ctx, diags, info);
+                let t = eval_arm(then_e, None, &then_moved, env, diags, info);
+                let eh = if t.0.0 != Type::Unknown { Some(&t.0.0) } else { None };
+                let e = eval_arm(else_e, eh, &else_moved, env, diags, info);
                 (t, e)
             };
-            if !ctx.in_spec && is_linear(&tt, &info.mono.concrete_structs, &info.mono.concrete_enums) {
-                if let ExprKind::Var(v) = &then_e.kind {
-                    move_var_in_env(v, then_e.line, true, &mut then_env, &then_ctx, diags);
-                }
-            }
-            if !ctx.in_spec && is_linear(&et, &info.mono.concrete_structs, &info.mono.concrete_enums) {
-                if let ExprKind::Var(v) = &else_e.kind {
-                    move_var_in_env(v, else_e.line, true, &mut else_env, &else_ctx, diags);
-                }
-            }
-            let t_map = then_moved.borrow();
-            let e_map = else_moved.borrow();
             let t_div = expr_always_diverges(then_e);
             let e_div = expr_always_diverges(else_e);
-            if !t_div {
-                propagate_branch_env(env, &then_env, ctx.loop_depth, info);
+            if let Some(ref delta) = then_delta {
+                apply_branch_delta(env, delta, info);
             }
-            if !e_div {
-                propagate_branch_env(env, &else_env, ctx.loop_depth, info);
+            if let Some(ref delta) = else_delta {
+                apply_branch_delta(env, delta, info);
             }
             if !(t_div && e_div) {
-                let outer_keys: Vec<(String, usize)> = env
-                    .iter()
-                    .filter(|(k, _)| !k.starts_with('\0'))
-                    .map(|(k, v)| (k.clone(), v.binding_id))
-                    .collect();
-                for (k, orig_id) in outer_keys {
-                    let orig_moved = env[&k].moved;
-                    let tm = t_map.get(&orig_id).copied().unwrap_or(orig_moved);
-                    let em = e_map.get(&orig_id).copied().unwrap_or(orig_moved);
-                    if !t_div && !e_div && tm != em && env[&k].linear {
-                        err(diags, "linear_branch_mismatch", expr.line, ctx.func, format!("linear value `{k}` consumed in only one branch of `if`"));
-                    }
-                    let merged = if t_div { em } else if e_div { tm } else { tm || em };
-                    if let Some(st) = env.get_mut(&k) {
-                        if orig_moved && !merged {
-                            st.live_loop_depth = ctx.loop_depth;
-                        }
-                        st.moved = merged;
-                    }
-                    if merged != orig_moved || t_map.contains_key(&orig_id) || e_map.contains_key(&orig_id) {
-                        if let Some(parent) = ctx.moved_outer {
-                            parent.borrow_mut().insert(orig_id, merged);
-                        }
-                    }
-                }
+                merge_two_branch_moves(
+                    env,
+                    &then_moved.borrow(),
+                    &else_moved.borrow(),
+                    t_div,
+                    e_div,
+                    expr.line,
+                    ctx,
+                    diags,
+                );
             }
             if !tt.matches(&et) {
                 err(
@@ -11392,8 +12635,8 @@ fn check_expr_inner(
                 );
             }
             let merged_ty = merge_type(&tt, &et);
-            propagate_concrete_branch_type(then_e, &merged_ty, &mut info.info);
-            propagate_concrete_branch_type(else_e, &merged_ty, &mut info.info);
+            propagate_concrete_branch_type(then_e, &merged_ty, info);
+            propagate_concrete_branch_type(else_e, &merged_ty, info);
             (merged_ty, tr.max(er))
         }
         ExprKind::Match(scrutinee, arms) => check_match_expr(expr.id, expr.line, scrutinee, arms, expected, env, ctx, diags, info),
@@ -11437,17 +12680,13 @@ fn check_expr_inner(
             let bind_block_id = info.alloc_block_id();
             let body_block_id = info.alloc_block_id();
             if !*is_mut {
-                info.readonly_lock_block_ids.insert(bind_block_id);
+                info.insert_readonly_lock_block(bind_block_id);
             }
             let inner_moved = std::cell::RefCell::new(HashMap::new());
             let inner_ctx = CheckCtx { block_id: body_block_id, moved_outer: Some(&inner_moved), ..*ctx };
-            let outer_keys: Vec<(String, usize)> = env
-                .iter()
-                .map(|(k, v)| (k.clone(), v.binding_id))
-                .collect();
-            let mut inner_env = env.clone();
+            let inner_tx = env.begin_tx();
             insert_var(
-                &mut inner_env,
+                env,
                 binding.clone(),
                 VarState {
                     inferred_collection: None,
@@ -11467,12 +12706,12 @@ fn check_expr_inner(
                     binding_id: info.alloc_binding_id(),
                 },
             );
-            let returned = check_block(stmts, &mut inner_env, &inner_ctx, diags, info);
+            let returned = check_block(stmts, env, &inner_ctx, diags, info);
             let (vty, vreg) = if let Some(v) = value {
-                let (t, r) = check_expr(v, expected, &mut inner_env, &inner_ctx, diags, info);
-                if !ctx.in_spec && is_linear(&t, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                let (t, r) = check_expr(v, expected, env, &inner_ctx, diags, info);
+                if !ctx.in_spec && is_linear(&t, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                     if let ExprKind::Var(vn) = &v.kind {
-                        move_var_in_env(vn, v.line, true, &mut inner_env, &inner_ctx, diags);
+                        move_var_in_env(vn, v.line, true, env, &inner_ctx, diags);
                     }
                 }
                 (t, r)
@@ -11484,23 +12723,17 @@ fn check_expr_inner(
             if pushed {
                 info.locked_targets.pop();
             }
-            if !returned {
-                check_block_local_linear(&inner_env, body_block_id, expr.line, ctx, "`lock` expression", diags, info);
-                propagate_branch_env(env, &inner_env, ctx.loop_depth, info);
-                let imap = inner_moved.borrow();
-                for (k, orig_id) in outer_keys {
-                    if let Some(&m) = imap.get(&orig_id) {
-                        if let Some(outer_st) = env.get_mut(&k) {
-                            if outer_st.moved && !m {
-                                outer_st.live_loop_depth = ctx.loop_depth;
-                            }
-                            outer_st.moved = m;
-                        }
-                        if let Some(parent) = ctx.moved_outer {
-                            parent.borrow_mut().insert(orig_id, m);
-                        }
-                    }
-                }
+            let delta = if !returned {
+                let touched = env.touched_keys_since(&inner_tx);
+                check_block_local_linear_touched(env, &touched, body_block_id, expr.line, ctx, "`lock` expression", diags, info);
+                Some(capture_branch_delta_from_touched(env, touched, ctx.loop_depth))
+            } else {
+                None
+            };
+            env.rollback_tx(inner_tx);
+            if let Some(ref delta) = delta {
+                apply_branch_delta(env, delta, info);
+                apply_single_block_moves(env, &inner_moved.borrow(), ctx);
             }
             (vty, vreg)
         }
@@ -11520,7 +12753,7 @@ fn check_expr_inner(
                 let call_expr = Expr { id: expr.id, kind: ExprKind::Call(name, targs, full_args), line: expr.line };
                 check_expr(&call_expr, expected, env, ctx, diags, info)
             } else {
-                info.info.pipe_as_method.insert(expr.id);
+                info.insert_pipe_as_method(expr.id);
                 let method_expr = Expr { id: expr.id, kind: ExprKind::MethodCall(lhs.clone(), name, args), line: expr.line };
                 check_expr(&method_expr, expected, env, ctx, diags, info)
             }
@@ -11590,7 +12823,7 @@ fn check_expr_inner(
                     m
                 })
             } else {
-                ctx.old_env.cloned()
+                None
             };
             let q_ctx = CheckCtx {
                 loop_depth: ctx.loop_depth + 1,
@@ -11598,24 +12831,19 @@ fn check_expr_inner(
                 block_id: q_block_id,
                 moved_outer: Some(&q_moved),
                 loop_breaks: None,
-                old_env: q_old_env.as_ref(),
+                old_env: q_old_env.as_ref().or(ctx.old_env),
                 ..*ctx
             };
-            let mut q_env = env.clone();
-            insert_var(&mut q_env, var.clone(), q_var_state);
-            let (bty, _) = check_expr(body, Some(&Type::Bool), &mut q_env, &q_ctx, diags, info);
-            check_loop_local_linear(&q_env, q_block_id, q_ctx.loop_depth, expr.line, ctx, "quantifier", diags, info);
-            check_loop_refined_linear_overwrite(q_ctx.loop_depth, &q_env, expr.line, ctx, diags, info);
-            propagate_branch_env(env, &q_env, ctx.loop_depth, info);
-            let moved_map = q_moved.borrow();
-            for (_, st) in env.iter_mut() {
-                if moved_map.get(&st.binding_id).copied() == Some(true) {
-                    st.moved = true;
-                    if let Some(parent) = ctx.moved_outer {
-                        parent.borrow_mut().insert(st.binding_id, true);
-                    }
-                }
-            }
+            let q_tx = env.begin_tx();
+            insert_var(env, var.clone(), q_var_state);
+            let (bty, _) = check_expr(body, Some(&Type::Bool), env, &q_ctx, diags, info);
+            let touched = env.touched_keys_since(&q_tx);
+            check_loop_local_linear_touched(env, &touched, q_block_id, q_ctx.loop_depth, expr.line, ctx, "quantifier", diags, info);
+            check_loop_refined_linear_overwrite_touched(q_ctx.loop_depth, env, &touched, expr.line, ctx, diags, info);
+            let q_delta = capture_branch_delta_from_touched(env, touched, ctx.loop_depth);
+            env.rollback_tx(q_tx);
+            apply_branch_delta(env, &q_delta, info);
+            apply_true_moves(env, &q_moved.borrow(), ctx);
             if !bty.matches(&Type::Bool) {
                 err(
                     diags,
@@ -11629,7 +12857,7 @@ fn check_expr_inner(
         }
         ExprKind::Try(inner) => {
             let (ity, ireg) = check_expr(inner, None, env, ctx, diags, info);
-            if !ctx.in_spec && is_linear(&ity, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+            if !ctx.in_spec && is_linear(&ity, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                 if let ExprKind::Var(v) = &inner.kind {
                     move_var_in_env(v, expr.line, true, env, ctx, diags);
                 }
@@ -11708,30 +12936,25 @@ fn check_match_expr(
     scrutinee: &Expr,
     arms: &[MatchExprArm],
     expected: Option<&Type>,
-    env: &mut HashMap<String, VarState>,
+    env: &mut VarEnv,
     ctx: &CheckCtx,
     diags: &mut Vec<Diagnostic>,
     info: &mut CheckInfo,
 ) -> (Type, usize) {
     let (sty, sreg) = check_expr(scrutinee, None, env, ctx, diags, info);
-    if is_linear(&sty, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+    if is_linear(&sty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
         if let ExprKind::Var(v) = &scrutinee.kind {
             move_var_in_env(v, line, true, env, ctx, diags);
         }
     }
-    let outer_keys: Vec<(String, usize)> = env
-        .iter()
-        .filter(|(k, _)| !k.starts_with('\0'))
-        .map(|(k, v)| (k.clone(), v.binding_id))
-        .collect();
     let mut covered_variants: HashSet<String> = HashSet::new();
     let mut covered_bools: HashSet<bool> = HashSet::new();
     let mut has_wildcard = false;
-    let mut arm_envs: Vec<(usize, HashMap<String, VarState>)> = Vec::with_capacity(arms.len());
+    let mut arm_bindings: Vec<(usize, Vec<(String, VarState)>)> = Vec::with_capacity(arms.len());
 
     for arm in arms {
         let arm_block_id = info.alloc_block_id();
-        let mut arm_env = env.clone();
+        let mut binds_vec: Vec<(String, VarState)> = Vec::new();
         match &arm.pattern {
             Pattern::Wildcard => {
                 if !ctx.in_spec
@@ -11740,6 +12963,7 @@ fn check_match_expr(
                         &covered_variants,
                         &info.mono.concrete_structs,
                         &info.mono.concrete_enums,
+                        &info.type_props,
                     )
                 {
                     linear_error(
@@ -11784,14 +13008,13 @@ fn check_match_expr(
                             err(diags, "arity_mismatch", arm.line, ctx.func, format!("variant `Result.{vname}` has 1 payload, pattern binds {}", binds.len()));
                         } else {
                             let breg = if bty.is_scalar() { 0 } else { sreg };
-                            let linear = is_linear(bty, &info.mono.concrete_structs, &info.mono.concrete_enums);
+                            let linear = is_linear(bty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
                             if binds[0] == "_" {
                                 if linear {
                                     linear_error(diags, arm.line, ctx.func, ctx.current_module, bty, info, format!("cannot discard linear payload ({}) with `_`", bty.display()));
                                 }
                             } else {
-                                insert_var(
-                                    &mut arm_env,
+                                binds_vec.push((
                                     binds[0].clone(),
                                     VarState {
                                         inferred_collection: None,
@@ -11810,7 +13033,7 @@ fn check_match_expr(
                 assigned_linear_depth: 0,
                                         binding_id: info.alloc_binding_id(),
                                     },
-                                );
+                                ));
                             }
                         }
                         covered_variants.insert(vname.clone());
@@ -11830,14 +13053,13 @@ fn check_match_expr(
                                 err(diags, "arity_mismatch", arm.line, ctx.func, format!("variant `Option.Some` has 1 payload, pattern binds {}", binds.len()));
                             } else {
                                 let breg = if inner_ty.is_scalar() { 0 } else { sreg };
-                                let linear = is_linear(inner_ty, &info.mono.concrete_structs, &info.mono.concrete_enums);
+                                let linear = is_linear(inner_ty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
                                 if binds[0] == "_" {
                                     if linear {
                                         linear_error(diags, arm.line, ctx.func, ctx.current_module, inner_ty, info, format!("cannot discard linear payload ({}) with `_`", inner_ty.display()));
                                     }
                                 } else {
-                                    insert_var(
-                                        &mut arm_env,
+                                    binds_vec.push((
                                         binds[0].clone(),
                                         VarState {
                                             inferred_collection: None,
@@ -11856,7 +13078,7 @@ fn check_match_expr(
                 assigned_linear_depth: 0,
                                             binding_id: info.alloc_binding_id(),
                                         },
-                                    );
+                                    ));
                                 }
                             }
                             covered_variants.insert("Some".into());
@@ -11892,7 +13114,7 @@ fn check_match_expr(
                             let mut seen_binds: HashSet<&str> = HashSet::new();
                             for (bname, bty) in binds.iter().zip(&vdef.fields) {
                                 let breg = if bty.is_scalar() { 0 } else { sreg };
-                                let linear = is_linear(bty, &info.mono.concrete_structs, &info.mono.concrete_enums);
+                                let linear = is_linear(bty, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props);
                                 if bname == "_" {
                                     if linear {
                                         linear_error(diags, arm.line, ctx.func, ctx.current_module, bty, info, format!("cannot discard linear payload ({}) with `_`", bty.display()));
@@ -11900,8 +13122,7 @@ fn check_match_expr(
                                 } else if !seen_binds.insert(bname.as_str()) {
                                     err(diags, "duplicate_binding", arm.line, ctx.func, format!("duplicate binding `{bname}` in pattern `{ename}.{vname}`"));
                                 } else {
-                                    insert_var(
-                                        &mut arm_env,
+                                    binds_vec.push((
                                         bname.clone(),
                                         VarState {
                                             inferred_collection: None,
@@ -11920,7 +13141,7 @@ fn check_match_expr(
                 assigned_linear_depth: 0,
                                             binding_id: info.alloc_binding_id(),
                                         },
-                                    );
+                                    ));
                                 }
                             }
                             covered_variants.insert(vname.clone());
@@ -11934,7 +13155,7 @@ fn check_match_expr(
                 }
             },
         }
-        arm_envs.push((arm_block_id, arm_env));
+        arm_bindings.push((arm_block_id, binds_vec));
     }
 
     if !has_wildcard {
@@ -11991,43 +13212,41 @@ fn check_match_expr(
 
     let mut result_ty: Option<Type> = expected.cloned();
     let mut max_reg = 0usize;
-    let mut non_ret_moves: Vec<HashMap<usize, bool>> = Vec::new();
-    let mut fallthrough_arm_indices: Vec<usize> = Vec::new();
+    let mut non_ret_moves: Vec<HashMap<usize, (String, bool)>> = Vec::new();
+    let mut fallthrough_deltas: Vec<BranchDelta> = Vec::new();
     for idx in arm_order {
         let arm = &arms[idx];
-        let (arm_block_id, arm_env) = &mut arm_envs[idx];
+        let (arm_block_id, binds_vec) = &arm_bindings[idx];
         let arm_moved = std::cell::RefCell::new(HashMap::new());
         let arm_old_env = if ctx.in_spec {
             ctx.old_env.map(|oe| {
                 let mut m = oe.clone();
-                if let Pattern::Variant(_, _, binds) = &arm.pattern {
-                    for b in binds {
-                        if b != "_" {
-                            if let Some(st) = arm_env.get(b) {
-                                m.insert(b.clone(), st.clone());
-                            }
-                        }
-                    }
+                for (b, st) in binds_vec {
+                    m.insert(b.clone(), st.clone());
                 }
                 m
             })
         } else {
-            ctx.old_env.cloned()
+            None
         };
         let arm_ctx = CheckCtx {
             block_id: *arm_block_id,
             moved_outer: Some(&arm_moved),
-            old_env: arm_old_env.as_ref(),
+            old_env: arm_old_env.as_ref().or(ctx.old_env),
             ..*ctx
         };
-        let arm_ret = check_block(&arm.stmts, arm_env, &arm_ctx, diags, info);
+        let arm_tx = env.begin_tx();
+        for (b, st) in binds_vec {
+            insert_var(env, b.clone(), st.clone());
+        }
+        let arm_ret = check_block(&arm.stmts, env, &arm_ctx, diags, info);
         if !arm_ret {
             let (aty, areg) = if let Some(v) = &arm.value {
                 let exp_ref = result_ty.as_ref().filter(|t| **t != Type::Unknown);
-                let (vt, vr) = check_expr(v, exp_ref, arm_env, &arm_ctx, diags, info);
-                if !ctx.in_spec && is_linear(&vt, &info.mono.concrete_structs, &info.mono.concrete_enums) {
+                let (vt, vr) = check_expr(v, exp_ref, env, &arm_ctx, diags, info);
+                if !ctx.in_spec && is_linear(&vt, &info.mono.concrete_structs, &info.mono.concrete_enums, &info.type_props) {
                     if let ExprKind::Var(vn) = &v.kind {
-                        move_var_in_env(vn, v.line, true, arm_env, &arm_ctx, diags);
+                        move_var_in_env(vn, v.line, true, env, &arm_ctx, diags);
                     }
                 }
                 (vt, vr)
@@ -12053,46 +13272,26 @@ fn check_match_expr(
             let arm_falls = !block_does_not_fallthrough(&arm.stmts)
                 && !arm.value.as_deref().is_some_and(expr_always_diverges);
             if arm_falls {
-                check_block_local_linear(arm_env, *arm_block_id, arm.line, ctx, "`match` arm", diags, info);
+                let touched = env.touched_keys_since(&arm_tx);
+                check_block_local_linear_touched(env, &touched, *arm_block_id, arm.line, ctx, "`match` arm", diags, info);
                 non_ret_moves.push(arm_moved.into_inner());
-                fallthrough_arm_indices.push(idx);
+                fallthrough_deltas.push(capture_branch_delta_from_touched(env, touched, ctx.loop_depth));
             }
         }
+        env.rollback_tx(arm_tx);
     }
 
     if !non_ret_moves.is_empty() {
-        for idx in fallthrough_arm_indices {
-            propagate_branch_env(env, &arm_envs[idx].1, ctx.loop_depth, info);
+        for delta in &fallthrough_deltas {
+            apply_branch_delta(env, delta, info);
         }
-        for (k, orig_id) in &outer_keys {
-            let orig_moved = env[k].moved;
-            let any_moved = non_ret_moves
-                .iter()
-                .any(|m| m.get(orig_id).copied().unwrap_or(orig_moved));
-            let all_moved = non_ret_moves
-                .iter()
-                .all(|m| m.get(orig_id).copied().unwrap_or(orig_moved));
-            if any_moved != all_moved && env[k].linear {
-                err(diags, "linear_branch_mismatch", line, ctx.func, format!("linear value `{k}` consumed in only some arms of `match`"));
-            }
-            if let Some(st) = env.get_mut(k) {
-                if orig_moved && !any_moved {
-                    st.live_loop_depth = ctx.loop_depth;
-                }
-                st.moved = any_moved;
-            }
-            if any_moved != orig_moved || non_ret_moves.iter().any(|m| m.contains_key(orig_id)) {
-                if let Some(parent) = ctx.moved_outer {
-                    parent.borrow_mut().insert(*orig_id, any_moved);
-                }
-            }
-        }
+        merge_multi_branch_moves(env, &non_ret_moves, line, ctx, "only some arms of `match`", diags);
     }
 
     let final_ty = result_ty.unwrap_or(Type::Void);
     for arm in arms {
         if let Some(v) = &arm.value {
-            propagate_concrete_branch_type(v, &final_ty, &mut info.info);
+            propagate_concrete_branch_type(v, &final_ty, info);
         }
     }
     (final_ty, max_reg)
@@ -13452,5 +14651,446 @@ fn main() -> i64 {
     return 7
 }
 "#).iter().any(|c| c == "use_after_move"));
+    }
+
+    #[test]
+    fn type_prop_cache_handles_cycles_without_stale_backedges() {
+        let make_struct = |name: &str, linear: bool, fields: Vec<(&str, Type)>| {
+            Arc::new(StructDef {
+                source_file: None,
+                name: name.into(),
+                type_params: Vec::new(),
+                linear,
+                value: false,
+                opaque: false,
+                fields: fields
+                    .into_iter()
+                    .map(|(fnm, ty)| FieldDef {
+                        name: fnm.into(),
+                        ty,
+                        json: None,
+                        line: 1,
+                    })
+                    .collect(),
+                invariants: Vec::new(),
+                module: None,
+                line: 1,
+            })
+        };
+        let mut structs = HashMap::new();
+        structs.insert("Tok".into(), make_struct("Tok", true, vec![("id", Type::I64)]));
+        structs.insert(
+            "A".into(),
+            make_struct("A", false, vec![("b", Type::Struct("B".into()))]),
+        );
+        structs.insert(
+            "B".into(),
+            make_struct(
+                "B",
+                false,
+                vec![
+                    ("a", Type::Struct("A".into())),
+                    ("t", Type::Struct("Tok".into())),
+                ],
+            ),
+        );
+        structs.insert(
+            "C".into(),
+            make_struct("C", false, vec![("d", Type::Struct("D".into()))]),
+        );
+        structs.insert(
+            "D".into(),
+            make_struct("D", false, vec![("c", Type::Struct("C".into())), ("x", Type::I64)]),
+        );
+        structs.insert(
+            "W1".into(),
+            make_struct("W1", false, vec![("w2", Type::Struct("W2".into()))]),
+        );
+        structs.insert(
+            "W2".into(),
+            make_struct("W2", false, vec![("w1", Type::Struct("W1".into())), ("s", Type::StrBuf)]),
+        );
+        structs.insert(
+            "S1".into(),
+            make_struct("S1", false, vec![("s2", Type::Struct("S2".into()))]),
+        );
+        structs.insert(
+            "S2".into(),
+            make_struct(
+                "S2",
+                false,
+                vec![
+                    ("s1", Type::Struct("S1".into())),
+                    ("xs", Type::List(Box::new(Type::I64))),
+                ],
+            ),
+        );
+        let enums: HashMap<String, Arc<EnumDef>> = HashMap::new();
+
+        for query_order in [
+            vec!["B", "A"],
+            vec!["A", "B"],
+        ] {
+            let cache = TypePropCache::new();
+            for name in query_order {
+                let ty = Type::Struct(name.into());
+                assert!(is_linear(&ty, &structs, &enums, &cache));
+                assert!(!arena_payload_allowed(&ty, &structs, &enums, &cache));
+            }
+            assert!(!is_linear(&Type::Struct("C".into()), &structs, &enums, &cache));
+            assert!(!is_linear(&Type::Struct("D".into()), &structs, &enums, &cache));
+            assert!(arena_payload_allowed(&Type::Struct("C".into()), &structs, &enums, &cache));
+            assert!(arena_payload_allowed(&Type::Struct("D".into()), &structs, &enums, &cache));
+        }
+
+        let cache = TypePropCache::new();
+        assert!(contains_unclonable_chan_mut(&Type::Struct("W2".into()), &structs, &enums, &cache));
+        assert!(contains_unclonable_chan_mut(&Type::Struct("W1".into()), &structs, &enums, &cache));
+        assert!(!contains_unclonable_chan_mut(&Type::Struct("C".into()), &structs, &enums, &cache));
+        assert!(contains_shared_mut_collection(&Type::Struct("S2".into()), &structs, &enums, &cache));
+        assert!(contains_shared_mut_collection(&Type::Struct("S1".into()), &structs, &enums, &cache));
+        assert!(!contains_shared_mut_collection(&Type::Struct("C".into()), &structs, &enums, &cache));
+        let mut seen = Vec::new();
+        let mut vis = HashSet::new();
+        let found = visit_shared_collections(
+            &Type::Struct("S1".into()),
+            &structs,
+            &enums,
+            &cache,
+            &mut vis,
+            &mut |t| {
+                seen.push(t.clone());
+                false
+            },
+        );
+        assert!(!found);
+        assert_eq!(seen, vec![Type::List(Box::new(Type::I64))]);
+    }
+
+    #[test]
+    fn nested_probe_rollback_restores_private_queues_and_cache() {
+        let src = r#"struct Box<T> { val: T }
+impl<T> Box<T> {
+    fn get(self) -> T { return self.val }
+}
+fn id<T>(x: T) -> T needs { io } { return x }
+fn work(x: i32) -> i32 needs { io } {
+    return x
+}
+"#;
+        let tokens = crate::lexer::lex(src).expect("lex");
+        let mut prog = crate::parser::Parser::new(tokens).parse_program().expect("parse");
+        let count = assign_expr_ids(&mut prog);
+        let mut info = CheckInfo {
+            text_uses: HashMap::new(),
+            systems: systems::Systems::default(),
+            collection_origins: HashMap::new(),
+            tuple_elem_origins: HashMap::new(),
+            parent_tuple_origin: HashMap::new(),
+            refined_types: HashMap::new(),
+            unresolved_chans: Vec::new(),
+            scoped_priv_funcs: HashMap::new(),
+            priv_func_names: HashSet::new(),
+            traits: HashMap::new(),
+            trait_impls: HashSet::new(),
+            generic_trait_impls: HashSet::new(),
+            trait_impl_methods: HashSet::new(),
+            used_caps: HashSet::new(),
+            locked_targets: Vec::new(),
+            readonly_lock_block_ids: HashSet::new(),
+            view_loop_iters: HashSet::new(),
+            viewed_vars: Vec::new(),
+            in_flight_linear: Vec::new(),
+            next_block_id: 1,
+            info: TypeInfo::new(count),
+            mono: MonoState::from_program(&prog, count),
+            type_props: TypePropCache::new(),
+            probe_depth: 0,
+            undo_log: Vec::new(),
+        };
+        let orig_expr_len = info.info.expr_types.len();
+        let orig_next_expr = info.mono.next_expr_id;
+        let orig_func_count = info.mono.concrete_func_order.len();
+        let orig_struct_count = info.mono.concrete_struct_order.len();
+        let orig_impl_count = info.mono.concrete_impls.len();
+        let orig_method_count = info.mono.concrete_methods.len();
+
+        let outer = info.begin_probe();
+        let s1 = info
+            .mono
+            .instantiate_struct("Box", &[Type::I32], &mut info.info.expr_types)
+            .expect("box i32");
+        let f1 = info
+            .mono
+            .instantiate_func("id", &[Type::I32], &mut info.info.expr_types)
+            .expect("id i32");
+        info.set(0, Type::I32);
+        info.insert_call_target(0, f1.clone());
+        info.insert_struct_target(0, s1.clone());
+        info.mark_used_cap("io");
+        assert!(!is_linear(
+            &Type::Struct(s1.clone()),
+            &info.mono.concrete_structs,
+            &info.mono.concrete_enums,
+            &info.type_props,
+        ));
+
+        let inner = info.begin_probe();
+        let s2 = info
+            .mono
+            .instantiate_struct("Box", &[Type::Bool], &mut info.info.expr_types)
+            .expect("box bool");
+        let f2 = info
+            .mono
+            .instantiate_func("id", &[Type::Bool], &mut info.info.expr_types)
+            .expect("id bool");
+        info.set(0, Type::Bool);
+        info.insert_call_target(0, f2.clone());
+        assert!(info.mono.concrete_structs.contains_key(&s2));
+        assert!(info.mono.concrete_funcs.contains_key(&f2));
+        info.rollback_probe(inner);
+
+        assert!(!info.mono.concrete_structs.contains_key(&s2));
+        assert!(!info.mono.concrete_funcs.contains_key(&f2));
+        assert!(info.mono.concrete_structs.contains_key(&s1));
+        assert!(info.mono.concrete_funcs.contains_key(&f1));
+        assert_eq!(info.info.expr_types[0], Type::I32);
+        assert_eq!(info.info.call_targets.get(&0).map(String::as_str), Some(f1.as_str()));
+
+        info.rollback_probe(outer);
+
+        assert_eq!(info.probe_depth, 0);
+        assert!(info.undo_log.is_empty());
+        assert_eq!(info.info.expr_types.len(), orig_expr_len);
+        assert_eq!(info.info.expr_types[0], Type::Unknown);
+        assert_eq!(info.mono.next_expr_id, orig_next_expr);
+        assert_eq!(info.mono.concrete_func_order.len(), orig_func_count);
+        assert_eq!(info.mono.concrete_struct_order.len(), orig_struct_count);
+        assert_eq!(info.mono.concrete_impls.len(), orig_impl_count);
+        assert_eq!(info.mono.concrete_methods.len(), orig_method_count);
+        assert!(info.mono.pending_funcs.is_empty());
+        assert!(info.mono.pending_methods.is_empty());
+        assert!(info.mono.reverse_struct.is_empty());
+        assert!(info.mono.func_instantiations.is_empty());
+        assert!(info.info.call_targets.is_empty());
+        assert!(info.info.struct_targets.is_empty());
+        assert!(info.used_caps.is_empty());
+        assert_eq!(info.next_block_id, 1);
+        assert!(info.type_props.0.borrow().struct_props.is_empty());
+        assert!(info.type_props.0.borrow().probe_undo.is_empty());
+    }
+
+    #[test]
+    fn invalid_lambda_forwards_handler_escape_and_rolls_back() {
+        let src = r#"effect Clock { fn now() -> i64 }
+fn tick<T>(x: T) -> i64 needs { Clock } { return Clock.now() }
+fn bad() needs { io } {
+    let f = |v| tick(true)
+}
+"#;
+        let tokens = crate::lexer::lex(src).expect("lex");
+        let mut prog = crate::parser::Parser::new(tokens).parse_program().expect("parse");
+        let count = assign_expr_ids(&mut prog);
+        let (diags, ti, cp) = check_program(&prog, count);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].code, "handler_escape");
+        assert!(ti.call_targets.is_empty());
+        assert_eq!(cp.funcs.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["bad"]);
+    }
+
+    #[test]
+    fn type_prop_cache_incomplete_defs_and_speculative_probe_rollback() {
+        let mk_struct = |name: &str, linear: bool, fields: Vec<(&str, Type)>| {
+            Arc::new(StructDef {
+                source_file: None,
+                name: name.into(),
+                type_params: Vec::new(),
+                linear,
+                value: false,
+                opaque: false,
+                fields: fields
+                    .into_iter()
+                    .map(|(fnm, ty)| FieldDef {
+                        name: fnm.into(),
+                        ty,
+                        json: None,
+                        line: 1,
+                    })
+                    .collect(),
+                invariants: Vec::new(),
+                module: None,
+                line: 1,
+            })
+        };
+        let mut structs = HashMap::new();
+        let enums = HashMap::new();
+        structs.insert("Mid".into(), mk_struct("Mid", false, vec![("m", Type::Struct("Leaf".into()))]));
+        structs.insert("Outer".into(), mk_struct("Outer", false, vec![("p", Type::Struct("Mid".into()))]));
+        let cache = TypePropCache::new();
+        let outer = Type::Struct("Outer".into());
+
+        assert!(!cache.query(PROP_LINEAR, &outer, &structs, &enums));
+        assert!(!cache.query(PROP_CHAN_UNCLONABLE, &outer, &structs, &enums));
+        assert!(!cache.query(PROP_SHARED_COLLECTION, &outer, &structs, &enums));
+        assert!(cache.query(PROP_ARENA_FORBIDDEN, &outer, &structs, &enums));
+        assert!(cache.0.borrow().struct_props.is_empty());
+
+        cache.begin_probe();
+        structs.insert("Leaf".into(), mk_struct("Leaf", false, vec![("x", Type::I64)]));
+        assert!(!cache.query(PROP_LINEAR, &outer, &structs, &enums));
+        assert!(!cache.query(PROP_CHAN_UNCLONABLE, &outer, &structs, &enums));
+        assert!(!cache.query(PROP_SHARED_COLLECTION, &outer, &structs, &enums));
+        assert!(!cache.query(PROP_ARENA_FORBIDDEN, &outer, &structs, &enums));
+        cache.rollback_probe();
+        structs.remove("Leaf");
+
+        assert!(cache.0.borrow().struct_props.is_empty());
+        assert!(cache.query(PROP_ARENA_FORBIDDEN, &outer, &structs, &enums));
+
+        structs.insert("Leaf".into(), mk_struct("Leaf", true, vec![("s", Type::StrBuf)]));
+        assert!(cache.query(PROP_LINEAR, &outer, &structs, &enums));
+        assert!(cache.query(PROP_CHAN_UNCLONABLE, &outer, &structs, &enums));
+        assert!(cache.query(PROP_SHARED_COLLECTION, &outer, &structs, &enums));
+        assert!(cache.query(PROP_ARENA_FORBIDDEN, &outer, &structs, &enums));
+        assert!(cache.0.borrow().struct_props.contains_key("Outer"));
+    }
+
+    #[test]
+    fn systems_operations_and_cleanups_undo_per_key_in_nested_probes() {
+        let mut info = CheckInfo {
+            text_uses: HashMap::new(),
+            systems: systems::Systems::default(),
+            collection_origins: HashMap::new(),
+            tuple_elem_origins: HashMap::new(),
+            parent_tuple_origin: HashMap::new(),
+            refined_types: HashMap::new(),
+            unresolved_chans: Vec::new(),
+            scoped_priv_funcs: HashMap::new(),
+            priv_func_names: HashSet::new(),
+            traits: HashMap::new(),
+            trait_impls: HashSet::new(),
+            generic_trait_impls: HashSet::new(),
+            trait_impl_methods: HashSet::new(),
+            used_caps: HashSet::new(),
+            locked_targets: Vec::new(),
+            readonly_lock_block_ids: HashSet::new(),
+            view_loop_iters: HashSet::new(),
+            viewed_vars: Vec::new(),
+            in_flight_linear: Vec::new(),
+            next_block_id: 1,
+            info: TypeInfo::new(4),
+            mono: MonoState::from_program(
+                &Program {
+                    imports: Vec::new(),
+                    items: Vec::new(),
+                    structs: Vec::new(),
+                    enums: Vec::new(),
+                    traits: Vec::new(),
+                    impls: Vec::new(),
+                    funcs: Vec::new(),
+                    tests: Vec::new(),
+                    fuzzes: Vec::new(),
+                },
+                4,
+            ),
+            type_props: TypePropCache::new(),
+            probe_depth: 0,
+            undo_log: Vec::new(),
+        };
+        info.insert_system_operation(1, ("Clock".into(), "now".into()));
+        info.insert_system_cleanup(2, ("drop_a".into(), Type::I64));
+
+        let outer = info.begin_probe();
+        info.insert_system_operation(1, ("Clock".into(), "override".into()));
+        info.insert_system_operation(3, ("Log".into(), "emit".into()));
+        info.insert_system_cleanup(2, ("drop_b".into(), Type::Bool));
+        info.insert_system_cleanup(4, ("drop_c".into(), Type::Str));
+
+        let inner = info.begin_probe();
+        info.insert_system_operation(3, ("Log".into(), "inner".into()));
+        info.insert_system_cleanup(4, ("drop_inner".into(), Type::F64));
+        info.rollback_probe(inner);
+
+        assert_eq!(info.systems.operations.get(&3), Some(&("Log".into(), "emit".into())));
+        assert_eq!(info.systems.cleanups.get(&4), Some(&("drop_c".into(), Type::Str)));
+
+        info.rollback_probe(outer);
+        assert_eq!(info.systems.operations.len(), 1);
+        assert_eq!(info.systems.operations.get(&1), Some(&("Clock".into(), "now".into())));
+        assert_eq!(info.systems.cleanups.len(), 1);
+        assert_eq!(info.systems.cleanups.get(&2), Some(&("drop_a".into(), Type::I64)));
+    }
+
+    #[test]
+    fn zero_varenv_clones_in_active_tx_for_control_flow_probes() {
+        let check_zero_clones = |label: &str, src: &str| {
+            let tokens = crate::lexer::lex(src).expect("lex");
+            let mut program = crate::parser::Parser::new(tokens).parse_program().expect("parse");
+            let count = assign_expr_ids(&mut program);
+            VAR_ENV_TX_CLONE_CALLS.with(|c| c.set(0));
+            VAR_ENV_TX_CLONE_BINDINGS.with(|c| c.set(0));
+            let (diags, _, _) = check_program(&program, count);
+            let calls = VAR_ENV_TX_CLONE_CALLS.with(|c| c.get());
+            let bindings = VAR_ENV_TX_CLONE_BINDINGS.with(|c| c.get());
+            assert!(diags.is_empty(), "{label} diagnostics: {diags:?}");
+            assert_eq!(calls, 0, "{label}: expected 0 VarEnv clones during tx_depth > 0, got {calls} ({bindings} bindings)");
+            assert_eq!(bindings, 0, "{label}: expected 0 cloned bindings during tx_depth > 0, got {bindings}");
+        };
+
+        let mut cond_src = String::from("fn one() -> i64 { return 1 }\nfn work(p: i64) {\nlet xs = [1]\n");
+        for i in 0..100 {
+            cond_src.push_str(&format!("let x{i} = [if true {{ one() }} else {{ one() }}]\n"));
+        }
+        cond_src.push_str("}\n");
+        check_zero_clones("conditional", &cond_src);
+
+        let mut sc_src = String::from("fn work(p: i64) {\nlet xs = [1]\n");
+        for i in 0..100 {
+            sc_src.push_str(&format!("let x{i} = [true and false]\n"));
+        }
+        sc_src.push_str("}\n");
+        check_zero_clones("short_circuit", &sc_src);
+
+        let mut match_src = String::from("fn one() -> i64 { return 1 }\nfn work(p: i64) {\nlet xs = [1]\n");
+        for i in 0..100 {
+            match_src.push_str(&format!(
+                "let x{i} = [match Some(one()) {{ Option.Some(v) => {{ let y = v; y + p }}, Option.None => one() }}]\n"
+            ));
+        }
+        match_src.push_str("}\n");
+        check_zero_clones("match_expr", &match_src);
+
+        let mut unwrap_src = String::from("fn one() -> i64 { return 1 }\nfn work(p: i64) {\nlet xs = [1]\n");
+        for i in 0..100 {
+            unwrap_src.push_str(&format!("let x{i} = [Some(one()).unwrap_or(one() + p)]\n"));
+        }
+        unwrap_src.push_str("}\n");
+        check_zero_clones("unwrap_or", &unwrap_src);
+
+        let mut cb_src = String::from("fn work(p: i64) {\nlet xs = [1, 2]\n");
+        for i in 0..100 {
+            cb_src.push_str(&format!("let x{i} = [xs.map(|v| v + 1 + p).len()]\n"));
+        }
+        cb_src.push_str("}\n");
+        check_zero_clones("callbacks", &cb_src);
+
+        let nested_stmt_in_probe = r#"fn one() -> i64 { return 1 }
+fn work(p: i64) {
+    let a = 1
+    let b = 2
+    let c = [match Some(p) {
+        Option.Some(v) => {
+            let mut acc = v;
+            if acc > 0 { acc = acc + a } else { acc = acc + b };
+            for i in range(0, 3) { acc = acc + i };
+            while acc < 0 { acc = acc + 1 };
+            defer { let d = acc };
+            acc
+        }
+        Option.None => one()
+    }]
+}
+"#;
+        check_zero_clones("nested_stmts_in_match_probe", nested_stmt_in_probe);
     }
 }

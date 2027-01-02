@@ -6,7 +6,7 @@
 
 # Magic (`.mg`)
 
-Magic v0.5.0 is a small, statically typed language with explicit capabilities, safe portable SIMD, scoped lexical arenas, multi-core work-stealing execution, and fast parallel Z3 proofs with site-specific check elision in release builds. Run and test Magic programs on the included VM, or compile them to native executables or WebAssembly.
+Magic v0.6.0 is a small, statically typed language with explicit capabilities, safe portable SIMD, scoped lexical arenas, multi-core work-stealing execution, fast large-codebase type/alias checking and parallel sharded dev/release builds, and fast parallel Z3 proofs with site-specific check elision in release builds. Run and test Magic programs on the included VM, or compile them to native executables or WebAssembly.
 
 [Read the docs](docs/README.md) · [Read the spec](spec.md) · [Browse the examples](examples/) · [See checked benchmarks](https://github.com/magic-language/benchmarks)
 
