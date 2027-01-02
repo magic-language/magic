@@ -330,16 +330,87 @@ MG_API mg_str mg_json_escape(mg_str input) {
     return mg_strbuf_take_str(&buf);
 }
 
+static bool mg_json_should_round_tie_up(double v, bool single, const char *digits, int len, int exp10) {
+    if (len <= 0 || len > 17) return false;
+    int last = digits[len - 1] - '0';
+    if ((last & 1) != 0) return false;
+    uint64_t sig;
+    int bexp;
+    if (single) {
+        float fv = (float)v;
+        uint32_t bits = 0;
+        memcpy(&bits, &fv, 4);
+        uint32_t eb = (bits >> 23) & 0xffu;
+        sig = (uint64_t)(bits & 0x7fffffu);
+        if (eb == 0) {
+            if (!sig) return false;
+            bexp = -149;
+        } else {
+            sig |= (1ull << 23);
+            bexp = (int)eb - 150;
+        }
+    } else {
+        uint64_t bits = 0;
+        memcpy(&bits, &v, 8);
+        uint64_t eb = (bits >> 52) & 0x7ffu;
+        sig = bits & 0xfffffffffffffull;
+        if (eb == 0) {
+            if (!sig) return false;
+            bexp = -1074;
+        } else {
+            sig |= (1ull << 52);
+            bexp = (int)eb - 1075;
+        }
+    }
+    int tz = __builtin_ctzll(sig);
+    uint64_t sig_odd = sig >> tz;
+    int p2 = bexp + tz;
+    if (p2 != exp10 - 1) return false;
+    if (exp10 < -27 || exp10 > 27) return false;
+    uint64_t m = 0;
+    for (int i = 0; i < len; ++i) m = m * 10u + (uint64_t)(digits[i] - '0');
+    __uint128_t p5 = 1;
+    int ae = exp10 < 0 ? -exp10 : exp10;
+    for (int i = 0; i < ae; ++i) p5 *= 5u;
+    __uint128_t lhs = (exp10 < 0) ? ((__uint128_t)sig_odd * p5) : (__uint128_t)sig_odd;
+    __uint128_t rhs = (exp10 >= 0) ? ((__uint128_t)(2u * m + 1u) * p5) : (__uint128_t)(2u * m + 1u);
+    if (lhs != rhs) return false;
+    char cand[64];
+    int clen = snprintf(cand, sizeof(cand), "%llue%d", (unsigned long long)(m + 1u), exp10);
+    if (clen <= 0 || (size_t)clen >= sizeof(cand)) return false;
+    double parsed = single ? (double)strtof(cand, NULL) : strtod(cand, NULL);
+    double target = single ? (double)fabsf((float)v) : fabs(v);
+    return parsed == target;
+}
+
 MG_API void mg_json_buf_push_float(mg_strbuf *out, double v, bool single) {
     if (!isfinite(v)) { mg_json_push_bytes(out, "null", 4); return; }
-    yyjson_val val;
+    yyjson_val val = { 0 };
     if (single) yyjson_set_float(&val, (float)v);
     else yyjson_set_real(&val, v);
     char buf[64];
-    const char *end = yyjson_write_number(&val, buf);
+    char *end = yyjson_write_number(&val, buf);
+    if (!end) mg_panic("json float encode failed");
     char *exp = memchr(buf, 'e', (size_t)(end - buf));
     if (!exp) {
         if (end - buf >= 2 && end[-2] == '.' && end[-1] == '0') end -= 2;
+        char *start = buf + (buf[0] == '-');
+        char *dot = memchr(start, '.', (size_t)(end - start));
+        char *last_p = end - 1;
+        while (last_p > start && (*last_p == '0' || *last_p == '.')) --last_p;
+        if (last_p >= start && ((*last_p - '0') & 1) == 0) {
+            char dtmp[32];
+            int dlen = 0;
+            int point = (int)((dot ? dot : end) - start);
+            for (char *q = start; q <= last_p && dlen < 32; ++q) {
+                if (*q != '.') dtmp[dlen++] = *q;
+            }
+            int lead = 0;
+            while (lead < dlen && dtmp[lead] == '0') { ++lead; --point; }
+            if (lead < dlen && mg_json_should_round_tie_up(v, single, dtmp + lead, dlen - lead, point - (dlen - lead))) {
+                *last_p = (char)(*last_p + 1);
+            }
+        }
         mg_json_push_bytes(out, buf, (size_t)(end - buf));
         return;
     }
@@ -350,6 +421,9 @@ MG_API void mg_json_buf_push_float(mg_strbuf *out, double v, bool single) {
     if (dot) memmove(dot, dot + 1, (size_t)(exp - dot - 1));
     int digits = (int)(exp - start) - (dot != NULL);
     while (digits > 1 && start[digits - 1] == '0') --digits;
+    if (mg_json_should_round_tie_up(v, single, start, digits, point - digits)) {
+        start[digits - 1] = (char)(start[digits - 1] + 1);
+    }
     char plain[384];
     char *p = plain;
     if (buf[0] == '-') *p++ = '-';

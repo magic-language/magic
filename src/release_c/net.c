@@ -1643,7 +1643,7 @@ static const char *mg_http_parse_headers(mg_http_conn *conn, bool ignore_empty_e
 
     size_t have = rlen - body_offset;
     conn->http11 = minor == 1;
-    conn->keep_alive = !head.close && (conn->http11 || head.keep_alive);
+    conn->keep_alive = !head.close && (conn->http11 || (head.keep_alive && !head.has_coding));
     if (head.expects_continue && conn->http11 && have == 0u && (head.has_coding || content_len > 0u)) {
         if (conn->server && __atomic_load_n(&conn->server->dispatch_limit, __ATOMIC_ACQUIRE) > 0) {
             const char reply[] = "HTTP/1.1 100 Continue\r\n\r\n";

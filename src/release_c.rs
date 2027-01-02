@@ -8960,7 +8960,7 @@ fn compile_c_units(
         vendor_compile_flags.push(af.clone());
     }
     for f in &extra_flags {
-        if !is_linker_only_flag(f) {
+        if !is_linker_only_flag(f) && !(lib_mode && (f == "-flto" || f.starts_with("-flto="))) {
             vendor_compile_flags.push(f.clone());
         }
     }
@@ -9084,7 +9084,9 @@ fn compile_c_units(
                     let prog_obj = guard.0.join("prog.o");
                     let mut cmd = Command::new("clang");
                     for f in &clang_flags {
-                        cmd.arg(f);
+                        if f != "-flto" && !f.starts_with("-flto=") {
+                            cmd.arg(f);
+                        }
                     }
                     for d in &vendor_defines {
                         cmd.arg(d);

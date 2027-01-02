@@ -1444,7 +1444,7 @@ fn parse_request_head(stream: &TcpStream, raw: &[u8], body_start: usize, max_bod
     }
 
     let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
-    let keep_alive = !fields.close && (http11 || fields.keep_alive);
+    let keep_alive = !fields.close && (http11 || (fields.keep_alive && !fields.coding));
     let body = if fields.coding { HttpRequestBody::Chunked(ChunkedRequestBody::default()) } else { HttpRequestBody::Fixed(content_len) };
     Ok(HttpRequestHead {
         method: method.to_owned(),

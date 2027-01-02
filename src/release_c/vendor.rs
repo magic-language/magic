@@ -162,7 +162,7 @@ pub(super) fn build(
 
         if let Some(dir) = cache {
             let cached_obj = dir.join(format!("vendor-{}-{key}.o", unit.name));
-            if cached_obj.is_file() {
+            if cached_obj.metadata().map(|m| m.is_file() && m.len() > 0).unwrap_or(false) {
                 objects.push(cached_obj);
                 continue;
             }
