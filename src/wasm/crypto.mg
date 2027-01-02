@@ -1279,6 +1279,28 @@ fn rt_ed25519_sign(seed: i64, msg: i64, shared: bool) -> Result<i64, str> {
     return Ok(v)
 }
 
+fn ed_mul_by_cofactor(p: i64, d2: i64, scr: i64) {
+    ed_pt_add(p, p, d2, scr)
+    ed_pt_add(p, p, d2, scr)
+    ed_pt_add(p, p, d2, scr)
+}
+
+fn ed_is_identity(p: i64, scr: i64) -> bool {
+    let encoded = scr
+    ed_pack_point(encoded, p, scr + 32)
+    if load_byte(encoded) != 1 {
+        return false
+    }
+    let mut i = 1
+    while i < 32 {
+        if load_byte(encoded + i) != 0 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
 fn rt_ed25519_verify(pk: i64, msg: i64, sig: i64, shared: bool) -> bool {
     let mut pv = pk
     let mut mv = msg
@@ -1316,6 +1338,10 @@ fn rt_ed25519_verify(pk: i64, msg: i64, sig: i64, shared: bool) -> bool {
     if not ed_unpack_point(a_pt, pp, d_gf, i_gf, scr) {
         return false
     }
+    ed_mul_by_cofactor(a_pt, d2, scr)
+    if ed_is_identity(a_pt, scr) {
+        return false
+    }
     if not ed_unpack_point(r_pt, sp, d_gf, i_gf, scr) {
         return false
     }
@@ -1334,6 +1360,8 @@ fn rt_ed25519_verify(pk: i64, msg: i64, sig: i64, shared: bool) -> bool {
     let q_work = heap(512)
     ed_scalarbase(lhs, sp + 32, bx, by, d2, q_tmp, q_work, scr)
     ed_scalarmult(ka, a_pt, k_sc, d2, q_work, scr)
+    ed_mul_by_cofactor(lhs, d2, scr)
+    ed_mul_by_cofactor(r_pt, d2, scr)
     ed_pt_add(r_pt, ka, d2, scr)
     let lhs_enc = heap(32)
     let rhs_enc = heap(32)

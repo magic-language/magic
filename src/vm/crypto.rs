@@ -1814,6 +1814,13 @@ pub fn ed25519_sign(seed: &[u8], msg: &[u8]) -> Result<Vec<u8>, &'static str> {
     Ok(sig)
 }
 
+fn mul_by_cofactor(mut point: [Gf; 4]) -> [Gf; 4] {
+    for _ in 0..3 {
+        point = pt_add(&point, &point);
+    }
+    point
+}
+
 pub fn ed25519_verify(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     if pubkey.len() != 32 || sig.len() != 64 {
         return false;
@@ -1827,6 +1834,10 @@ pub fn ed25519_verify(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let Some(a_pt) = unpack_point(&pk_arr) else {
         return false;
     };
+    let a8 = mul_by_cofactor(a_pt);
+    if !neq25519(&a8[0], &GF0) && !neq25519(&a8[1], &a8[2]) {
+        return false;
+    }
     let Some(r_pt) = unpack_point(&r_arr) else {
         return false;
     };
@@ -1836,8 +1847,8 @@ pub fn ed25519_verify(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     kh.update(msg);
     let k = reduce_64(&kh.finalize());
 
-    let lhs = scalarbase(&s_arr);
-    let ka = scalarmult(&a_pt, &k);
-    let rhs = pt_add(&r_pt, &ka);
+    let lhs = mul_by_cofactor(scalarbase(&s_arr));
+    let ka = scalarmult(&a8, &k);
+    let rhs = pt_add(&mul_by_cofactor(r_pt), &ka);
     pack_point(&lhs) == pack_point(&rhs)
 }
