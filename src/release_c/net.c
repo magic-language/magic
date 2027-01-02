@@ -1,3 +1,4 @@
+#include "picohttpparser.h"
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <netdb.h>
@@ -23,6 +24,7 @@
 #define MG_NET_MAX_HEADER_COUNT 100u
 #define MG_NET_MAX_METHOD_LEN 32u
 #define MG_NET_MAX_URI_LEN 8192u
+#define MG_NET_MAX_CHUNK_EXTENSION 4096u
 
 #if defined(MG_FIBER_AVAILABLE)
 #define MG_NET_FIBER 1
@@ -187,25 +189,6 @@ static int64_t mg_net_wait_slice(mg_context *ctx, int64_t left) {
     return ctx && left > 5 ? 5 : left;
 }
 
-static const unsigned char MG_NET_URI_MAP[256] = {
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
-};
-
 static const unsigned char MG_NET_HEADER_NAME_MAP[256] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -244,37 +227,12 @@ static const unsigned char MG_NET_HEADER_VALUE_MAP[256] = {
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
 };
 
-static inline bool mg_net_uri_token(unsigned char c) {
-    return MG_NET_URI_MAP[c] != 0u;
-}
-
 static inline bool mg_net_header_name_token(unsigned char c) {
     return MG_NET_HEADER_NAME_MAP[c] != 0u;
 }
 
 static inline bool mg_net_header_value_token(unsigned char c) {
     return MG_NET_HEADER_VALUE_MAP[c] != 0u;
-}
-
-static inline bool mg_net_method_token(unsigned char c) {
-    if (c >= (unsigned char)'A' && c <= (unsigned char)'Z') return true;
-    return MG_NET_HEADER_NAME_MAP[c] != 0u;
-}
-
-static bool mg_net_validate_method(const char *s, size_t n) {
-    if (n == 0u || n > (size_t)MG_NET_MAX_METHOD_LEN) return false;
-    for (size_t i = 0; i < n; ++i) {
-        if (!mg_net_method_token((unsigned char)s[i])) return false;
-    }
-    return true;
-}
-
-static bool mg_net_validate_uri(const char *s, size_t n) {
-    if (n == 0u || n > (size_t)MG_NET_MAX_URI_LEN) return false;
-    for (size_t i = 0; i < n; ++i) {
-        if (!mg_net_uri_token((unsigned char)s[i])) return false;
-    }
-    return true;
 }
 
 static bool mg_net_validate_header_name(const char *s, size_t n) {
@@ -327,12 +285,36 @@ static bool mg_net_value_token_list_has(const char *s, size_t n, const char *tok
     return false;
 }
 
-typedef struct mg_net_hdr {
-    char *key;
-    size_t key_len;
-    char *val;
-    size_t val_len;
-} mg_net_hdr;
+typedef struct mg_http_fields {
+    uint64_t length;
+    size_t hosts;
+    bool has_length;
+    bool has_coding;
+    bool chunked;
+    bool unsupported;
+    bool bad;
+    bool expects_continue;
+    bool bad_expect;
+    bool close;
+    bool keep_alive;
+    bool upgrade;
+} mg_http_fields;
+
+typedef enum mg_chunk_step {
+    MG_CHUNK_MORE,
+    MG_CHUNK_STEP,
+    MG_CHUNK_DONE,
+    MG_CHUNK_BAD,
+    MG_CHUNK_LARGE
+} mg_chunk_step;
+
+typedef struct mg_http_chunks {
+    struct phr_chunked_decoder decoder;
+    size_t scanned;
+    size_t tail;
+    bool trailers;
+    bool failed;
+} mg_http_chunks;
 
 typedef struct mg_http_conn mg_http_conn;
 typedef struct mg_http_srv mg_http_srv;
@@ -426,7 +408,6 @@ struct mg_http_conn {
     size_t query_len;
     size_t header_start;
     size_t header_end;
-    size_t header_count;
     uint8_t *body;
     size_t body_len;
     bool body_in_raw;
@@ -438,10 +419,10 @@ struct mg_http_conn {
     int64_t parse_deadline_ms;
     size_t body_received;
     size_t body_cap;
+    size_t head_scanned;
     size_t chunk_pos;
-    size_t chunk_remaining;
-    size_t trailer_bytes;
-    enum { MG_REQ_FIXED, MG_REQ_CHUNK_SIZE, MG_REQ_CHUNK_DATA, MG_REQ_CHUNK_END, MG_REQ_TRAILERS } parse_state;
+    bool chunked;
+    mg_http_chunks chunks;
 };
 
 typedef struct mg_tcp_socket {
@@ -1383,6 +1364,159 @@ MG_API const char *mg_net_http_local_port(int64_t srv_id, int64_t *out) {
     return NULL;
 }
 
+static void mg_http_fields_copy(const struct phr_header *fields, size_t count, mg_str **out_keys, mg_str **out_vals) {
+    mg_str *keys = count ? (mg_str *)malloc(count * sizeof(*keys)) : NULL;
+    mg_str *vals = count ? (mg_str *)malloc(count * sizeof(*vals)) : NULL;
+    if (count && (!keys || !vals)) mg_panic("out of memory");
+    for (size_t i = 0; i < count; ++i) {
+        char local[128];
+        size_t len = fields[i].name_len;
+        char *lower = len <= sizeof(local) ? local : (char *)malloc(len);
+        if (!lower) mg_panic("out of memory");
+        for (size_t k = 0; k < len; ++k) lower[k] = mg_net_lower(fields[i].name[k]);
+        keys[i] = mg_str_from_bytes(lower, (int64_t)len);
+        vals[i] = mg_str_from_bytes(fields[i].value, (int64_t)fields[i].value_len);
+        if (lower != local) free(lower);
+    }
+    *out_keys = keys;
+    *out_vals = vals;
+}
+
+static bool mg_http_lines_strict(const struct phr_header *fields, size_t count, const char *end) {
+    if (end[-2] != '\r' || end[-4] != '\r') return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!fields[i].name || (i && fields[i].name[-2] != '\r')) return false;
+    }
+    return true;
+}
+
+static bool mg_http_head_cut(const char *buf, size_t len) {
+    if (len < 2u || buf[len - 1u] != '\n') return false;
+    return buf[len - 2u] == '\n' || (len > 2u && buf[len - 2u] == '\r' && buf[len - 3u] == '\n');
+}
+
+static void mg_http_coding_read(const char *value, size_t len, mg_http_fields *out) {
+    bool named = false;
+    const char *end = value + len;
+    out->has_coding = true;
+    while (value < end) {
+        const char *comma = (const char *)memchr(value, ',', (size_t)(end - value));
+        const char *stop = comma ? comma : end;
+        const char *next = comma ? comma + 1u : end;
+        while (value < stop && (*value == ' ' || *value == '\t')) ++value;
+        while (stop > value && (stop[-1] == ' ' || stop[-1] == '\t')) --stop;
+        if (stop > value) {
+            named = true;
+            if (!mg_net_ieq(value, (size_t)(stop - value), "chunked", 7u)) out->unsupported = true;
+            else if (out->chunked) out->bad = true;
+            else out->chunked = true;
+        }
+        value = next;
+    }
+    if (!named) out->bad = true;
+}
+
+static void mg_http_fields_read(const struct phr_header *fields, size_t count, mg_http_fields *out) {
+    for (size_t i = 0; i < count; ++i) {
+        const char *key = fields[i].name, *value = fields[i].value;
+        size_t key_len = fields[i].name_len, value_len = fields[i].value_len;
+        if (mg_net_ieq(key, key_len, "content-length", 14u)) {
+            uint64_t length = 0;
+            if (!mg_net_parse_u64_strict(value, value_len, &length) || (out->has_length && length != out->length)) out->bad = true;
+            out->has_length = true;
+            out->length = length;
+        } else if (mg_net_ieq(key, key_len, "transfer-encoding", 17u)) {
+            mg_http_coding_read(value, value_len, out);
+        } else if (mg_net_ieq(key, key_len, "expect", 6u)) {
+            if (mg_net_ieq(value, value_len, "100-continue", 12u)) out->expects_continue = true;
+            else if (value_len) out->bad_expect = true;
+        } else if (mg_net_ieq(key, key_len, "host", 4u)) {
+            out->hosts++;
+        } else if (mg_net_ieq(key, key_len, "connection", 10u)) {
+            out->close |= mg_net_value_token_list_has(value, value_len, "close");
+            out->keep_alive |= mg_net_value_token_list_has(value, value_len, "keep-alive");
+            out->upgrade |= mg_net_value_token_list_has(value, value_len, "upgrade");
+        }
+    }
+    if (out->has_length && out->has_coding) out->bad = true;
+}
+
+static mg_chunk_step mg_http_chunks_refuse(mg_http_chunks *c, mg_chunk_step step) {
+    c->failed = true;
+    return step;
+}
+
+static bool mg_http_chunks_feed(mg_http_chunks *c, char *buf, size_t len, size_t *data) {
+    *data = len;
+    ssize_t rest = phr_decode_chunked(&c->decoder, buf, data);
+    c->decoder._total_read = 0;
+    c->decoder._total_overhead = 0;
+    if (rest >= 0) c->trailers = true;
+    return rest != -1;
+}
+
+static __attribute__((noinline)) mg_chunk_step mg_http_trailers_next(mg_http_chunks *c, const char *buf, size_t len, size_t *used) {
+    if (buf[0] == '\n') return mg_http_chunks_refuse(c, MG_CHUNK_BAD);
+    if (buf[0] == '\r') {
+        if (len < 2u) return MG_CHUNK_MORE;
+        if (buf[1] != '\n') return mg_http_chunks_refuse(c, MG_CHUNK_BAD);
+        *used = 2u;
+        return MG_CHUNK_DONE;
+    }
+    struct phr_header fields[MG_NET_MAX_HEADER_COUNT + 1u];
+    size_t count = MG_NET_MAX_HEADER_COUNT + 1u;
+    int end = phr_parse_headers(buf, len, fields, &count, c->scanned);
+    if (count > MG_NET_MAX_HEADER_COUNT) return mg_http_chunks_refuse(c, MG_CHUNK_LARGE);
+    if (end == -1) return mg_http_chunks_refuse(c, MG_CHUNK_BAD);
+    if ((end < 0 ? len : (size_t)end) > MG_NET_MAX_HEADER_BYTES) return mg_http_chunks_refuse(c, MG_CHUNK_LARGE);
+    if (end < 0) {
+        c->scanned = len;
+        return MG_CHUNK_MORE;
+    }
+    if (!mg_http_lines_strict(fields, count, buf + end) || !mg_valid_utf8(buf, (size_t)end)) return mg_http_chunks_refuse(c, MG_CHUNK_BAD);
+    *used = (size_t)end;
+    return MG_CHUNK_DONE;
+}
+
+static mg_chunk_step mg_http_chunks_next(mg_http_chunks *c, char *buf, size_t len, size_t want, size_t *used, size_t *data) {
+    *used = 0;
+    *data = 0;
+    if (c->failed) return MG_CHUNK_BAD;
+    if (!len) return MG_CHUNK_MORE;
+    if (c->trailers) return mg_http_trailers_next(c, buf, len, used);
+    size_t left = c->decoder.bytes_left_in_chunk;
+    size_t skip = 0, take;
+    if (left || c->tail) {
+        take = left < len ? left : len;
+        if (take > want) take = want;
+        if (take == left) {
+            if (left) c->tail = 2u;
+            size_t end = len - take < c->tail ? len - take : c->tail;
+            c->tail -= end;
+            take += end;
+        }
+    } else {
+        const char *nl = (const char *)memchr(buf, '\n', len);
+        size_t end = nl ? (size_t)(nl - buf) : len;
+        size_t digits = 0;
+        take = end + 1u;
+        if (nl && (!end || buf[end - 1u] != '\r')) return mg_http_chunks_refuse(c, MG_CHUNK_BAD);
+        if (buf[end - 1u] == '\r') --end;
+        while (digits < end && ((buf[digits] >= '0' && buf[digits] <= '9') || (mg_net_lower(buf[digits]) >= 'a' && mg_net_lower(buf[digits]) <= 'f'))) ++digits;
+        size_t mark = digits;
+        while (mark < end && (buf[mark] == ' ' || buf[mark] == '\t')) ++mark;
+        if (!digits || digits > MG_NET_MAX_CHUNK_EXTENSION || end - digits > MG_NET_MAX_CHUNK_EXTENSION
+            || (mark < end && buf[mark] != ';') || !mg_net_validate_header_value(buf + digits, end - digits)) {
+            return mg_http_chunks_refuse(c, MG_CHUNK_BAD);
+        }
+        if (!nl) return MG_CHUNK_MORE;
+        while (digits - skip > sizeof(size_t) * 2u && buf[skip] == '0') ++skip;
+    }
+    *used = take;
+    if (!mg_http_chunks_feed(c, buf + skip, take - skip, data)) return mg_http_chunks_refuse(c, MG_CHUNK_BAD);
+    return MG_CHUNK_STEP;
+}
+
 static ssize_t mg_http_read_available(int fd, void *buf, size_t len, unsigned *reads) {
     if (!*reads) return -2;
     --*reads;
@@ -1402,20 +1536,44 @@ static void mg_http_parse_reply(int fd, const char *status) {
     (void)shutdown(fd, SHUT_RDWR);
 }
 
+static __attribute__((noinline)) const char *mg_http_refuse_head(int fd, const char *raw, size_t len, const char *method, size_t method_len, const char *path, size_t path_len, size_t count) {
+    if (count > MG_NET_MAX_HEADER_COUNT) {
+        mg_http_parse_reply(fd, "431 Request Header Fields Too Large");
+        return "request headers too large";
+    }
+    if (path && path_len && path == method + method_len + 1u) {
+        const char *version = path + path_len + 1u;
+        size_t left = len - (size_t)(version - raw);
+        if (left >= 9u && memcmp(version, "HTTP/", 5u) == 0 && version[5] >= '0' && version[5] <= '9' && version[6] == '.'
+            && version[7] >= '0' && version[7] <= '9' && version[8] == '\r' && (version[5] != '1' || version[7] > '1')) {
+            mg_http_parse_reply(fd, "505 HTTP Version Not Supported");
+            return "unsupported http version";
+        }
+    }
+    mg_http_parse_reply(fd, "400 Bad Request");
+    return "invalid http request";
+}
+
 static const char *mg_http_parse_headers(mg_http_conn *conn, bool ignore_empty_eof, bool *empty, bool *waiting, unsigned *reads) {
     int cfd = conn->fd;
-    size_t scan_pos = 0;
-    const char *hend = NULL;
+    struct phr_header fields[MG_NET_MAX_HEADER_COUNT + 1u];
+    const char *method = NULL, *target = NULL;
+    size_t mlen = 0, tlen = 0, count = 0;
+    int minor = 0, used = -2;
 #define MG_PARSE_REPLY(status, msg) do { mg_http_parse_reply(cfd, status); return (msg); } while (0)
     for (;;) {
         if (mg_net_mono_ms() >= conn->parse_deadline_ms) {
             MG_PARSE_REPLY("408 Request Timeout", "slowloris header timeout");
         }
         size_t len = conn->pending_len;
-        if (len >= 4u) {
-            hend = mg_net_find_mem(conn->pending + scan_pos, len - scan_pos, "\r\n\r\n", 4u);
-            if (hend) break;
-            scan_pos = len - 3u;
+        if (len > conn->head_scanned) {
+            count = MG_NET_MAX_HEADER_COUNT + 1u;
+            used = phr_parse_request(conn->pending, len, &method, &mlen, &target, &tlen, &minor, fields, &count, conn->head_scanned);
+            if (used == -1 || (used == -2 && mg_http_head_cut(conn->pending, len))) {
+                return mg_http_refuse_head(cfd, conn->pending, len, method, mlen, target, tlen, count);
+            }
+            if (used > 0) break;
+            conn->head_scanned = len;
         }
         if (len >= MG_NET_MAX_HEADER_BYTES) {
             MG_PARSE_REPLY("431 Request Header Fields Too Large", "request headers too large");
@@ -1443,155 +1601,50 @@ static const char *mg_http_parse_headers(mg_http_conn *conn, bool ignore_empty_e
     }
     char *raw = conn->pending;
     size_t rlen = conn->pending_len;
-    size_t hlen = (size_t)(hend - raw);
-    if (hlen + 4u > (size_t)MG_NET_MAX_HEADER_BYTES) {
+    size_t body_offset = (size_t)used;
+    if (body_offset > (size_t)MG_NET_MAX_HEADER_BYTES) {
         MG_PARSE_REPLY("431 Request Header Fields Too Large", "request headers too large");
     }
-    if (!mg_valid_utf8(raw, hlen)) {
+    const char *version = target + tlen + 1u;
+    if (method != raw || target != raw + mlen + 1u || memcmp(version, "HTTP/1.", 7u) != 0 || version[8] != '\r'
+        || mlen > MG_NET_MAX_METHOD_LEN || tlen > MG_NET_MAX_URI_LEN || minor > 1 || count > MG_NET_MAX_HEADER_COUNT) {
+        return mg_http_refuse_head(cfd, raw, rlen, method, mlen, target, tlen, count);
+    }
+    if (!mg_valid_utf8(raw, body_offset)) {
         MG_PARSE_REPLY("400 Bad Request", "invalid UTF-8");
     }
-    const char *line_end = mg_net_find_mem(raw, hlen, "\r\n", 2u);
-    size_t rl_len = line_end ? (size_t)(line_end - raw) : hlen;
-    const char *sp1 = (const char *)memchr(raw, ' ', rl_len);
-    if (!sp1 || sp1 == raw) { MG_PARSE_REPLY("400 Bad Request", "invalid http request"); }
-    size_t mlen = (size_t)(sp1 - raw);
-    if (!mg_net_validate_method(raw, mlen)) { MG_PARSE_REPLY("400 Bad Request", "invalid http request"); }
-    const char *pstart = sp1 + 1u;
-    size_t rem = rl_len - mlen - 1u;
-    const char *sp2 = (const char *)memchr(pstart, ' ', rem);
-    if (!sp2 || sp2 == pstart) { MG_PARSE_REPLY("400 Bad Request", "invalid http request"); }
-    size_t tlen = (size_t)(sp2 - pstart);
-    if (!mg_net_validate_uri(pstart, tlen)) { MG_PARSE_REPLY("400 Bad Request", "invalid http request"); }
-    const char *vstart = sp2 + 1u;
-    size_t vlen = rl_len - (size_t)(vstart - raw);
-    if (vlen != 8u || memcmp(vstart, "HTTP/1.", 7u) != 0 || (vstart[7] != '0' && vstart[7] != '1')) {
-        if (vlen >= 5u && memcmp(vstart, "HTTP/", 5u) == 0) {
-            MG_PARSE_REPLY("505 HTTP Version Not Supported", "unsupported http version");
-        }
-        MG_PARSE_REPLY("400 Bad Request", "invalid http request");
+    mg_http_fields head = {0};
+    bool strict = mg_http_lines_strict(fields, count, raw + body_offset);
+    if (strict) mg_http_fields_read(fields, count, &head);
+    if (!strict || head.bad || (minor == 1 && head.hosts != 1u)) {
+        MG_PARSE_REPLY("400 Bad Request", head.bad ? "smuggled request rejected" : "invalid http header");
     }
-    const char *qmark = (const char *)memchr(pstart, '?', tlen);
-    size_t plen = qmark ? (size_t)(qmark - pstart) : tlen;
-    const char *qstart = qmark ? (qmark + 1u) : "";
-    size_t qlen = qmark ? (tlen - plen - 1u) : 0u;
-
-    uint64_t content_len_u64 = 0;
-    bool has_cl = false;
-    bool has_te = false;
-    bool te_chunked = false;
-    bool te_unsupported = false;
-    bool expects_100 = false;
-    bool bad_expect = false;
-    bool wants_close = false;
-    bool wants_keep_alive = false;
-    bool smuggled = false;
-    bool bad_header = false;
-    size_t header_lines = 0;
-    size_t host_count = 0;
-    if (line_end) {
-        const char *cur = line_end + 2u;
-        const char *limit = raw + hlen;
-        while (cur < limit) {
-            const char *nl = mg_net_find_mem(cur, (size_t)(limit - cur), "\r\n", 2u);
-            size_t llen = nl ? (size_t)(nl - cur) : (size_t)(limit - cur);
-            if (llen > 0) {
-                header_lines++;
-                if (header_lines > (size_t)MG_NET_MAX_HEADER_COUNT) {
-                    MG_PARSE_REPLY("431 Request Header Fields Too Large", "request headers too large");
-                }
-                if (cur[0] == ' ' || cur[0] == '\t') { bad_header = true; break; }
-                const char *col = (const char *)memchr(cur, ':', llen);
-                if (!col) { bad_header = true; break; }
-                if (col == cur) { bad_header = true; break; }
-                if (col[-1] == ' ' || col[-1] == '\t') { bad_header = true; break; }
-                const char *ks = cur;
-                const char *ke = col;
-                const char *vs = col + 1u;
-                const char *ve = cur + llen;
-                while (vs < ve && (*vs == ' ' || *vs == '\t')) vs++;
-                while (ve > vs && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
-                size_t kl = (size_t)(ke - ks);
-                size_t vl = (size_t)(ve - vs);
-                if (!mg_net_validate_header_name(ks, kl)) { bad_header = true; break; }
-                if (!mg_net_validate_header_value(vs, vl)) { bad_header = true; break; }
-                if (mg_net_ieq(ks, kl, "content-length", 14u)) {
-                    uint64_t cv64 = 0;
-                    if (!mg_net_parse_u64_strict(vs, vl, &cv64)) { smuggled = true; break; }
-                    if (has_cl && cv64 != content_len_u64) { smuggled = true; break; }
-                    has_cl = true;
-                    content_len_u64 = cv64;
-                } else if (mg_net_ieq(ks, kl, "transfer-encoding", 17u)) {
-                    if (has_cl) { smuggled = true; break; }
-                    has_te = true;
-                    bool saw_tok = false;
-                    const char *tp = vs;
-                    const char *tend = vs + vl;
-                    while (tp < tend) {
-                        const char *comma = (const char *)memchr(tp, ',', (size_t)(tend - tp));
-                        const char *ts = tp;
-                        const char *te = comma ? comma : tend;
-                        while (ts < te && (*ts == ' ' || *ts == '\t')) ts++;
-                        while (te > ts && (te[-1] == ' ' || te[-1] == '\t')) te--;
-                        if (te > ts) {
-                            saw_tok = true;
-                            if (mg_net_ieq(ts, (size_t)(te - ts), "chunked", 7u)) {
-                                if (te_chunked) smuggled = true;
-                                else te_chunked = true;
-                            } else {
-                                te_unsupported = true;
-                            }
-                        }
-                        if (!comma) break;
-                        tp = comma + 1u;
-                    }
-                    if (!saw_tok) smuggled = true;
-                } else if (mg_net_ieq(ks, kl, "expect", 6u)) {
-                    if (vl > 0u) {
-                        if (mg_net_ieq(vs, vl, "100-continue", 12u)) expects_100 = true;
-                        else bad_expect = true;
-                    }
-                } else if (mg_net_ieq(ks, kl, "host", 4u)) {
-                    host_count++;
-                } else if (mg_net_ieq(ks, kl, "connection", 10u)) {
-                    wants_close |= mg_net_value_token_list_has(vs, vl, "close");
-                    wants_keep_alive |= mg_net_value_token_list_has(vs, vl, "keep-alive");
-                }
-                if (has_cl && has_te) { smuggled = true; break; }
-
-            }
-            if (!nl) break;
-            cur = nl + 2u;
-        }
-    }
-    if (smuggled || bad_header || (vstart[7] == '1' && host_count != 1u)) {
-        MG_PARSE_REPLY("400 Bad Request", smuggled ? "smuggled request rejected" : "invalid http header");
-    }
-    if (bad_expect) {
+    if (head.bad_expect) {
         MG_PARSE_REPLY("417 Expectation Failed", "expectation failed");
     }
-    if (content_len_u64 > (uint64_t)conn->server->body_limit) {
+    if (head.length > (uint64_t)conn->server->body_limit) {
         MG_PARSE_REPLY("413 Payload Too Large", "request body too large");
     }
-    if (has_te && (!te_chunked || te_unsupported)) {
+    if (head.has_coding && (!head.chunked || head.unsupported)) {
         MG_PARSE_REPLY("501 Not Implemented", "transfer-encoding not supported");
     }
-    size_t content_len = (size_t)content_len_u64;
+    size_t content_len = (size_t)head.length;
+    const char *qmark = (const char *)memchr(target, '?', tlen);
+    size_t plen = qmark ? (size_t)(qmark - target) : tlen;
 
-    conn->header_start = line_end ? (size_t)(line_end - raw) + 2u : hlen;
-    conn->header_end = hlen;
-    conn->header_count = header_lines;
+    conn->header_start = (size_t)(version - raw) + 10u;
+    conn->header_end = body_offset;
     conn->method = raw;
     conn->method_len = mlen;
-    conn->path = pstart;
+    conn->path = target;
     conn->path_len = plen;
-    conn->query = qmark ? qstart : NULL;
-    conn->query_len = qlen;
+    conn->query = qmark ? qmark + 1u : NULL;
+    conn->query_len = qmark ? tlen - plen - 1u : 0u;
 
-    size_t body_offset = hlen + 4u;
     size_t have = rlen - body_offset;
-    conn->http11 = vstart[7] == '1';
-    conn->keep_alive = !wants_close && (conn->http11 || wants_keep_alive);
-    if (expects_100 && conn->http11 && have == 0u && (has_te || content_len > 0u)) {
+    conn->http11 = minor == 1;
+    conn->keep_alive = !head.close && (conn->http11 || head.keep_alive);
+    if (head.expects_continue && conn->http11 && have == 0u && (head.has_coding || content_len > 0u)) {
         if (conn->server && __atomic_load_n(&conn->server->dispatch_limit, __ATOMIC_ACQUIRE) > 0) {
             const char reply[] = "HTTP/1.1 100 Continue\r\n\r\n";
             ssize_t n;
@@ -1602,16 +1655,16 @@ static const char *mg_http_parse_headers(mg_http_conn *conn, bool ignore_empty_e
             conn->deferred_continue = true;
         }
     }
-    if (has_te) {
+    if (head.has_coding) {
         conn->raw = (char *)malloc(body_offset);
         if (!conn->raw) return "read failed";
         memcpy(conn->raw, raw, body_offset);
         conn->raw_cap = body_offset;
         conn->method = conn->raw;
-        conn->path = conn->raw + (pstart - raw);
-        if (qmark) conn->query = conn->raw + (qstart - raw);
+        conn->path = conn->raw + (target - raw);
+        if (qmark) conn->query = conn->raw + (qmark + 1u - raw);
         conn->chunk_pos = body_offset;
-        conn->parse_state = MG_REQ_CHUNK_SIZE;
+        conn->chunked = true;
         return NULL;
     }
     conn->raw = raw;
@@ -1644,83 +1697,44 @@ static bool mg_http_body_append(mg_http_conn *c, size_t *len, const char *data, 
     return true;
 }
 
-static bool mg_http_chunk_size(const char *part, size_t len, size_t *out) {
-    const char *semi = (const char *)memchr(part, ';', len);
-    if (semi) len = (size_t)(semi - part);
-    while (len && (*part == ' ' || *part == '\t')) { ++part; --len; }
-    while (len && (part[len - 1u] == ' ' || part[len - 1u] == '\t')) --len;
-    if (!len) return false;
-    size_t size = 0;
-    for (size_t i = 0; i < len; ++i) {
-        char ch = mg_net_lower(part[i]);
-        size_t d = ch >= '0' && ch <= '9' ? (size_t)(ch - '0') :
-            ch >= 'a' && ch <= 'f' ? (size_t)(ch - 'a' + 10) : 16u;
-        if (d >= 16u || size > (SIZE_MAX - d) / 16u) return false;
-        size = size * 16u + d;
-    }
-    *out = size;
-    return true;
-}
-
 static const char *mg_http_parse_body(mg_http_conn *c, bool *waiting, unsigned *reads) {
     char tmp[4096];
 #define MG_BODY_REPLY(status, msg) do { mg_http_parse_reply(c->fd, status); return (msg); } while (0)
     for (;;) {
-        if (mg_net_mono_ms() >= c->parse_deadline_ms) MG_BODY_REPLY("408 Request Timeout", "slowloris body timeout");
+        if (mg_net_mono_ms() >= c->parse_deadline_ms) {
+            if (c->deferred) return "read timeout";
+            MG_BODY_REPLY("408 Request Timeout", "slowloris body timeout");
+        }
         size_t want = sizeof(tmp);
-        if (c->parse_state == MG_REQ_FIXED) {
+        if (!c->chunked) {
             size_t remaining = c->body_len - c->body_received;
             if (remaining == 0) return NULL;
             if (want > remaining) want = remaining;
         } else {
             size_t avail = c->pending_len - c->chunk_pos;
-            const char *part = c->pending + c->chunk_pos;
-            if (c->parse_state == MG_REQ_CHUNK_DATA && avail) {
-                size_t take = avail < c->chunk_remaining ? avail : c->chunk_remaining;
-                if (!mg_http_body_append(c, &c->body_len, part, take)) return "read failed";
-                c->chunk_pos += take;
-                c->chunk_remaining -= take;
-                if (!c->chunk_remaining) c->parse_state = MG_REQ_CHUNK_END;
-                continue;
-            }
-            if (c->parse_state == MG_REQ_CHUNK_END && avail >= 2u) {
-                if (memcmp(part, "\r\n", 2u) != 0) break;
-                c->chunk_pos += 2u;
-                c->parse_state = MG_REQ_CHUNK_SIZE;
-                continue;
-            }
-            if (c->parse_state == MG_REQ_CHUNK_SIZE || c->parse_state == MG_REQ_TRAILERS) {
-                const char *nl = mg_net_find_mem(part, avail, "\r\n", 2u);
-                size_t len = nl ? (size_t)(nl - part) : avail;
-                if (c->parse_state == MG_REQ_TRAILERS) {
-                    if (c->trailer_bytes + len + (nl ? 2u : 0u) > MG_NET_MAX_HEADER_BYTES)
-                        MG_BODY_REPLY("431 Request Header Fields Too Large", "request trailers too large");
-                    if (nl) {
-                        c->chunk_pos += len + 2u;
-                        c->trailer_bytes += len + 2u;
-                        if (len) continue;
-                        size_t extra = c->pending_len - c->chunk_pos;
-                        if (extra) memmove(c->pending, c->pending + c->chunk_pos, extra);
-                        else {
-                            free(c->pending);
-                            c->pending = NULL;
-                            c->pending_cap = 0;
-                        }
-                        c->pending_len = extra;
-                        return NULL;
-                    }
-                } else if (nl) {
-                    size_t size;
-                    if (!mg_http_chunk_size(part, len, &size)) break;
-                    if (size > c->server->body_limit - c->body_len)
-                        MG_BODY_REPLY("413 Payload Too Large", "request body too large");
-                    c->chunk_pos += len + 2u;
-                    c->chunk_remaining = size;
-                    c->parse_state = size ? MG_REQ_CHUNK_DATA : MG_REQ_TRAILERS;
-                    continue;
-                } else if (avail > 4096u) {
-                    break;
+            char *part = c->pending + c->chunk_pos;
+            size_t used = 0, data = 0;
+            mg_chunk_step step = mg_http_chunks_next(&c->chunks, part, avail, SIZE_MAX, &used, &data);
+            if (step == MG_CHUNK_BAD) MG_BODY_REPLY("400 Bad Request", "invalid chunked request");
+            if (step == MG_CHUNK_LARGE) MG_BODY_REPLY("431 Request Header Fields Too Large", "request trailers too large");
+            if (data && !mg_http_body_append(c, &c->body_len, part, data)) return "read failed";
+            c->chunk_pos += used;
+            if (step == MG_CHUNK_STEP) {
+                if (c->chunks.decoder.bytes_left_in_chunk > c->server->body_limit - c->body_len) {
+                    MG_BODY_REPLY("413 Payload Too Large", "request body too large");
                 }
+                continue;
+            }
+            if (step == MG_CHUNK_DONE) {
+                size_t extra = c->pending_len - c->chunk_pos;
+                if (extra) memmove(c->pending, c->pending + c->chunk_pos, extra);
+                else {
+                    free(c->pending);
+                    c->pending = NULL;
+                    c->pending_cap = 0;
+                }
+                c->pending_len = extra;
+                return NULL;
             }
             if (c->chunk_pos && (c->chunk_pos >= 4096u || c->chunk_pos == c->pending_len)) {
                 memmove(c->pending, part, avail);
@@ -1734,14 +1748,16 @@ static const char *mg_http_parse_body(mg_http_conn *c, bool *waiting, unsigned *
             return NULL;
         }
         if (n < 0) return "read failed";
-        if (n == 0) MG_BODY_REPLY("400 Bad Request", "unexpected eof");
-        if (c->parse_state == MG_REQ_FIXED) {
+        if (n == 0) {
+            if (c->deferred) return "unexpected eof";
+            MG_BODY_REPLY("400 Bad Request", "unexpected eof");
+        }
+        if (!c->chunked) {
             if (!mg_http_body_append(c, &c->body_received, tmp, (size_t)n)) return "read failed";
         } else if (!mg_net_buf_append(&c->pending, &c->pending_len, &c->pending_cap, tmp, (size_t)n)) {
             return "read failed";
         }
     }
-    MG_BODY_REPLY("400 Bad Request", "invalid chunked request");
 #undef MG_BODY_REPLY
 }
 
@@ -1752,7 +1768,7 @@ static const char *mg_net_http_parse_conn_handle(mg_http_conn *c, bool ignore_em
         if (error || *empty || *waiting) return error;
     }
     if (c->deferred) return NULL;
-    if (c->parse_state == MG_REQ_FIXED && c->body_received == c->body_len) return NULL;
+    if (!c->chunked && c->body_received == c->body_len) return NULL;
     return mg_http_parse_body(c, waiting, &reads);
 }
 
@@ -2358,30 +2374,33 @@ MG_API mg_str mg_net_http_req_query(int64_t id) {
     return val;
 }
 
-static const char *mg_http_deferred_read(mg_http_conn *c) {
-    if (!c->deferred) return NULL;
+static void mg_http_deferred_read(mg_http_conn *c) {
+    if (!c->deferred) return;
+    const char *error = NULL;
     if (c->deferred_continue) {
         const char reply[] = "HTTP/1.1 100 Continue\r\n\r\n";
-        const char *error = mg_http_write(c, reply, sizeof(reply) - 1u, NULL, 0, NULL, 0);
-        if (error) return error;
+        error = mg_http_write(c, reply, sizeof(reply) - 1u, NULL, 0, NULL, 0);
         c->deferred_continue = false;
     }
-    c->deferred = false;
     c->parse_deadline_ms = mg_net_after_ms(c->server->read_ms);
-    for (;;) {
+    while (!error) {
         bool waiting = false;
         unsigned reads = 16;
-        const char *error = mg_http_parse_body(c, &waiting, &reads);
-        if (!waiting) return error;
+        error = mg_http_parse_body(c, &waiting, &reads);
+        if (error || !waiting) break;
         int64_t left = c->parse_deadline_ms - mg_net_mono_ms();
-        if (left <= 0) return "read timeout";
-        if (!mg_net_await(c->fd, 0, left)) return "read timeout";
+        if (left <= 0 || !mg_net_await(c->fd, 0, left)) error = "read timeout";
     }
+    if (error) {
+        c->body_len = 0;
+        c->keep_alive = false;
+    }
+    c->deferred = false;
 }
 
 MG_API mg_str mg_net_http_req_body(int64_t id) {
     mg_http_conn *c = mg_http_conn_acquire(id);
-    if (c && c->deferred) (void)mg_http_deferred_read(c);
+    if (c) mg_http_deferred_read(c);
     mg_str val = c && c->body_len ? mg_net_utf8_lossy(c->body, c->body_len) : mg_str_from_static("", 0);
     mg_http_conn_drop(c);
     return val;
@@ -2389,8 +2408,8 @@ MG_API mg_str mg_net_http_req_body(int64_t id) {
 
 MG_API void *mg_net_http_req_body_view(int64_t id, const uint8_t **out_data, int64_t *out_len) {
     mg_http_conn *c = mg_http_conn_acquire(id);
-    if (c && c->deferred) (void)mg_http_deferred_read(c);
-    *out_data = c ? c->body : NULL;
+    if (c) mg_http_deferred_read(c);
+    *out_data = c && c->body_len ? c->body : NULL;
     *out_len = c ? (int64_t)c->body_len : 0;
     return c;
 }
@@ -2399,28 +2418,21 @@ MG_API void mg_net_http_req_body_release(void *raw) {
     mg_http_conn_drop((mg_http_conn *)raw);
 }
 
-static mg_net_hdr mg_http_header_next(const char **start, const char *limit) {
-    const char *cur = *start;
-    const char *nl = mg_net_find_mem(cur, (size_t)(limit - cur), "\r\n", 2u);
-    const char *end = nl ? nl : limit;
-    const char *colon = (const char *)memchr(cur, ':', (size_t)(end - cur));
-    const char *val = colon + 1u;
-    while (val < end && (*val == ' ' || *val == '\t')) ++val;
-    *start = nl ? nl + 2u : limit;
-    while (end > val && (end[-1] == ' ' || end[-1] == '\t')) --end;
-    return (mg_net_hdr){ (char *)cur, (size_t)(colon - cur), (char *)val, (size_t)(end - val) };
+static size_t mg_http_conn_fields(const mg_http_conn *c, struct phr_header *fields) {
+    size_t count = MG_NET_MAX_HEADER_COUNT;
+    int end = phr_parse_headers(c->raw + c->header_start, c->header_end - c->header_start, fields, &count, 0);
+    return end < 0 ? 0u : count;
 }
 
 MG_API mg_str mg_net_http_req_header(int64_t id, mg_str name) {
     mg_http_conn *c = mg_http_conn_acquire(id);
     mg_str val = mg_str_from_static("", 0);
     if (c) {
-        const char *start = c->raw + c->header_start;
-        const char *limit = c->raw + c->header_end;
-        while (start < limit) {
-            mg_net_hdr h = mg_http_header_next(&start, limit);
-            if (mg_net_ieq(h.key, h.key_len, mg_str_ptr(&name), (size_t)mg_str_len(name))) {
-                val = mg_str_from_bytes(h.val, (int64_t)h.val_len);
+        struct phr_header fields[MG_NET_MAX_HEADER_COUNT];
+        size_t count = mg_http_conn_fields(c, fields);
+        for (size_t i = 0; i < count; ++i) {
+            if (mg_net_ieq(fields[i].name, fields[i].name_len, mg_str_ptr(&name), (size_t)mg_str_len(name))) {
+                val = mg_str_from_bytes(fields[i].value, (int64_t)fields[i].value_len);
                 break;
             }
         }
@@ -2431,27 +2443,10 @@ MG_API mg_str mg_net_http_req_header(int64_t id, mg_str name) {
 
 MG_API void mg_net_http_req_headers_raw(int64_t id, mg_str **out_keys, mg_str **out_vals, int64_t *out_count) {
     mg_http_conn *c = mg_http_conn_acquire(id);
-    size_t count = c ? c->header_count : 0;
-    mg_str *keys = count ? (mg_str *)malloc(count * sizeof(*keys)) : NULL;
-    mg_str *vals = count ? (mg_str *)malloc(count * sizeof(*vals)) : NULL;
-    if (count && (!keys || !vals)) mg_panic("out of memory");
-    if (count) {
-        const char *start = c->raw + c->header_start;
-        const char *limit = c->raw + c->header_end;
-        for (size_t i = 0; i < count; ++i) {
-            mg_net_hdr h = mg_http_header_next(&start, limit);
-            char local[128];
-            char *lower = h.key_len <= sizeof(local) ? local : (char *)malloc(h.key_len);
-            if (!lower) mg_panic("out of memory");
-            for (size_t k = 0; k < h.key_len; ++k) lower[k] = mg_net_lower(h.key[k]);
-            keys[i] = mg_str_from_bytes(lower, (int64_t)h.key_len);
-            vals[i] = mg_str_from_bytes(h.val, (int64_t)h.val_len);
-            if (lower != local) free(lower);
-        }
-    }
+    struct phr_header fields[MG_NET_MAX_HEADER_COUNT];
+    size_t count = c ? mg_http_conn_fields(c, fields) : 0;
+    mg_http_fields_copy(fields, count, out_keys, out_vals);
     mg_http_conn_drop(c);
-    *out_keys = keys;
-    *out_vals = vals;
     *out_count = (int64_t)count;
 }
 
@@ -2912,67 +2907,6 @@ MG_API void mg_net_http_close(int64_t handle) {
     pthread_mutex_unlock(&owner->mu);
 }
 
-static bool mg_net_decode_chunked(const char *data, size_t len, char **out_buf, size_t *out_len) {
-    char *out = NULL;
-    size_t olen = 0, ocap = 0;
-    size_t pos = 0;
-    for (;;) {
-        const char *nl = mg_net_find_mem(data + pos, len - pos, "\r\n", 2u);
-        if (!nl) { free(out); return false; }
-        size_t llen = (size_t)(nl - (data + pos));
-        const char *semi = (const char *)memchr(data + pos, ';', llen);
-        size_t hlen = semi ? (size_t)(semi - (data + pos)) : llen;
-        const char *hs = data + pos;
-        while (hlen > 0 && (*hs == ' ' || *hs == '\t')) { hs++; hlen--; }
-        while (hlen > 0 && (hs[hlen - 1u] == ' ' || hs[hlen - 1u] == '\t')) hlen--;
-        if (hlen == 0) { free(out); return false; }
-        size_t chunk = 0;
-        for (size_t i = 0; i < hlen; ++i) {
-            char c = hs[i];
-            size_t d = 0;
-            if (c >= '0' && c <= '9') d = (size_t)(c - '0');
-            else if (c >= 'a' && c <= 'f') d = (size_t)(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') d = (size_t)(c - 'A' + 10);
-            else { free(out); return false; }
-            if (chunk > (SIZE_MAX - d) / 16u) { free(out); return false; }
-            chunk = chunk * 16u + d;
-        }
-        pos = (size_t)(nl - data) + 2u;
-        if (chunk == 0) {
-            for (;;) {
-                const char *tnl = mg_net_find_mem(data + pos, len - pos, "\r\n", 2u);
-                if (!tnl) { free(out); return false; }
-                size_t tlen = (size_t)(tnl - (data + pos));
-                pos = (size_t)(tnl - data) + 2u;
-                if (tlen == 0u) break;
-            }
-            break;
-        }
-        if (chunk > len - pos || len - pos - chunk < 2u || olen + chunk > MG_NET_MAX_BODY_BYTES) {
-            free(out);
-            return false;
-        }
-        if (data[pos + chunk] != '\r' || data[pos + chunk + 1u] != '\n') {
-            free(out);
-            return false;
-        }
-        if (olen + chunk > ocap) {
-            size_t ncap = ocap ? ocap * 2u : 1024u;
-            while (ncap < olen + chunk) ncap *= 2u;
-            char *next = (char *)realloc(out, ncap);
-            if (!next) { free(out); return false; }
-            out = next;
-            ocap = ncap;
-        }
-        memcpy(out + olen, data + pos, chunk);
-        olen += chunk;
-        pos += chunk + 2u;
-    }
-    *out_buf = out;
-    *out_len = olen;
-    return true;
-}
-
 typedef struct mg_ssl_api {
     bool ok;
     const void *(*tls_client_method)(void);
@@ -3091,127 +3025,123 @@ static const char *mg_tls_set_expect_host(void *ssl, const char *host) {
     return NULL;
 }
 
-static bool mg_net_http_buffered_complete(const char *raw, size_t raw_len, bool is_head, bool *reusable) {
-    if (reusable) *reusable = false;
-    if (!raw_len) return false;
-    size_t offset = 0;
-    size_t interim_count = 0;
-    const char *hdr_base = NULL;
-    const char *hend = NULL;
-    const char *line_end = NULL;
-    size_t hlen = 0;
-    size_t status = 0;
-    bool clean = true;
-    bool chunked, has_te, has_cl;
-    size_t cl;
-    for (;;) {
-        hdr_base = raw + offset;
-        size_t rem_len = raw_len - offset;
-        hend = mg_net_find_mem(hdr_base, rem_len, "\r\n\r\n", 4u);
-        if (!hend) return false;
-        hlen = (size_t)(hend - hdr_base);
-        if (!mg_valid_utf8(hdr_base, hlen)) return true;
-        line_end = mg_net_find_mem(hdr_base, hlen, "\r\n", 2u);
-        size_t sl_len = line_end ? (size_t)(line_end - hdr_base) : hlen;
-        if (sl_len < 12u || memcmp(hdr_base, "HTTP/1.", 7u) != 0) return true;
-        const char *sp1 = (const char *)memchr(hdr_base, ' ', sl_len);
-        if (!sp1) return true;
-        const char *st_start = sp1 + 1u;
-        size_t st_rem = sl_len - (size_t)(st_start - hdr_base);
-        const char *sp2 = (const char *)memchr(st_start, ' ', st_rem);
-        size_t st_len = sp2 ? (size_t)(sp2 - st_start) : st_rem;
-        status = 0;
-        if (!mg_net_parse_usize(st_start, st_len, &status)) return true;
-        bool interim = status >= 100u && status < 200u && status != 101u;
-        clean = clean && memcmp(hdr_base, "HTTP/1.1 ", 9u) == 0 && status >= 100u && status <= 599u;
-        chunked = false;
-        has_te = false;
-        has_cl = false;
-        cl = 0;
-        if (line_end) {
-            const char *cur = line_end + 2u;
-            const char *limit = hdr_base + hlen;
-            while (cur < limit) {
-                const char *nl = mg_net_find_mem(cur, (size_t)(limit - cur), "\r\n", 2u);
-                size_t llen = nl ? (size_t)(nl - cur) : (size_t)(limit - cur);
-                const char *col = (const char *)memchr(cur, ':', llen);
-                if (col) {
-                    const char *ks = cur, *ke = col;
-                    while (ks < ke && (*ks == ' ' || *ks == '\t')) ks++;
-                    while (ke > ks && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
-                    const char *vs = col + 1u, *ve = cur + llen;
-                    while (vs < ve && (*vs == ' ' || *vs == '\t')) vs++;
-                    while (ve > vs && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
-                    size_t kl = (size_t)(ke - ks);
-                    size_t vl = (size_t)(ve - vs);
-                    clean = clean && ks == cur && ke == col && mg_net_validate_header_name(ks, kl) && mg_net_validate_header_value(vs, vl);
-                    if (mg_net_ieq(ks, kl, "transfer-encoding", 17u)) {
-                        clean = clean && !has_te && mg_net_ieq(vs, vl, "chunked", 7u);
-                        has_te = true;
-                        chunked |= mg_net_icontains(vs, vl, "chunked", 7u);
-                    } else if (mg_net_ieq(ks, kl, "connection", 10u)) {
-                        clean = clean && !mg_net_value_token_list_has(vs, vl, "close") && !mg_net_value_token_list_has(vs, vl, "upgrade");
-                    } else if (mg_net_ieq(ks, kl, "content-length", 14u)) {
-                        size_t cv = 0;
-                        if (!interim && (!mg_net_parse_usize(vs, vl, &cv) || (has_cl && cv != cl))) return true;
-                        has_cl = true;
-                        cl = cv;
-                    }
-                } else {
-                    clean = false;
-                }
-                if (!nl) break;
-                cur = nl + 2u;
-            }
-        }
+typedef struct mg_http_reply {
+    const char *error;
+    mg_http_fields fields;
+    mg_str *keys;
+    mg_str *vals;
+    size_t count;
+    size_t scanned;
+    size_t body;
+    size_t pos;
+    unsigned interim;
+    int status;
+    bool http11;
+    bool final;
+    bool head;
+    bool done;
+    bool dirty;
+    bool reusable;
+    mg_http_chunks chunks;
+    char *decoded;
+    size_t decoded_len;
+    size_t decoded_cap;
+} mg_http_reply;
 
-        clean = clean && !(has_te && has_cl);
-        if (interim) {
-            clean = clean && !has_te && !has_cl;
-            if (++interim_count > 16u) return true;
-            offset = (size_t)(hend - raw) + 4u;
-            continue;
-        }
-        break;
+static void mg_http_reply_clear(mg_http_reply *r) {
+    for (size_t i = 0; i < r->count; ++i) {
+        mg_release_str(r->keys[i]);
+        mg_release_str(r->vals[i]);
     }
+    free(r->keys);
+    free(r->vals);
+    free(r->decoded);
+    r->keys = r->vals = NULL;
+    r->decoded = NULL;
+    r->count = 0;
+}
 
-    clean = clean && status >= 200u;
-    const char *body = hend + 4u;
-    size_t body_len = raw_len - (size_t)(body - raw);
-    if (is_head || status == 204u || status == 304u || (status >= 100u && status < 200u)) {
-        if (reusable) *reusable = clean && body_len == 0 && (status != 204u || (!has_te && (!has_cl || cl == 0)));
+static bool mg_http_reply_bodyless(const mg_http_reply *r) {
+    return r->head || r->status == 204 || r->status == 304 || r->status < 200;
+}
+
+static int mg_http_reply_head(mg_http_reply *r, const char *raw, size_t len) {
+    if (len <= r->scanned) return -2;
+    struct phr_header local[64];
+    struct phr_header *fields = local;
+    size_t cap = 64u, count;
+    const char *reason;
+    size_t reason_len;
+    int minor, used;
+    for (;;) {
+        count = cap;
+        used = phr_parse_response(raw, len, &minor, &r->status, &reason, &reason_len, fields, &count, r->scanned);
+        if (used != -1 || count != cap) break;
+        cap *= 4u;
+        if (fields != local) free(fields);
+        fields = (struct phr_header *)malloc(cap * sizeof(*fields));
+        if (!fields) mg_panic("out of memory");
+    }
+    if (used == -2 && !mg_http_head_cut(raw, len)) {
+        r->scanned = len;
+    } else if (used < 0 || raw[9] == ' ' || reason[reason_len] != '\r' || !mg_http_lines_strict(fields, count, raw + used)) {
+        r->error = "invalid http response";
+    } else if (!mg_valid_utf8(raw, (size_t)used)) {
+        r->error = "invalid UTF-8";
+    } else {
+        bool interim = r->status < 200 && r->status != 101;
+        r->fields = (mg_http_fields){0};
+        mg_http_fields_read(fields, count, &r->fields);
+        r->http11 = minor == 1;
+        r->scanned = 0;
+        r->dirty |= !r->http11 || r->fields.close || r->fields.upgrade || (interim && (r->fields.has_length || r->fields.has_coding));
+        if (r->fields.bad || r->fields.unsupported) r->error = "invalid http response";
+        else if (!interim) {
+            mg_http_fields_copy(fields, count, &r->keys, &r->vals);
+            r->count = count;
+            r->final = true;
+        } else if (++r->interim > 16u) r->error = "too many interim responses";
+    }
+    if (fields != local) free(fields);
+    return r->error ? -1 : used;
+}
+
+static bool mg_http_reply_feed(mg_http_reply *r, char *raw, size_t len) {
+    while (!r->final) {
+        int used = mg_http_reply_head(r, raw + r->body, len - r->body);
+        if (used < 0) return used == -1;
+        r->body += (size_t)used;
+        r->pos = r->body;
+    }
+    size_t have = len - r->body;
+    if (mg_http_reply_bodyless(r)) {
+        r->done = true;
+        r->reusable = !r->dirty && have == 0 && r->status >= 200
+            && (r->status != 204 || (!r->fields.has_coding && r->fields.length == 0));
         return true;
     }
-    if (chunked) {
-        size_t pos = 0;
-        for (;;) {
-            const char *nl = mg_net_find_mem(body + pos, body_len - pos, "\r\n", 2u);
-            if (!nl) return false;
-            size_t chunk_sz = 0;
-            if (!mg_http_chunk_size(body + pos, (size_t)(nl - (body + pos)), &chunk_sz)) return true;
-            pos = (size_t)(nl - body) + 2u;
-            if (chunk_sz == 0u) {
-                for (;;) {
-                    const char *tnl = mg_net_find_mem(body + pos, body_len - pos, "\r\n", 2u);
-                    if (!tnl) return false;
-                    size_t tlen = (size_t)(tnl - (body + pos));
-                    pos = (size_t)(tnl - body) + 2u;
-                    if (tlen == 0u) {
-                        if (reusable) *reusable = clean && pos == body_len;
-                        return true;
-                    }
-                }
-            }
-            if (chunk_sz > body_len - pos || body_len - pos - chunk_sz < 2u) return false;
-            if (body[pos + chunk_sz] != '\r' || body[pos + chunk_sz + 1u] != '\n') return true;
-            pos += chunk_sz + 2u;
+    if (!r->fields.has_coding) {
+        r->done = r->fields.has_length && have >= r->fields.length;
+        r->reusable = r->done && !r->dirty && have == r->fields.length;
+        return r->done;
+    }
+    for (;;) {
+        size_t used = 0, data = 0;
+        mg_chunk_step step = mg_http_chunks_next(&r->chunks, raw + r->pos, len - r->pos, SIZE_MAX, &used, &data);
+        if (step == MG_CHUNK_BAD || step == MG_CHUNK_LARGE
+            || r->chunks.decoder.bytes_left_in_chunk > MG_NET_MAX_BODY_BYTES - r->decoded_len - data) {
+            r->error = "invalid chunked response";
+            return true;
+        }
+        if (!mg_net_buf_append(&r->decoded, &r->decoded_len, &r->decoded_cap, raw + r->pos, data)) mg_panic("out of memory");
+        r->pos += used;
+        if (step == MG_CHUNK_MORE) return false;
+        if (step == MG_CHUNK_DONE) {
+            r->done = true;
+            r->reusable = !r->dirty && r->pos == len;
+            return true;
         }
     }
-    if (has_cl) {
-        if (reusable) *reusable = clean && body_len == cl;
-        return body_len >= cl;
-    }
-    return false;
 }
 
 static const char *mg_tls_exchange(
@@ -3221,7 +3151,7 @@ static const char *mg_tls_exchange(
     const char *req,
     size_t req_len,
     int64_t deadline_ms,
-    bool is_head,
+    mg_http_reply *reply,
     char **out_raw,
     size_t *out_len,
     void **session
@@ -3320,7 +3250,7 @@ static const char *mg_tls_exchange(
                 mg_ssl_tbl.ssl_free(ssl);
                 return "read failed";
             }
-            if (mg_net_http_buffered_complete(raw, rlen, is_head, NULL)) break;
+            if (mg_http_reply_feed(reply, raw, rlen)) break;
         } else {
             int err = mg_ssl_tbl.ssl_get_error(ssl, r);
             if (r == 0 || err == 6) break;
@@ -3489,257 +3419,6 @@ static bool mg_ka_peer_alive(int fd) {
     return true;
 }
 
-typedef struct mg_client_resp {
-    size_t status;
-    bool chunked;
-    bool has_cl;
-    size_t cl;
-    bool conn_close;
-    bool complete;
-    size_t total_len;
-    mg_str *rkeys;
-    mg_str *rvals;
-    size_t rcnt;
-    char *decoded;
-    size_t decoded_len;
-    const char *body_ptr;
-    size_t body_len;
-} mg_client_resp;
-
-static void mg_client_resp_clear(mg_client_resp *r) {
-    if (!r) return;
-    for (size_t i = 0; i < r->rcnt; ++i) {
-        mg_release_str(r->rkeys[i]);
-        mg_release_str(r->rvals[i]);
-    }
-    free(r->rkeys);
-    free(r->rvals);
-    free(r->decoded);
-    memset(r, 0, sizeof(*r));
-}
-
-static bool mg_http_resp_headers_parse(const char *raw, size_t raw_len, mg_client_resp *r, const char **out_err) {
-    const char *hend = mg_net_find_mem(raw, raw_len, "\r\n\r\n", 4u);
-    if (!hend) {
-        *out_err = "invalid http response";
-        return false;
-    }
-    size_t hlen = (size_t)(hend - raw);
-    if (!mg_valid_utf8(raw, hlen)) {
-        *out_err = "invalid UTF-8";
-        return false;
-    }
-    const char *line_end = mg_net_find_mem(raw, hlen, "\r\n", 2u);
-    size_t sl_len = line_end ? (size_t)(line_end - raw) : hlen;
-    if (sl_len < 12u || memcmp(raw, "HTTP/1.", 7u) != 0) {
-        *out_err = "invalid http response";
-        return false;
-    }
-    const char *sp1 = (const char *)memchr(raw, ' ', sl_len);
-    if (!sp1) {
-        *out_err = "invalid http response";
-        return false;
-    }
-    const char *st_start = sp1 + 1u;
-    size_t st_rem = sl_len - (size_t)(st_start - raw);
-    const char *sp2 = (const char *)memchr(st_start, ' ', st_rem);
-    size_t st_len = sp2 ? (size_t)(sp2 - st_start) : st_rem;
-    if (!mg_net_parse_usize(st_start, st_len, &r->status)) {
-        *out_err = "invalid http response";
-        return false;
-    }
-    size_t rcap_h = 0;
-    if (line_end) {
-        const char *cur = line_end + 2u;
-        const char *limit = raw + hlen;
-        while (cur < limit) {
-            const char *nl = mg_net_find_mem(cur, (size_t)(limit - cur), "\r\n", 2u);
-            size_t llen = nl ? (size_t)(nl - cur) : (size_t)(limit - cur);
-            const char *col = (const char *)memchr(cur, ':', llen);
-            if (col) {
-                const char *ks = cur, *ke = col;
-                while (ks < ke && (*ks == ' ' || *ks == '\t')) ks++;
-                while (ke > ks && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
-                const char *vs = col + 1u, *ve = cur + llen;
-                while (vs < ve && (*vs == ' ' || *vs == '\t')) vs++;
-                while (ve > vs && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
-                size_t kl = (size_t)(ke - ks);
-                size_t vl = (size_t)(ve - vs);
-                if (mg_net_ieq(ks, kl, "transfer-encoding", 17u) && mg_net_icontains(vs, vl, "chunked", 7u)) {
-                    r->chunked = true;
-                } else if (mg_net_ieq(ks, kl, "content-length", 14u)) {
-                    size_t cv = 0;
-                    if (mg_net_parse_usize(vs, vl, &cv)) {
-                        r->has_cl = true;
-                        r->cl = cv;
-                    }
-                } else if (mg_net_ieq(ks, kl, "connection", 10u)) {
-                    if (mg_net_icontains(vs, vl, "close", 5u)) r->conn_close = true;
-                }
-                if (r->rcnt == rcap_h) {
-                    size_t ncap = rcap_h ? rcap_h * 2u : 8u;
-                    mg_str *nk = (mg_str *)realloc(r->rkeys, ncap * sizeof(mg_str));
-                    mg_str *nv = (mg_str *)realloc(r->rvals, ncap * sizeof(mg_str));
-                    if (!nk || !nv) {
-                        if (nk) r->rkeys = nk;
-                        if (nv) r->rvals = nv;
-                        *out_err = "out of memory";
-                        return false;
-                    }
-                    r->rkeys = nk;
-                    r->rvals = nv;
-                    rcap_h = ncap;
-                }
-                char *klbuf = (char *)malloc(kl + 1u);
-                if (__builtin_expect(!klbuf, 0)) mg_panic("out of memory");
-                for (size_t i = 0; i < kl; ++i) klbuf[i] = mg_net_lower(ks[i]);
-                klbuf[kl] = '\0';
-                r->rkeys[r->rcnt] = mg_str_from_bytes(klbuf, (int64_t)kl);
-                free(klbuf);
-                r->rvals[r->rcnt] = mg_str_from_bytes(vs, (int64_t)vl);
-                r->rcnt++;
-            }
-            if (!nl) break;
-            cur = nl + 2u;
-        }
-    }
-    return true;
-}
-
-static bool mg_http_resp_finish(
-    mg_client_resp *r,
-    const char *hdr_base,
-    size_t hdr_len,
-    const char *raw,
-    size_t raw_len,
-    size_t hdr_total,
-    bool is_head
-) {
-    char *decoded = NULL;
-    size_t decoded_len = 0;
-    const char *body_ptr = raw + hdr_total;
-    size_t body_len = raw_len - hdr_total;
-    if (is_head) {
-        body_ptr = "";
-        body_len = 0;
-        r->complete = true;
-    } else if (r->chunked) {
-        if (!mg_net_decode_chunked(body_ptr, body_len, &decoded, &decoded_len)) return false;
-        r->complete = true;
-        r->decoded = decoded;
-        r->decoded_len = decoded_len;
-        body_ptr = decoded ? decoded : "";
-        body_len = decoded_len;
-    } else if (r->has_cl) {
-        if (r->cl > body_len) return true;
-        body_len = r->cl;
-        r->complete = true;
-    } else {
-        body_ptr = raw + hdr_total;
-        body_len = raw_len - hdr_total;
-        r->complete = true;
-    }
-    (void)hdr_base;
-    (void)hdr_len;
-    if (!mg_valid_utf8(body_ptr, body_len)) return false;
-    r->body_ptr = body_ptr;
-    r->body_len = body_len;
-    r->total_len = hdr_total + (r->chunked && r->decoded ? raw_len - hdr_total : body_len);
-    return true;
-}
-
-static bool mg_net_http_resp_complete_scan(const char *raw, size_t raw_len, bool is_head, size_t *out_used) {
-    const char *hend = mg_net_find_mem(raw, raw_len, "\r\n\r\n", 4u);
-    if (!hend) return false;
-    size_t hlen = (size_t)(hend - raw);
-    size_t hdr_total = hlen + 4u;
-    const char *line_end = mg_net_find_mem(raw, hlen, "\r\n", 2u);
-    const char *cur = line_end ? line_end + 2u : raw + hlen;
-    const char *limit = raw + hlen;
-    bool chunked = false;
-    bool has_cl = false;
-    size_t cl = 0;
-    while (cur < limit) {
-        const char *nl = mg_net_find_mem(cur, (size_t)(limit - cur), "\r\n", 2u);
-        size_t llen = nl ? (size_t)(nl - cur) : (size_t)(limit - cur);
-        const char *col = (const char *)memchr(cur, ':', llen);
-        if (col) {
-            const char *ks = cur, *ke = col;
-            while (ks < ke && (*ks == ' ' || *ks == '\t')) ks++;
-            while (ke > ks && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
-            const char *vs = col + 1u, *ve = cur + llen;
-            while (vs < ve && (*vs == ' ' || *vs == '\t')) vs++;
-            while (ve > vs && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
-            size_t kl = (size_t)(ke - ks);
-            size_t vl = (size_t)(ve - vs);
-            if (mg_net_ieq(ks, kl, "transfer-encoding", 17u) && mg_net_icontains(vs, vl, "chunked", 7u)) {
-                chunked = true;
-            } else if (mg_net_ieq(ks, kl, "content-length", 14u)) {
-                size_t cv = 0;
-                if (mg_net_parse_usize(vs, vl, &cv)) { has_cl = true; cl = cv; }
-            }
-        }
-        if (!nl) break;
-        cur = nl + 2u;
-    }
-    if (is_head) { *out_used = hdr_total; return true; }
-    if (chunked) {
-        const char *p = raw + hdr_total;
-        const char *end = raw + raw_len;
-        for (;;) {
-            const char *nl = NULL;
-            for (const char *q = p; q + 2u <= end; ++q) {
-                if (q[0] == '\r' && q[1] == '\n') { nl = q; break; }
-            }
-            if (!nl) return false;
-            size_t hsz = 0;
-            bool ok_hex = true;
-            const char *hs = p;
-            size_t hlen2 = (size_t)(nl - p);
-            const char *semi = (const char *)memchr(hs, ';', hlen2);
-            if (semi) hlen2 = (size_t)(semi - hs);
-            while (hlen2 > 0u && (*hs == ' ' || *hs == '\t')) { hs++; hlen2--; }
-            while (hlen2 > 0u && (hs[hlen2 - 1u] == ' ' || hs[hlen2 - 1u] == '\t')) hlen2--;
-            if (hlen2 == 0u) ok_hex = false;
-            for (size_t i = 0; ok_hex && i < hlen2; ++i) {
-                char c = hs[i];
-                size_t d = 0;
-                if (c >= '0' && c <= '9') d = (size_t)(c - '0');
-                else if (c >= 'a' && c <= 'f') d = (size_t)(c - 'a' + 10);
-                else if (c >= 'A' && c <= 'F') d = (size_t)(c - 'A' + 10);
-                else { ok_hex = false; break; }
-                if (hsz > (SIZE_MAX - d) / 16u) { ok_hex = false; break; }
-                hsz = hsz * 16u + d;
-            }
-            if (!ok_hex) return false;
-            p = nl + 2u;
-            if (hsz == 0u) {
-                for (;;) {
-                    const char *nl2 = NULL;
-                    for (const char *q = p; q + 2u <= end; ++q) {
-                        if (q[0] == '\r' && q[1] == '\n') { nl2 = q; break; }
-                    }
-                    if (!nl2) return false;
-                    size_t tlen = (size_t)(nl2 - p);
-                    p = nl2 + 2u;
-                    if (tlen == 0u) { *out_used = (size_t)(p - raw); return true; }
-                }
-            }
-            if ((size_t)(end - p) < hsz + 2u) return false;
-            p += hsz;
-            if (p[0] != '\r' || p[1] != '\n') return false;
-            p += 2u;
-        }
-    }
-    if (has_cl) {
-        if (raw_len - hdr_total < cl) return false;
-        *out_used = hdr_total + cl;
-        return true;
-    }
-    *out_used = raw_len;
-    return true;
-}
-
 static bool mg_ka_buffered_clean(mg_ka_conn *connection) {
     if (!mg_net_set_nonblock(connection->fd, true)) return false;
     char byte;
@@ -3755,7 +3434,7 @@ static bool mg_ka_buffered_clean(mg_ka_conn *connection) {
 
 static const char *mg_http_buffered_exchange(
     mg_context *ctx, const char *host, const char *port, const char *key, bool https,
-    const char *req, size_t req_len, int64_t deadline, bool head, bool retry_eof, bool retry_unwritten,
+    const char *req, size_t req_len, int64_t deadline, mg_http_reply *reply, bool retry_eof, bool retry_unwritten,
     char **raw, size_t *raw_len, mg_ka_conn **out
 ) {
     mg_ka_conn *connection = key ? mg_ka_acquire(key, mg_net_mono_ms()) : NULL;
@@ -3783,7 +3462,7 @@ static const char *mg_http_buffered_exchange(
         size_t sent = 0;
         bool eof = false;
         if (https) {
-            error = mg_tls_exchange(ctx, fd, host, req, req_len, deadline, head, raw, raw_len, &connection->ssl);
+            error = mg_tls_exchange(ctx, fd, host, req, req_len, deadline, reply, raw, raw_len, &connection->ssl);
             eof = !error && !*raw_len;
         } else {
             if (ctx) (void)mg_net_set_nonblock(fd, true);
@@ -3824,7 +3503,7 @@ static const char *mg_http_buffered_exchange(
                         error = "read failed";
                         break;
                     }
-                    if (mg_net_http_buffered_complete(*raw, *raw_len, head, NULL)) break;
+                    if (mg_http_reply_feed(reply, *raw, *raw_len)) break;
                 }
             }
         }
@@ -4085,192 +3764,46 @@ static bool mg_net_http_request_full_impl(
         for (char *c = key; *c; ++c) *c = mg_net_lower(*c);
     }
     bool is_head = mg_net_ieq(mp, mlen, "HEAD", 4u);
+    mg_http_reply reply = { .head = is_head };
     bool retry_eof = blen == 0 && (is_head || mg_net_ieq(mp, mlen, "GET", 3u) || mg_net_ieq(mp, mlen, "OPTIONS", 7u));
     char *raw = NULL;
     size_t raw_len = 0;
     mg_ka_conn *connection = NULL;
     const char *exchange_error = mg_http_buffered_exchange(ctx, request.host, request.port, key, request.https,
-        request.request, request.length, deadline_ms, is_head, retry_eof, !binary || blen == 0,
+        request.request, request.length, deadline_ms, &reply, retry_eof, !binary || blen == 0,
         &raw, &raw_len, &connection);
     free(key);
     free(request.host);
     free(request.request);
-    if (exchange_error || !raw_len) {
-        mg_ka_conn_destroy(connection);
-        free(raw);
-        *out_err = mg_str_from_cstr(exchange_error ? exchange_error : "invalid http response");
-        return false;
+    const char *error = exchange_error ? exchange_error : reply.error;
+    if (!error && !reply.final) error = "invalid http response";
+    if (!error && !reply.done && reply.fields.has_coding) error = "invalid chunked response";
+    if (!error && !reply.done && reply.fields.has_length) error = "truncated http response";
+    if (!error) error = mg_context_error(ctx);
+    const char *final_body = "";
+    size_t final_len = 0;
+    if (!error && reply.fields.has_coding) {
+        if (reply.decoded) final_body = reply.decoded;
+        final_len = reply.decoded_len;
+    } else if (!error && !mg_http_reply_bodyless(&reply)) {
+        final_body = raw + reply.body;
+        final_len = reply.fields.has_length ? (size_t)reply.fields.length : raw_len - reply.body;
     }
-
-    size_t offset = 0;
-    size_t interim_count = 0;
-    const char *hdr_base = NULL;
-    const char *hend = NULL;
-    const char *line_end = NULL;
-    size_t hlen = 0;
-    size_t status = 0;
-    for (;;) {
-        hdr_base = raw + offset;
-        size_t rem_len = raw_len - offset;
-        hend = mg_net_find_mem(hdr_base, rem_len, "\r\n\r\n", 4u);
-        if (!hend) {
-            free(raw); mg_ka_conn_destroy(connection);
-            *out_err = mg_str_from_static("invalid http response", 21);
-            return false;
-        }
-        hlen = (size_t)(hend - hdr_base);
-        if (!mg_valid_utf8(hdr_base, hlen)) {
-            free(raw); mg_ka_conn_destroy(connection);
-            *out_err = mg_str_from_static("invalid UTF-8", 13);
-            return false;
-        }
-        line_end = mg_net_find_mem(hdr_base, hlen, "\r\n", 2u);
-        size_t sl_len = line_end ? (size_t)(line_end - hdr_base) : hlen;
-        if (sl_len < 12u || memcmp(hdr_base, "HTTP/1.", 7u) != 0) {
-            free(raw); mg_ka_conn_destroy(connection);
-            *out_err = mg_str_from_static("invalid http response", 21);
-            return false;
-        }
-        const char *sp1 = (const char *)memchr(hdr_base, ' ', sl_len);
-        if (!sp1) {
-            free(raw); mg_ka_conn_destroy(connection);
-            *out_err = mg_str_from_static("invalid http response", 21);
-            return false;
-        }
-        const char *st_start = sp1 + 1u;
-        size_t st_rem = sl_len - (size_t)(st_start - hdr_base);
-        const char *sp2 = (const char *)memchr(st_start, ' ', st_rem);
-        size_t st_len = sp2 ? (size_t)(sp2 - st_start) : st_rem;
-        status = 0;
-        if (!mg_net_parse_usize(st_start, st_len, &status)) {
-            free(raw); mg_ka_conn_destroy(connection);
-            *out_err = mg_str_from_static("invalid http response", 21);
-            return false;
-        }
-        if (status >= 100u && status < 200u && status != 101u) {
-            interim_count++;
-            if (interim_count > 16u) {
-                free(raw); mg_ka_conn_destroy(connection);
-                *out_err = mg_str_from_static("too many interim responses", 26);
-                return false;
-            }
-            offset = (size_t)(hend - raw) + 4u;
-            continue;
-        }
-        break;
-    }
-
-    bool chunked = false;
-    bool has_cl_resp = false;
-    size_t cl = 0;
-    mg_str *rkeys = NULL, *rvals = NULL;
-    size_t rcnt = 0, rcap_h = 0;
-    if (line_end) {
-        const char *cur = line_end + 2u;
-        const char *limit = hdr_base + hlen;
-        while (cur < limit) {
-            const char *nl = mg_net_find_mem(cur, (size_t)(limit - cur), "\r\n", 2u);
-            size_t llen = nl ? (size_t)(nl - cur) : (size_t)(limit - cur);
-            const char *col = (const char *)memchr(cur, ':', llen);
-            if (col) {
-                const char *ks = cur, *ke = col;
-                while (ks < ke && (*ks == ' ' || *ks == '\t')) ks++;
-                while (ke > ks && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
-                const char *vs = col + 1u, *ve = cur + llen;
-                while (vs < ve && (*vs == ' ' || *vs == '\t')) vs++;
-                while (ve > vs && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
-                size_t kl = (size_t)(ke - ks);
-                size_t vl = (size_t)(ve - vs);
-                if (mg_net_ieq(ks, kl, "transfer-encoding", 17u) && mg_net_icontains(vs, vl, "chunked", 7u)) {
-                    chunked = true;
-                } else if (mg_net_ieq(ks, kl, "content-length", 14u)) {
-                    size_t cv = 0;
-                    if (!mg_net_parse_usize(vs, vl, &cv) || (has_cl_resp && cv != cl)) {
-                        for (size_t i = 0; i < rcnt; ++i) { mg_release_str(rkeys[i]); mg_release_str(rvals[i]); }
-                        free(rkeys); free(rvals); free(raw); mg_ka_conn_destroy(connection);
-                        *out_err = mg_str_from_static("invalid http response", 21);
-                        return false;
-                    }
-                    has_cl_resp = true;
-                    cl = cv;
-                }
-                if (rcnt == rcap_h) {
-                    size_t ncap = rcap_h ? rcap_h * 2u : 8u;
-                    mg_str *nk = (mg_str *)realloc(rkeys, ncap * sizeof(mg_str));
-                    mg_str *nv = (mg_str *)realloc(rvals, ncap * sizeof(mg_str));
-                    if (!nk || !nv) {
-                        if (nk) rkeys = nk;
-                        if (nv) rvals = nv;
-                        for (size_t i = 0; i < rcnt; ++i) { mg_release_str(rkeys[i]); mg_release_str(rvals[i]); }
-                        free(rkeys); free(rvals); free(raw); mg_ka_conn_destroy(connection);
-                        *out_err = mg_str_from_static("out of memory", 13);
-                        return false;
-                    }
-                    rkeys = nk;
-                    rvals = nv;
-                    rcap_h = ncap;
-                }
-                char *klbuf = (char *)malloc(kl + 1u);
-                if (__builtin_expect(!klbuf, 0)) mg_panic("out of memory");
-                for (size_t i = 0; i < kl; ++i) klbuf[i] = mg_net_lower(ks[i]);
-                klbuf[kl] = '\0';
-                rkeys[rcnt] = mg_str_from_bytes(klbuf, (int64_t)kl);
-                free(klbuf);
-                rvals[rcnt] = mg_str_from_bytes(vs, (int64_t)vl);
-                rcnt++;
-            }
-            if (!nl) break;
-            cur = nl + 2u;
-        }
-    }
-
-    const char *raw_body = hend + 4u;
-    size_t raw_body_len = raw_len - (size_t)(raw_body - raw);
-    char *decoded = NULL;
-    const char *final_body = raw_body;
-    size_t final_len = raw_body_len;
-    bool no_body = mg_net_ieq(mp, mlen, "HEAD", 4u)
-        || status == 204u
-        || status == 304u
-        || (status >= 100u && status < 200u);
-    if (no_body) {
-        final_body = "";
-        final_len = 0;
-    } else if (chunked) {
-        if (!mg_net_decode_chunked(raw_body, raw_body_len, &decoded, &final_len)) {
-            for (size_t i = 0; i < rcnt; ++i) { mg_release_str(rkeys[i]); mg_release_str(rvals[i]); }
-            free(rkeys); free(rvals); free(raw); mg_ka_conn_destroy(connection);
-            *out_err = mg_str_from_static("invalid chunked response", 24);
-            return false;
-        }
-        final_body = decoded ? decoded : "";
-    } else if (has_cl_resp) {
-        if (raw_body_len < cl) {
-            for (size_t i = 0; i < rcnt; ++i) { mg_release_str(rkeys[i]); mg_release_str(rvals[i]); }
-            free(rkeys); free(rvals); free(raw); mg_ka_conn_destroy(connection);
-            *out_err = mg_str_from_static("truncated http response", 23);
-            return false;
-        }
-        final_len = cl;
-    }
-
-    const char *error = mg_context_error(ctx);
     if (!error && !binary && !mg_valid_utf8(final_body, final_len)) error = "invalid UTF-8";
     if (error) {
-        for (size_t i = 0; i < rcnt; ++i) { mg_release_str(rkeys[i]); mg_release_str(rvals[i]); }
-        free(rkeys); free(rvals); free(decoded); free(raw); mg_ka_conn_destroy(connection);
+        mg_http_reply_clear(&reply);
+        free(raw);
+        mg_ka_conn_destroy(connection);
         *out_err = mg_str_from_cstr(error);
         return false;
     }
-    *out_status = (int64_t)status;
-    *out_rkeys = rkeys;
-    *out_rvals = rvals;
-    *out_rcount = (int64_t)rcnt;
-    bool reusable = false;
-    if (request.allow_reuse && !mg_context_error(ctx)) {
-        (void)mg_net_http_buffered_complete(raw, raw_len, is_head, &reusable);
-        reusable = reusable && mg_ka_buffered_clean(connection) && !mg_context_error(ctx);
-    }
+    *out_status = (int64_t)reply.status;
+    *out_rkeys = reply.keys;
+    *out_rvals = reply.vals;
+    *out_rcount = (int64_t)reply.count;
+    bool reusable = request.allow_reuse && reply.reusable && !mg_context_error(ctx)
+        && mg_ka_buffered_clean(connection) && !mg_context_error(ctx);
+    char *decoded = reply.decoded;
     if (binary) {
         if (decoded) {
             *out_bytes = (uint8_t *)decoded;
@@ -4420,14 +3953,6 @@ typedef enum mg_http_framing {
     MG_HTTP_FRAME_NONE = 3
 } mg_http_framing;
 
-typedef enum mg_chunk_state {
-    MG_CHUNK_SIZE_LINE = 0,
-    MG_CHUNK_DATA = 1,
-    MG_CHUNK_DATA_CRLF = 2,
-    MG_CHUNK_TRAILERS = 3,
-    MG_CHUNK_DONE = 4
-} mg_chunk_state;
-
 typedef enum mg_stream_io_res {
     MG_IO_OK = 0,
     MG_IO_EOF = 1,
@@ -4443,8 +3968,7 @@ typedef struct mg_http_client_stream {
     bool closed;
     mg_http_framing framing;
     size_t remaining;
-    mg_chunk_state chunk_state;
-    size_t chunk_rem;
+    mg_http_chunks chunks;
     bool eof;
     uint8_t *raw;
     size_t raw_pos;
@@ -4809,6 +4333,15 @@ static mg_stream_io_res mg_http_stream_fill_raw(mg_http_client_stream *st, int64
     return MG_IO_OK;
 }
 
+static void mg_http_client_hangup(int fd, void *ssl) {
+    if (ssl) {
+        (void)mg_ssl_tbl.ssl_shutdown(ssl);
+        mg_ssl_tbl.ssl_free(ssl);
+    }
+    (void)shutdown(fd, SHUT_RDWR);
+    mg_net_close_fd(fd);
+}
+
 static bool mg_net_http_client_open_impl(
     mg_str method,
     mg_str url,
@@ -4866,7 +4399,9 @@ static bool mg_net_http_client_open_impl(
     void *ssl = NULL;
     uint8_t *raw = NULL;
     size_t raw_len = 0, raw_cap = 0;
-    const char *hend = NULL;
+    size_t head_len = 0;
+    const char *failure = NULL;
+    mg_http_reply reply = {0};
     for (int ka_try = 0; ka_try < 2; ++ka_try) {
         bool reused = false;
         fd = -1;
@@ -4874,7 +4409,6 @@ static bool mg_net_http_client_open_impl(
         raw = NULL;
         raw_len = 0;
         raw_cap = 0;
-        hend = NULL;
         if (ka_try == 0 && !req_conn_close) {
             mg_ka_conn *kc = mg_ka_acquire(ka_key, mg_net_mono_ms());
             while (kc && !mg_ka_peer_alive(kc->fd)) {
@@ -4985,249 +4519,47 @@ static bool mg_net_http_client_open_impl(
         }
         uint8_t tmp[4096];
         bool retry_stale = false;
-        for (;;) {
-            hend = mg_net_find_mem((const char *)raw, raw_len, "\r\n\r\n", 4u);
-            if (hend) break;
-            if (raw_len >= MG_NET_MAX_HEADER_BYTES) {
-                free(raw);
-                free(req);
-                free(host_z);
-                free(ka_key);
-                if (ssl) { (void)mg_ssl_tbl.ssl_shutdown(ssl); mg_ssl_tbl.ssl_free(ssl); }
-                (void)shutdown(fd, SHUT_RDWR);
-                mg_net_close_fd(fd);
-                *out_err = mg_str_from_static("response headers too large", 26);
-                return false;
+        while (!failure) {
+            int used = mg_http_reply_head(&reply, (const char *)raw, raw_len);
+            if (used > 0) {
+                head_len = (size_t)used;
+                if (reply.final) break;
+                raw_len -= head_len;
+                memmove(raw, raw + head_len, raw_len);
+                continue;
             }
-            size_t got = 0;
-            mg_stream_io_res rres = mg_http_stream_read_some(fd, ssl, tmp, sizeof(tmp), deadline_ms, &got);
-            if (rres != MG_IO_OK) {
-                free(raw);
-                raw = NULL;
-                if (ssl) { (void)mg_ssl_tbl.ssl_shutdown(ssl); mg_ssl_tbl.ssl_free(ssl); }
-                (void)shutdown(fd, SHUT_RDWR);
-                mg_net_close_fd(fd);
-                if (reused && method_idempotent && raw_len == 0u && rres != MG_IO_TIMEOUT) {
+            if (used == -1) {
+                failure = reply.error;
+            } else if (raw_len >= MG_NET_MAX_HEADER_BYTES) {
+                failure = "response headers too large";
+            } else {
+                size_t got = 0;
+                mg_stream_io_res rres = mg_http_stream_read_some(fd, ssl, tmp, sizeof(tmp), deadline_ms, &got);
+                if (rres == MG_IO_OK) {
+                    if (!mg_http_stream_u8_append(&raw, &raw_len, &raw_cap, tmp, got)) failure = "out of memory";
+                } else if (reused && method_idempotent && raw_len == 0u && !reply.interim && rres != MG_IO_TIMEOUT) {
                     retry_stale = true;
                     break;
+                } else {
+                    failure = rres == MG_IO_TIMEOUT ? "timeout" : rres == MG_IO_EOF ? "invalid http response" : "read failed";
                 }
-                free(req);
-                free(host_z);
-                free(ka_key);
-                if (rres == MG_IO_TIMEOUT) *out_err = mg_str_from_static("timeout", 7);
-                else if (rres == MG_IO_EOF) *out_err = mg_str_from_static("invalid http response", 21);
-                else *out_err = mg_str_from_static("read failed", 11);
-                return false;
-            }
-            if (!mg_http_stream_u8_append(&raw, &raw_len, &raw_cap, tmp, got)) {
-                free(raw);
-                free(req);
-                free(host_z);
-                free(ka_key);
-                if (ssl) { (void)mg_ssl_tbl.ssl_shutdown(ssl); mg_ssl_tbl.ssl_free(ssl); }
-                (void)shutdown(fd, SHUT_RDWR);
-                mg_net_close_fd(fd);
-                *out_err = mg_str_from_static("out of memory", 13);
-                return false;
             }
         }
-        if (retry_stale) continue;
-        break;
+        if (!retry_stale) break;
+        free(raw);
+        raw = NULL;
+        mg_http_client_hangup(fd, ssl);
     }
     free(req);
     free(host_z);
 
-    size_t interim_count = 0;
-    size_t hlen = 0;
-    const char *line_end = NULL;
-    bool resp_http11 = false;
-    size_t status = 0;
-    for (;;) {
-        hlen = (size_t)(hend - (const char *)raw);
-        if (!mg_valid_utf8((const char *)raw, hlen)) {
-            free(raw);
-            free(ka_key);
-            if (ssl) { (void)mg_ssl_tbl.ssl_shutdown(ssl); mg_ssl_tbl.ssl_free(ssl); }
-            (void)shutdown(fd, SHUT_RDWR);
-            mg_net_close_fd(fd);
-            *out_err = mg_str_from_static("invalid UTF-8", 13);
-            return false;
-        }
-        line_end = mg_net_find_mem((const char *)raw, hlen, "\r\n", 2u);
-        size_t sl_len = line_end ? (size_t)(line_end - (const char *)raw) : hlen;
-        if (sl_len < 12u || memcmp(raw, "HTTP/1.", 7u) != 0) {
-            free(raw);
-            free(ka_key);
-            if (ssl) { (void)mg_ssl_tbl.ssl_shutdown(ssl); mg_ssl_tbl.ssl_free(ssl); }
-            (void)shutdown(fd, SHUT_RDWR);
-            mg_net_close_fd(fd);
-            *out_err = mg_str_from_static("invalid http response", 21);
-            return false;
-        }
-        resp_http11 = (raw[7] == '1');
-        const char *sp1 = (const char *)memchr(raw, ' ', sl_len);
-        if (!sp1) {
-            free(raw);
-            free(ka_key);
-            if (ssl) { (void)mg_ssl_tbl.ssl_shutdown(ssl); mg_ssl_tbl.ssl_free(ssl); }
-            (void)shutdown(fd, SHUT_RDWR);
-            mg_net_close_fd(fd);
-            *out_err = mg_str_from_static("invalid http response", 21);
-            return false;
-        }
-        const char *st_start = sp1 + 1u;
-        size_t st_rem = sl_len - (size_t)(st_start - (const char *)raw);
-        const char *sp2 = (const char *)memchr(st_start, ' ', st_rem);
-        size_t st_len = sp2 ? (size_t)(sp2 - st_start) : st_rem;
-        status = 0;
-        if (!mg_net_parse_usize(st_start, st_len, &status)) {
-            free(raw);
-            free(ka_key);
-            if (ssl) { (void)mg_ssl_tbl.ssl_shutdown(ssl); mg_ssl_tbl.ssl_free(ssl); }
-            (void)shutdown(fd, SHUT_RDWR);
-            mg_net_close_fd(fd);
-            *out_err = mg_str_from_static("invalid http response", 21);
-            return false;
-        }
-        if (status >= 100u && status < 200u && status != 101u) {
-            interim_count++;
-            if (interim_count > 16u) {
-                free(raw);
-                free(ka_key);
-                if (ssl) { (void)mg_ssl_tbl.ssl_shutdown(ssl); mg_ssl_tbl.ssl_free(ssl); }
-                (void)shutdown(fd, SHUT_RDWR);
-                mg_net_close_fd(fd);
-                *out_err = mg_str_from_static("too many interim responses", 26);
-                return false;
-            }
-            size_t consume = hlen + 4u;
-            size_t rem = raw_len - consume;
-            if (rem > 0u) memmove(raw, raw + consume, rem);
-            raw_len = rem;
-            uint8_t tmp[4096];
-            for (;;) {
-                hend = mg_net_find_mem((const char *)raw, raw_len, "\r\n\r\n", 4u);
-                if (hend) break;
-                if (raw_len >= MG_NET_MAX_HEADER_BYTES) {
-                    free(raw);
-                    free(ka_key);
-                    if (ssl) { (void)mg_ssl_tbl.ssl_shutdown(ssl); mg_ssl_tbl.ssl_free(ssl); }
-                    (void)shutdown(fd, SHUT_RDWR);
-                    mg_net_close_fd(fd);
-                    *out_err = mg_str_from_static("response headers too large", 26);
-                    return false;
-                }
-                size_t got = 0;
-                mg_stream_io_res rres = mg_http_stream_read_some(fd, ssl, tmp, sizeof(tmp), deadline_ms, &got);
-                if (rres != MG_IO_OK) {
-                    free(raw);
-                    free(ka_key);
-                    if (ssl) { (void)mg_ssl_tbl.ssl_shutdown(ssl); mg_ssl_tbl.ssl_free(ssl); }
-                    (void)shutdown(fd, SHUT_RDWR);
-                    mg_net_close_fd(fd);
-                    if (rres == MG_IO_TIMEOUT) *out_err = mg_str_from_static("timeout", 7);
-                    else if (rres == MG_IO_EOF) *out_err = mg_str_from_static("invalid http response", 21);
-                    else *out_err = mg_str_from_static("read failed", 11);
-                    return false;
-                }
-                if (!mg_http_stream_u8_append(&raw, &raw_len, &raw_cap, tmp, got)) {
-                    free(raw);
-                    free(ka_key);
-                    if (ssl) { (void)mg_ssl_tbl.ssl_shutdown(ssl); mg_ssl_tbl.ssl_free(ssl); }
-                    (void)shutdown(fd, SHUT_RDWR);
-                    mg_net_close_fd(fd);
-                    *out_err = mg_str_from_static("out of memory", 13);
-                    return false;
-                }
-            }
-            continue;
-        }
-        break;
-    }
-
-    bool chunked = false;
-    bool has_cl_resp = false;
-    bool resp_conn_close = false;
-    bool resp_conn_ka = false;
-    size_t cl = 0;
-    mg_str *rkeys = NULL, *rvals = NULL;
-    size_t rcnt = 0, rcap_h = 0;
-    if (line_end) {
-        const char *cur = line_end + 2u;
-        const char *limit = (const char *)raw + hlen;
-        while (cur < limit) {
-            const char *nl = mg_net_find_mem(cur, (size_t)(limit - cur), "\r\n", 2u);
-            size_t llen = nl ? (size_t)(nl - cur) : (size_t)(limit - cur);
-            const char *col = (const char *)memchr(cur, ':', llen);
-            if (col) {
-                const char *ks = cur, *ke = col;
-                while (ks < ke && (*ks == ' ' || *ks == '\t')) ks++;
-                while (ke > ks && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
-                const char *vs = col + 1u, *ve = cur + llen;
-                while (vs < ve && (*vs == ' ' || *vs == '\t')) vs++;
-                while (ve > vs && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
-                size_t kl = (size_t)(ke - ks);
-                size_t vl = (size_t)(ve - vs);
-                if (mg_net_ieq(ks, kl, "transfer-encoding", 17u) && mg_net_icontains(vs, vl, "chunked", 7u)) {
-                    chunked = true;
-                } else if (mg_net_ieq(ks, kl, "content-length", 14u)) {
-                    size_t cv = 0;
-                    if (!mg_net_parse_usize(vs, vl, &cv) || (has_cl_resp && cv != cl)) {
-                        for (size_t i = 0; i < rcnt; ++i) { mg_release_str(rkeys[i]); mg_release_str(rvals[i]); }
-                        free(rkeys); free(rvals); free(raw); free(ka_key);
-                        if (ssl) { (void)mg_ssl_tbl.ssl_shutdown(ssl); mg_ssl_tbl.ssl_free(ssl); }
-                        (void)shutdown(fd, SHUT_RDWR);
-                        mg_net_close_fd(fd);
-                        *out_err = mg_str_from_static("invalid http response", 21);
-                        return false;
-                    }
-                    has_cl_resp = true;
-                    cl = cv;
-                } else if (mg_net_ieq(ks, kl, "connection", 10u)) {
-                    if (mg_net_icontains(vs, vl, "close", 5u)) resp_conn_close = true;
-                    else if (mg_net_icontains(vs, vl, "keep-alive", 10u)) resp_conn_ka = true;
-                }
-                if (rcnt == rcap_h) {
-                    size_t ncap = rcap_h ? rcap_h * 2u : 8u;
-                    mg_str *nk = (mg_str *)realloc(rkeys, ncap * sizeof(mg_str));
-                    mg_str *nv = (mg_str *)realloc(rvals, ncap * sizeof(mg_str));
-                    if (!nk || !nv) {
-                        if (nk) rkeys = nk;
-                        if (nv) rvals = nv;
-                        for (size_t i = 0; i < rcnt; ++i) { mg_release_str(rkeys[i]); mg_release_str(rvals[i]); }
-                        free(rkeys); free(rvals); free(raw); free(ka_key);
-                        if (ssl) { (void)mg_ssl_tbl.ssl_shutdown(ssl); mg_ssl_tbl.ssl_free(ssl); }
-                        (void)shutdown(fd, SHUT_RDWR);
-                        mg_net_close_fd(fd);
-                        *out_err = mg_str_from_static("out of memory", 13);
-                        return false;
-                    }
-                    rkeys = nk;
-                    rvals = nv;
-                    rcap_h = ncap;
-                }
-                char *klbuf = (char *)malloc(kl + 1u);
-                if (__builtin_expect(!klbuf, 0)) mg_panic("out of memory");
-                for (size_t i = 0; i < kl; ++i) klbuf[i] = mg_net_lower(ks[i]);
-                klbuf[kl] = '\0';
-                rkeys[rcnt] = mg_str_from_bytes(klbuf, (int64_t)kl);
-                free(klbuf);
-                rvals[rcnt] = mg_str_from_bytes(vs, (int64_t)vl);
-                rcnt++;
-            }
-            if (!nl) break;
-            cur = nl + 2u;
-        }
-    }
-
-    mg_http_client_stream *st = (mg_http_client_stream *)calloc(1u, sizeof(mg_http_client_stream));
+    mg_http_client_stream *st = failure ? NULL : (mg_http_client_stream *)calloc(1u, sizeof(mg_http_client_stream));
     if (!st) {
-        for (size_t i = 0; i < rcnt; ++i) { mg_release_str(rkeys[i]); mg_release_str(rvals[i]); }
-        free(rkeys); free(rvals); free(raw); free(ka_key);
-        if (ssl) { (void)mg_ssl_tbl.ssl_shutdown(ssl); mg_ssl_tbl.ssl_free(ssl); }
-        (void)shutdown(fd, SHUT_RDWR);
-        mg_net_close_fd(fd);
-        *out_err = mg_str_from_static("out of memory", 13);
+        mg_http_reply_clear(&reply);
+        free(raw);
+        free(ka_key);
+        mg_http_client_hangup(fd, ssl);
+        *out_err = mg_str_from_cstr(failure ? failure : "out of memory");
         return false;
     }
     MG_NET_MU_INIT(&st->io_mu);
@@ -5235,44 +4567,46 @@ static bool mg_net_http_client_open_impl(
     st->ssl = ssl;
     st->ka_key = ka_key;
     st->raw = raw;
-    st->raw_pos = hlen + 4u;
+    st->raw_pos = head_len;
     st->raw_len = raw_len;
     st->raw_cap = raw_cap;
-    if (st->raw_pos >= st->raw_len) {
+    bool surplus = raw_len > head_len;
+    if (!surplus) {
         st->raw_pos = 0;
         st->raw_len = 0;
     }
-    if (mg_net_ieq(mp, mlen, "HEAD", 4u) || status == 204u || status == 304u || (status >= 100u && status < 200u)) {
+    reply.head = mg_net_ieq(mp, mlen, "HEAD", 4u);
+    bool bodyless = mg_http_reply_bodyless(&reply);
+    if (bodyless) {
         st->framing = MG_HTTP_FRAME_NONE;
         st->eof = true;
         st->raw_pos = 0;
         st->raw_len = 0;
-    } else if (chunked) {
+    } else if (reply.fields.has_coding) {
         st->framing = MG_HTTP_FRAME_CHUNKED;
-        st->chunk_state = MG_CHUNK_SIZE_LINE;
-    } else if (has_cl_resp) {
+    } else if (reply.fields.has_length) {
         st->framing = MG_HTTP_FRAME_CONTENT_LENGTH;
-        st->remaining = cl;
-        if (cl == 0u) st->eof = true;
+        st->remaining = (size_t)reply.fields.length;
+        if (st->remaining == 0u) st->eof = true;
     } else {
         st->framing = MG_HTTP_FRAME_EOF;
     }
-    st->keep_alive = !req_conn_close && !resp_conn_close && (resp_http11 || resp_conn_ka) && (st->framing != MG_HTTP_FRAME_EOF);
+    st->keep_alive = !req_conn_close && !reply.fields.close && (reply.http11 || reply.fields.keep_alive)
+        && st->framing != MG_HTTP_FRAME_EOF && !(bodyless && surplus);
 
     int64_t handle = mg_http_client_insert(st);
     if (handle <= 0) {
         mg_http_client_stream_free(st);
-        for (size_t i = 0; i < rcnt; ++i) { mg_release_str(rkeys[i]); mg_release_str(rvals[i]); }
-        free(rkeys); free(rvals);
+        mg_http_reply_clear(&reply);
         *out_err = mg_str_from_static("out of memory", 13);
         return false;
     }
 
     *out_handle = handle;
-    *out_status = (int64_t)status;
-    *out_rkeys = rkeys;
-    *out_rvals = rvals;
-    *out_rcount = (int64_t)rcnt;
+    *out_status = (int64_t)reply.status;
+    *out_rkeys = reply.keys;
+    *out_rvals = reply.vals;
+    *out_rcount = (int64_t)reply.count;
 #if defined(MG_TELEMETRY_ENABLED)
     {
         int64_t elapsed_us = mg_net_mono_us() - t0_us;
@@ -5381,121 +4715,21 @@ MG_API const char *mg_net_http_client_read_raw(
         }
     } else if (st->framing == MG_HTTP_FRAME_CHUNKED) {
         for (;;) {
-            if (st->chunk_state == MG_CHUNK_DONE) {
-                st->eof = true;
-                break;
-            }
-            if (st->chunk_state == MG_CHUNK_SIZE_LINE) {
-                size_t avail = st->raw_len - st->raw_pos;
-                const char *nl = avail >= 2u
-                    ? mg_net_find_mem((const char *)(st->raw + st->raw_pos), avail, "\r\n", 2u)
-                    : NULL;
-                if (!nl) {
-                    if (avail > 4096u) { err = "invalid chunked response"; break; }
-                    if (olen > 0u) break;
-                    mg_stream_io_res rres = mg_http_stream_fill_raw(st, deadline_ms);
-                    if (rres == MG_IO_TIMEOUT) { err = "timeout"; break; }
-                    if (rres == MG_IO_EOF) { err = "unexpected eof"; break; }
-                    if (rres != MG_IO_OK) { err = "read failed"; break; }
-                    continue;
-                }
-                const char *line = (const char *)(st->raw + st->raw_pos);
-                size_t llen = (size_t)(nl - line);
-                const char *semi = (const char *)memchr(line, ';', llen);
-                size_t hlen = semi ? (size_t)(semi - line) : llen;
-                const char *hs = line;
-                while (hlen > 0u && (*hs == ' ' || *hs == '\t')) { hs++; hlen--; }
-                while (hlen > 0u && (hs[hlen - 1u] == ' ' || hs[hlen - 1u] == '\t')) hlen--;
-                if (hlen == 0u) { err = "invalid chunked response"; break; }
-                size_t chunk_sz = 0;
-                bool ok_hex = true;
-                for (size_t i = 0; i < hlen; ++i) {
-                    char c = hs[i];
-                    size_t d = 0;
-                    if (c >= '0' && c <= '9') d = (size_t)(c - '0');
-                    else if (c >= 'a' && c <= 'f') d = (size_t)(c - 'a' + 10);
-                    else if (c >= 'A' && c <= 'F') d = (size_t)(c - 'A' + 10);
-                    else { ok_hex = false; break; }
-                    if (chunk_sz > (SIZE_MAX - d) / 16u) { ok_hex = false; break; }
-                    chunk_sz = chunk_sz * 16u + d;
-                }
-                if (!ok_hex) { err = "invalid chunked response"; break; }
-                st->raw_pos += llen + 2u;
-                if (chunk_sz == 0u) {
-                    st->chunk_state = MG_CHUNK_TRAILERS;
-                } else {
-                    st->chunk_rem = chunk_sz;
-                    st->chunk_state = MG_CHUNK_DATA;
-                }
-            } else if (st->chunk_state == MG_CHUNK_DATA) {
-                if (olen >= want) break;
-                size_t avail = st->raw_len - st->raw_pos;
-                if (avail == 0u) {
-                    if (olen > 0u) break;
-                    mg_stream_io_res rres = mg_http_stream_fill_raw(st, deadline_ms);
-                    if (rres == MG_IO_TIMEOUT) { err = "timeout"; break; }
-                    if (rres == MG_IO_EOF) { err = "unexpected eof"; break; }
-                    if (rres != MG_IO_OK) { err = "read failed"; break; }
-                    continue;
-                }
-                size_t take = avail;
-                if (take > st->chunk_rem) take = st->chunk_rem;
-                if (take > want - olen) take = want - olen;
-                if (!mg_http_stream_u8_append(&out, &olen, &ocap, st->raw + st->raw_pos, take)) {
-                    err = "out of memory";
-                    break;
-                }
-                st->raw_pos += take;
-                st->chunk_rem -= take;
-                if (st->chunk_rem == 0u) {
-                    st->chunk_state = MG_CHUNK_DATA_CRLF;
-                }
-            } else if (st->chunk_state == MG_CHUNK_DATA_CRLF) {
-                size_t avail = st->raw_len - st->raw_pos;
-                if (avail < 2u) {
-                    if (olen > 0u) break;
-                    mg_stream_io_res rres = mg_http_stream_fill_raw(st, deadline_ms);
-                    if (rres == MG_IO_TIMEOUT) { err = "timeout"; break; }
-                    if (rres == MG_IO_EOF) { err = "unexpected eof"; break; }
-                    if (rres != MG_IO_OK) { err = "read failed"; break; }
-                    continue;
-                }
-                if (st->raw[st->raw_pos] != '\r' || st->raw[st->raw_pos + 1u] != '\n') {
-                    err = "invalid chunked response";
-                    break;
-                }
-                st->raw_pos += 2u;
-                st->chunk_state = MG_CHUNK_SIZE_LINE;
-            } else if (st->chunk_state == MG_CHUNK_TRAILERS) {
-                size_t avail = st->raw_len - st->raw_pos;
-                const char *nl = avail >= 2u
-                    ? mg_net_find_mem((const char *)(st->raw + st->raw_pos), avail, "\r\n", 2u)
-                    : NULL;
-                if (!nl) {
-                    if (avail > MG_NET_MAX_HEADER_BYTES) { err = "invalid chunked response"; break; }
-                    if (olen > 0u) break;
-                    mg_stream_io_res rres = mg_http_stream_fill_raw(st, deadline_ms);
-                    if (rres == MG_IO_TIMEOUT) { err = "timeout"; break; }
-                    if (rres == MG_IO_EOF) {
-                        if (st->raw_len == st->raw_pos) {
-                            st->chunk_state = MG_CHUNK_DONE;
-                            st->eof = true;
-                        } else {
-                            err = "unexpected eof";
-                        }
-                        break;
-                    }
-                    if (rres != MG_IO_OK) { err = "read failed"; break; }
-                    continue;
-                }
-                size_t llen = (size_t)(nl - (const char *)(st->raw + st->raw_pos));
-                st->raw_pos += llen + 2u;
-                if (llen == 0u) {
-                    st->chunk_state = MG_CHUNK_DONE;
-                    st->eof = true;
-                    break;
-                }
-            }
+            if (olen >= want && st->chunks.decoder.bytes_left_in_chunk) break;
+            char *part = (char *)st->raw + st->raw_pos;
+            size_t used = 0, data = 0;
+            mg_chunk_step step = mg_http_chunks_next(&st->chunks, part, st->raw_len - st->raw_pos, want - olen, &used, &data);
+            if (step == MG_CHUNK_BAD || step == MG_CHUNK_LARGE) { err = "invalid chunked response"; break; }
+            if (!mg_http_stream_u8_append(&out, &olen, &ocap, (const uint8_t *)part, data)) { err = "out of memory"; break; }
+            st->raw_pos += used;
+            if (step == MG_CHUNK_DONE) { st->eof = true; break; }
+            if (step == MG_CHUNK_STEP) continue;
+            if (olen > 0u) break;
+            mg_stream_io_res rres = mg_http_stream_fill_raw(st, deadline_ms);
+            if (rres == MG_IO_OK) continue;
+            if (rres == MG_IO_EOF && st->chunks.trailers && st->raw_pos == st->raw_len) st->eof = true;
+            else err = rres == MG_IO_TIMEOUT ? "timeout" : rres == MG_IO_EOF ? "unexpected eof" : "read failed";
+            break;
         }
     }
 
