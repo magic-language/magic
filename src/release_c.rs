@@ -3,6 +3,7 @@ mod json_codec;
 mod loops;
 mod rc;
 mod simd;
+mod vendor;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -7120,61 +7121,10 @@ extern const char *mg_cli_fs_exists(mg_str path, bool *out);\n",
         );
     }
     if uses_json {
-        c.push_str(
-            "#define MG_JSON_MAX_DEPTH 128\n\
-typedef struct { char *data; size_t len; size_t cap; } mg_jbuf;\n\
-static inline bool mg_json_is_ws(uint8_t b) { return b == ' ' || b == '\\t' || b == '\\n' || b == '\\r'; }\n\
-static inline void mg_json_skip_ws(const uint8_t *s, size_t n, size_t *pos) { while (*pos < n && mg_json_is_ws(s[*pos])) (*pos)++; }\n\
-typedef struct { mg_jbuf path; mg_str err; bool has_err; } mg_jdec;\n\
-extern void mg_jbuf_free(mg_jbuf *b);\n\
-extern bool mg_json_scan_string(const uint8_t *s, size_t n, size_t *pos, mg_jbuf *out);\n\
-extern bool mg_json_scan_value(const uint8_t *s, size_t n, size_t *pos, int depth);\n\
-extern bool mg_json_valid(mg_str text);\n\
-extern const char *mg_json_get_str(mg_str obj, mg_str key, mg_str *out);\n\
-extern const char *mg_json_get_i64(mg_str obj, mg_str key, int64_t *out);\n\
-extern const char *mg_json_get_bool(mg_str obj, mg_str key, bool *out);\n\
-extern const char *mg_json_get_raw(mg_str obj, mg_str key, mg_str *out);\n\
-extern const char *mg_json_array_items_raw(mg_str arr, mg_str **out_items, int64_t *out_len);\n\
-extern mg_str mg_json_escape(mg_str input);\n\
-extern const char *mg_json_parse_str(mg_str raw, mg_str *out);\n\
-extern int mg_json_str_cmp(const void *a, const void *b);\n\
-extern void mg_json_buf_push_escaped(mg_strbuf *out, mg_str input);\n\
-extern bool mg_json_dec_null(const uint8_t *s, size_t n, size_t *pos);\n\
-extern const char *mg_json_dec_bool(const uint8_t *s, size_t n, size_t *pos, bool *out, int depth);\n\
-extern const char *mg_json_dec_str(const uint8_t *s, size_t n, size_t *pos, mg_str *out, int depth);\n\
-extern const char *mg_json_dec_i64_range(const uint8_t *s, size_t n, size_t *pos, int64_t lo, int64_t hi, int64_t *out, int depth);\n\
-extern const char *mg_json_dec_u64_range(const uint8_t *s, size_t n, size_t *pos, uint64_t hi, uint64_t *out, int depth);\n\
-extern const char *mg_json_dec_f64(const uint8_t *s, size_t n, size_t *pos, double *out, int depth);\n\
-extern const char *mg_json_dec_f32(const uint8_t *s, size_t n, size_t *pos, float *out, int depth);\n\
-extern size_t mg_jdec_push_field(mg_jdec *jd, const char *name, size_t len);\n\
-extern size_t mg_jdec_push_index(mg_jdec *jd, size_t idx);\n\
-extern void mg_jdec_pop(mg_jdec *jd, size_t mark);\n\
-extern void mg_jdec_set_err(mg_jdec *jd, const char *reason);\n\
-extern void mg_jdec_set_err_enum(mg_jdec *jd, const char *bad, size_t blen);\n",
-        );
+        c.push_str(include_str!("release_c/json.h"));
     }
     if uses_crypto {
-        c.push_str(
-            "extern void mg_sha256_raw(const uint8_t *data, int64_t len, uint8_t out[32]);\n\
-extern void mg_sha512_raw(const uint8_t *data, int64_t len, uint8_t out[64]);\n\
-extern mg_str mg_sha512_hex_str(mg_str s);\n\
-extern const char *mg_argon2id_hash_raw(mg_str password, const uint8_t *salt, int64_t salt_len, const uint8_t *secret, int64_t secret_len, const uint8_t *ad, int64_t ad_len, int64_t memory_kib, int64_t passes, int64_t lanes, int64_t tag_len, uint8_t **out);\n\
-extern const char *mg_argon2id_verify_raw(mg_str password, const uint8_t *salt, int64_t salt_len, int64_t memory_kib, int64_t passes, int64_t lanes, const uint8_t *expected, int64_t tag_len, bool *out);\n\
-extern void mg_hmac_sha256_raw(const uint8_t *key, int64_t key_len, const uint8_t *msg, int64_t msg_len, uint8_t out[32]);\n\
-extern mg_str mg_hex_encode_raw(const uint8_t *data, int64_t len);\n\
-extern mg_str mg_sha256_hex_str(mg_str s);\n\
-extern mg_str mg_hmac_sha256_hex_str(mg_str key, mg_str msg);\n\
-extern bool mg_const_time_eq(mg_str a, mg_str b);\n\
-extern const char *mg_hex_decode_raw(mg_str s, uint8_t **out_data, int64_t *out_len);\n\
-extern mg_str mg_base64_encode_raw(const uint8_t *data, int64_t len, bool url_safe);\n\
-extern const char *mg_base64_decode_raw(mg_str s, uint8_t **out_data, int64_t *out_len);\n\
-extern const char *mg_base64url_decode_raw(mg_str s, uint8_t **out_data, int64_t *out_len);\n\
-extern mg_str mg_url_encode_str(mg_str s);\n\
-extern const char *mg_url_decode_str(mg_str s, mg_str *out_str);\n\
-extern const char *mg_ed25519_public_key_raw(const uint8_t *seed, int64_t seed_len, uint8_t out_pk[32]);\n\
-extern const char *mg_ed25519_sign_raw(const uint8_t *seed, int64_t seed_len, const uint8_t *msg, int64_t msg_len, uint8_t out_sig[64]);\n\
-extern bool mg_ed25519_verify_raw(const uint8_t *pk, int64_t pk_len, const uint8_t *msg, int64_t msg_len, const uint8_t *sig, int64_t sig_len);\n",
-        );
+        c.push_str(include_str!("release_c/crypto.h"));
     }
     if uses_sysops {
         c.push_str(
@@ -7199,58 +7149,7 @@ extern const char *mg_exec_run_raw(mg_str cmd, const mg_str *args, int64_t argc,
         );
     }
     if uses_net {
-        c.push_str(
-            "extern void mg_net_cleanup(void);\n\
-extern int64_t mg_net_tcp_listen(int64_t port);\n\
-extern const char *mg_net_tcp_local_port(int64_t listener, int64_t *out);\n\
-extern int64_t mg_net_tcp_accept(int64_t listener);\n\
-extern mg_str mg_net_tcp_read_text(int64_t conn);\n\
-extern int64_t mg_net_tcp_write_text(int64_t conn, mg_str body);\n\
-extern bool mg_net_http_request_ctx_bytes(mg_context *ctx, mg_str method, mg_str url, const mg_str *hkeys, const mg_str *hvals, int64_t hcount, const uint8_t *body, int64_t len, int64_t timeout_ms, int64_t *out_status, mg_str **out_rkeys, mg_str **out_rvals, int64_t *out_rcount, uint8_t **out_body, int64_t *out_len, mg_str *out_err);\n\
-extern bool mg_net_http_client_open_bytes(mg_str method, mg_str url, const mg_str *hkeys, const mg_str *hvals, int64_t hcount, const uint8_t *body, int64_t len, int64_t timeout_ms, int64_t *out_handle, int64_t *out_status, mg_str **out_rkeys, mg_str **out_rvals, int64_t *out_rcount, mg_str *out_err);\n\
-extern const char *mg_net_tcp_connect(mg_str addr, int64_t *out);\n\
-extern const char *mg_net_tcp_read_raw(int64_t conn_id, int64_t max_bytes, uint8_t **out_data, int64_t *out_len);\n\
-extern const char *mg_net_tcp_write_raw(int64_t conn_id, const uint8_t *data, int64_t len, int64_t *out);\n\
-extern const char *mg_net_tcp_set_timeout(int64_t conn_id, int64_t ms);\n\
-extern void mg_net_tcp_close(int64_t conn_id);\n\
-extern const char *mg_net_tcp_connect_ctx(mg_context *ctx, mg_str addr, int64_t *out);\n\
-extern const char *mg_net_tcp_read_ctx_raw(mg_context *ctx, int64_t conn, int64_t max_bytes, uint8_t **data, int64_t *len);\n\
-extern mg_context *mg_net_http_req_context(int64_t conn);\n\
-extern bool mg_net_http_request_ctx(mg_context *ctx, mg_str method, mg_str url, const mg_str *hkeys, const mg_str *hvals, int64_t hcount, mg_str body, int64_t timeout_ms, int64_t *out_status, mg_str **out_rkeys, mg_str **out_rvals, int64_t *out_rcount, mg_str *out_body, mg_str *out_err);\n\
-extern const char *mg_net_http_listen_config(mg_str addr, int64_t body, int64_t read, int64_t write, int64_t idle, int64_t connections, int64_t workers, int64_t *out);\n\
-extern const char *mg_net_http_serve_start(int64_t srv_id, int64_t workers, int64_t *out);\n\
-extern const char *mg_net_http_shutdown(int64_t srv_id, int64_t grace);\n\
-extern const char *mg_net_http_next(int64_t srv_id, int64_t *out);\n\
-extern const char *mg_net_http_listen(mg_str addr, int64_t *out);\n\
-extern const char *mg_net_http_local_port(int64_t srv_id, int64_t *out);\n\
-extern const char *mg_net_http_accept(int64_t srv_id, int64_t *out);\n\
-extern int64_t mg_net_http_shards(int64_t srv_id);\n\
-extern const char *mg_net_http_accept_timeout(int64_t srv_id, int64_t timeout_ms, int64_t shard, bool *out_some, int64_t *out_conn);\n\
-extern mg_str mg_net_http_req_method(int64_t conn_id);\n\
-extern mg_str mg_net_http_req_path(int64_t conn_id);\n\
-extern mg_str mg_net_http_req_query(int64_t conn_id);\n\
-extern mg_str mg_net_http_req_body(int64_t conn_id);\n\
-extern void *mg_net_http_req_body_view(int64_t conn_id, const uint8_t **out_data, int64_t *out_len);\n\
-extern void mg_net_http_req_body_release(void *view);\n\
-extern mg_str mg_net_http_req_header(int64_t conn_id, mg_str name);\n\
-extern void mg_net_http_req_headers_raw(int64_t conn_id, mg_str **out_keys, mg_str **out_vals, int64_t *out_count);\n\
-extern const char *mg_net_http_respond(int64_t conn_id, int64_t status, mg_str ct, mg_str body, int64_t *out);\n\
-extern const char *mg_net_http_respond_bytes(int64_t conn_id, int64_t status, mg_str ct, const uint8_t *data, int64_t len, int64_t *out);\n\
-extern const char *mg_net_http_respond_headers(int64_t conn_id, int64_t status, const mg_str *hkeys, const mg_str *hvals, int64_t hcount, const uint8_t *data, int64_t len, int64_t *out);\n\
-extern const char *mg_net_http_req_upgrade(int64_t id, const mg_str *keys, const mg_str *values, int64_t count, int64_t *out);\n\
-extern const char *mg_net_http_stream_start_keep_alive(int64_t conn_id, int64_t status, mg_str ct);\n\
-extern const char *mg_net_http_stream_start(int64_t conn_id, int64_t status, mg_str ct);\n\
-extern const char *mg_net_http_stream_write(int64_t conn_id, mg_str chunk, int64_t *out);\n\
-extern const char *mg_net_http_stream_write_bytes(int64_t id, const uint8_t *data, int64_t len, int64_t *out);\n\
-extern void mg_net_http_stream_end(int64_t conn_id);\n\
-extern void mg_net_http_close(int64_t handle);\n\
-extern bool mg_net_http_request_full(mg_str method, mg_str url, const mg_str *hkeys, const mg_str *hvals, int64_t hcount, mg_str body, int64_t timeout_ms, int64_t *out_status, mg_str **out_rkeys, mg_str **out_rvals, int64_t *out_rcount, mg_str *out_body, mg_str *out_err);\n\
-extern bool mg_net_http_get(mg_str url, mg_str *out_ok, mg_str *out_err);\n\
-extern bool mg_net_http_post(mg_str url, mg_str ct, mg_str body, mg_str *out_ok, mg_str *out_err);\n\
-extern void mg_net_http_client_close(int64_t handle);\n\
-extern bool mg_net_http_client_open(mg_str method, mg_str url, const mg_str *hkeys, const mg_str *hvals, int64_t hcount, mg_str body, int64_t timeout_ms, int64_t *out_handle, int64_t *out_status, mg_str **out_rkeys, mg_str **out_rvals, int64_t *out_rcount, mg_str *out_err);\n\
-extern const char *mg_net_http_client_read_raw(int64_t handle, int64_t max_bytes, int64_t timeout_ms, uint8_t **out_data, int64_t *out_len);\n",
-        );
+        c.push_str(include_str!("release_c/net.h"));
     }
 }
 
@@ -8026,7 +7925,7 @@ fn emit_c_source(
     proved_funcs: &HashSet<String>,
     release: bool,
     lib_mode: bool,
-) -> Result<(CProgramUnits, String, Option<String>, usize, usize, bool, bool, bool), String> {
+) -> Result<(CProgramUnits, String, Option<String>, usize, usize, bool, bool, bool, vendor::VendorNeeds), String> {
     let lowered = raw_mir.for_build(release);
     let mir = lowered.as_ref();
     let selection = native_selection_program(mir);
@@ -8351,6 +8250,11 @@ fn emit_c_source(
             .collect();
 
         let uses_pthread = uses_threads || uses_net || uses_sysops;
+        let vendor_needs = vendor::VendorNeeds {
+            json: uses_json,
+            http: uses_net,
+            crypto: uses_crypto,
+        };
         return Ok((
             CProgramUnits::Sharded {
                 rt_hdr,
@@ -8366,6 +8270,7 @@ fn emit_c_source(
             uses_sqrt,
             uses_pthread,
             uses_net,
+            vendor_needs,
         ));
     }
 
@@ -8592,6 +8497,11 @@ fn emit_c_source(
     }
 
     let uses_pthread = uses_threads || uses_net || uses_sysops;
+    let vendor_needs = vendor::VendorNeeds {
+        json: uses_json,
+        http: uses_net,
+        crypto: uses_crypto,
+    };
     Ok((
         CProgramUnits::Single(c),
         entry_name,
@@ -8601,6 +8511,7 @@ fn emit_c_source(
         uses_sqrt,
         uses_pthread,
         uses_net,
+        vendor_needs,
     ))
 }
 
@@ -8633,7 +8544,7 @@ fn build_c_inner(
     link: &LinkConfig,
 ) -> Result<CBuildInfo, String> {
     let t_emit = Instant::now();
-    let (units, entry_fn, counted_fn, total_native_count, proved_count, uses_sqrt, uses_pthread, uses_dl) =
+    let (units, entry_fn, counted_fn, total_native_count, proved_count, uses_sqrt, uses_pthread, uses_dl, vendor_needs) =
         emit_c_source(mir, proved_funcs, release, lib_mode)?;
     let emit_ms = t_emit.elapsed().as_secs_f64() * 1000.0;
 
@@ -8645,6 +8556,7 @@ fn build_c_inner(
         uses_sqrt,
         uses_pthread,
         uses_dl,
+        vendor_needs,
         link,
         entry_fn,
         counted_fn,
@@ -8804,9 +8716,12 @@ fn cache_allowed(extra_flags: &[String], clang_flags: &[String]) -> bool {
     }
 }
 
-fn build_cache_key(c_src: &str, args: &[String]) -> String {
+fn build_cache_key(c_src: &str, vendor_fp: &str, args: &[String]) -> String {
     let mut h = BuildHasher::new(b"magic-build-v2\0");
     h.feed_part(toolchain_fingerprint());
+    if !vendor_fp.is_empty() {
+        h.feed_part(vendor_fp);
+    }
     h.feed_bytes(c_src.as_bytes());
     h.feed_args(args);
     h.finish()
@@ -8955,6 +8870,7 @@ fn compile_c_units(
     uses_sqrt: bool,
     uses_pthread: bool,
     uses_dl: bool,
+    vendor_needs: vendor::VendorNeeds,
     link: &LinkConfig,
     entry_fn: String,
     counted_fn: Option<String>,
@@ -8989,6 +8905,7 @@ fn compile_c_units(
     if lib_mode {
         clang_flags.push("-c".into());
     }
+    let mut arch_flag: Option<String> = None;
     if release {
         clang_flags.push("-O3".into());
         let arch_override = std::env::var("MAGIC_CC_ARCH").ok();
@@ -8996,12 +8913,15 @@ fn compile_c_units(
             Some("none") => {}
             Some(flag) => {
                 clang_flags.push(flag.into());
+                arch_flag = Some(flag.into());
             }
             None => {
                 if cfg!(target_arch = "x86_64") {
                     clang_flags.push("-march=x86-64-v3".into());
+                    arch_flag = Some("-march=x86-64-v3".into());
                 } else if cfg!(target_arch = "aarch64") {
                     clang_flags.push("-mcpu=native".into());
+                    arch_flag = Some("-mcpu=native".into());
                 }
             }
         }
@@ -9023,8 +8943,45 @@ fn compile_c_units(
             extra_flags.push(flag.into());
         }
     }
+    let vendor_units = vendor::units(&vendor_needs);
+    let vendor_fp = if vendor_units.is_empty() {
+        String::new()
+    } else {
+        vendor::fingerprint(&vendor_units)
+    };
+    let mut vendor_compile_flags: Vec<String> = vec![
+        "-std=c11".into(),
+        "-O3".into(),
+        "-w".into(),
+        "-ffunction-sections".into(),
+        "-fdata-sections".into(),
+    ];
+    if let Some(ref af) = arch_flag {
+        vendor_compile_flags.push(af.clone());
+    }
+    for f in &extra_flags {
+        if !is_linker_only_flag(f) {
+            vendor_compile_flags.push(f.clone());
+        }
+    }
+    let mut vendor_defines: Vec<String> = Vec::new();
+    for u in &vendor_units {
+        for def in u.defines {
+            let arg = format!("-D{def}");
+            if !vendor_defines.contains(&arg) {
+                vendor_defines.push(arg);
+            }
+        }
+    }
     let mut link_flags: Vec<String> = Vec::new();
     if !lib_mode {
+        if !vendor_units.is_empty() {
+            if cfg!(target_os = "macos") {
+                link_flags.push("-Wl,-dead_strip".into());
+            } else {
+                link_flags.push("-Wl,--gc-sections".into());
+            }
+        }
         for dir in &link.lib_dirs {
             link_flags.push(format!("-L{dir}"));
         }
@@ -9051,15 +9008,16 @@ fn compile_c_units(
     match units {
         CProgramUnits::Single(c_src) => {
             let c_path = std::env::temp_dir().join(format!("magic_{tag}_{pid}_{seq}.c"));
+            let cache_dir = build_cache_dir();
             let cache_entry = if !lib_mode
                 && cache_ok
                 && link.lib_dirs.is_empty()
                 && link.libs.is_empty()
             {
-                build_cache_dir().map(|dir| {
+                cache_dir.as_ref().map(|dir| {
                     let mut key_args = clang_flags.clone();
                     key_args.extend(link_flags.iter().cloned());
-                    let key = build_cache_key(c_src, &key_args);
+                    let key = build_cache_key(c_src, &vendor_fp, &key_args);
                     (dir.clone(), dir.join(format!("{key}.bin")), key)
                 })
             } else {
@@ -9082,6 +9040,30 @@ fn compile_c_units(
                 }
             }
 
+            let vendor_work_guard = if !vendor_units.is_empty() {
+                let dir = std::env::temp_dir().join(format!("magic_vendor_{pid}_{seq}"));
+                fs::create_dir_all(&dir)
+                    .map_err(|e| format!("failed to create vendor build dir: {e}"))?;
+                Some(TempDirGuard(dir))
+            } else {
+                None
+            };
+            let vendor_build = if let Some(ref guard) = vendor_work_guard {
+                let obj_cache = if cache_ok {
+                    cache_dir.as_ref().map(|d| d.join("obj"))
+                } else {
+                    None
+                };
+                Some(vendor::build(
+                    &vendor_units,
+                    &vendor_compile_flags,
+                    obj_cache.as_deref(),
+                    &guard.0,
+                )?)
+            } else {
+                None
+            };
+
             fs::write(&c_path, c_src).map_err(|e| format!("failed to write generated C file: {e}"))?;
 
             let link_key = match cache_entry {
@@ -9090,31 +9072,105 @@ fn compile_c_units(
             };
             let linked_bin = link_temp_path(&target_path, pid, seq, &link_key);
             let _ = fs::remove_file(&linked_bin);
-            let mut cmd = Command::new("clang");
-            for f in &clang_flags {
-                cmd.arg(f);
-            }
-            cmd.arg(&c_path).arg("-o").arg(&linked_bin);
-            for f in &link_flags {
-                cmd.arg(f);
-            }
-            let output = cmd.output();
-            let _ = fs::remove_file(&c_path);
             let crash = |p: &Option<PathBuf>, tmp: &PathBuf| {
                 let _ = fs::remove_file(tmp);
                 if let Some(q) = p {
                     let _ = fs::remove_file(q);
                 }
             };
-            let output = output.map_err(|e| {
-                crash(&tmp_obj, &linked_bin);
-                map_clang_spawn_err(e)
-            })?;
 
-            if !output.status.success() {
-                crash(&tmp_obj, &linked_bin);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(format!("clang exited with status {}: {stderr}", output.status));
+            if lib_mode {
+                if let (Some(vb), Some(guard)) = (&vendor_build, &vendor_work_guard) {
+                    let prog_obj = guard.0.join("prog.o");
+                    let mut cmd = Command::new("clang");
+                    for f in &clang_flags {
+                        cmd.arg(f);
+                    }
+                    for d in &vendor_defines {
+                        cmd.arg(d);
+                    }
+                    cmd.arg("-I")
+                        .arg(&vb.include_dir)
+                        .arg(&c_path)
+                        .arg("-o")
+                        .arg(&prog_obj);
+                    let output = cmd.output();
+                    let _ = fs::remove_file(&c_path);
+                    let output = output.map_err(|e| {
+                        crash(&tmp_obj, &linked_bin);
+                        map_clang_spawn_err(e)
+                    })?;
+                    if !output.status.success() {
+                        crash(&tmp_obj, &linked_bin);
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        return Err(format!("clang exited with status {}: {stderr}", output.status));
+                    }
+                    let mut merge = Command::new("clang");
+                    merge.arg("-r").arg("-nostdlib").arg(&prog_obj);
+                    for obj in &vb.objects {
+                        merge.arg(obj);
+                    }
+                    merge.arg("-o").arg(&linked_bin);
+                    let merge_out = merge.output().map_err(|e| {
+                        crash(&tmp_obj, &linked_bin);
+                        map_clang_spawn_err(e)
+                    })?;
+                    if !merge_out.status.success() {
+                        crash(&tmp_obj, &linked_bin);
+                        let stderr = String::from_utf8_lossy(&merge_out.stderr);
+                        return Err(format!("clang relocatable merge exited with status {}: {stderr}", merge_out.status));
+                    }
+                } else {
+                    let mut cmd = Command::new("clang");
+                    for f in &clang_flags {
+                        cmd.arg(f);
+                    }
+                    cmd.arg(&c_path).arg("-o").arg(&linked_bin);
+                    let output = cmd.output();
+                    let _ = fs::remove_file(&c_path);
+                    let output = output.map_err(|e| {
+                        crash(&tmp_obj, &linked_bin);
+                        map_clang_spawn_err(e)
+                    })?;
+                    if !output.status.success() {
+                        crash(&tmp_obj, &linked_bin);
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        return Err(format!("clang exited with status {}: {stderr}", output.status));
+                    }
+                }
+            } else {
+                let mut cmd = Command::new("clang");
+                for f in &clang_flags {
+                    cmd.arg(f);
+                }
+                if let Some(ref vb) = vendor_build {
+                    for d in &vendor_defines {
+                        cmd.arg(d);
+                    }
+                    cmd.arg("-I").arg(&vb.include_dir);
+                }
+                cmd.arg(&c_path);
+                if let Some(ref vb) = vendor_build {
+                    for obj in &vb.objects {
+                        cmd.arg(obj);
+                    }
+                }
+                cmd.arg("-o").arg(&linked_bin);
+                for f in &link_flags {
+                    cmd.arg(f);
+                }
+                let output = cmd.output();
+                let _ = fs::remove_file(&c_path);
+                let output = output.map_err(|e| {
+                    crash(&tmp_obj, &linked_bin);
+                    map_clang_spawn_err(e)
+                })?;
+
+                if !output.status.success() {
+                    crash(&tmp_obj, &linked_bin);
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    return Err(format!("clang exited with status {}: {stderr}", output.status));
+                }
             }
             if let Some((ref dir, ref cached_bin, ref key)) = cache_entry {
                 save_cached_binary(dir, cached_bin, &linked_bin, pid, seq, key);
@@ -9171,6 +9227,9 @@ fn compile_c_units(
                 cache_dir.as_ref().map(|dir| {
                     let mut h = BuildHasher::new(b"magic-sharded-bin-v2\0");
                     h.feed_part(toolchain_fingerprint());
+                    if !vendor_fp.is_empty() {
+                        h.feed_part(&vendor_fp);
+                    }
                     h.feed_part(rt_hdr);
                     h.feed_part(rt_c);
                     h.feed_part(magic_hdr);
@@ -9222,6 +9281,17 @@ fn compile_c_units(
                 let _ = fs::create_dir_all(odir);
             }
 
+            let vendor_build = if !vendor_units.is_empty() {
+                Some(vendor::build(
+                    &vendor_units,
+                    &vendor_compile_flags,
+                    obj_cache_dir.as_deref(),
+                    &work_dir,
+                )?)
+            } else {
+                None
+            };
+
             struct ObjTask<'a> {
                 name: String,
                 src: &'a str,
@@ -9230,7 +9300,7 @@ fn compile_c_units(
                 cached_target: Option<PathBuf>,
             }
 
-            let mut obj_paths: Vec<PathBuf> = Vec::with_capacity(shards.len() + 2);
+            let mut obj_paths: Vec<PathBuf> = Vec::with_capacity(shards.len() + 2 + vendor_units.len());
             let mut misses: Vec<ObjTask<'_>> = Vec::new();
 
             let mut unit_inputs: Vec<(String, &str, bool)> = Vec::with_capacity(shards.len() + 2);
@@ -9243,6 +9313,9 @@ fn compile_c_units(
             for (name, src, uses_magic_hdr) in unit_inputs {
                 let mut h = BuildHasher::new(b"magic-obj-v2\0");
                 h.feed_part(toolchain_fingerprint());
+                if !vendor_fp.is_empty() {
+                    h.feed_part(&vendor_fp);
+                }
                 h.feed_part(rt_hdr);
                 if uses_magic_hdr {
                     h.feed_part(magic_hdr);
@@ -9282,6 +9355,7 @@ fn compile_c_units(
                 let worker_count = misses.len().min(avail.min(12)).max(1);
                 let next_idx = AtomicUsize::new(0);
                 let first_err: Mutex<Option<String>> = Mutex::new(None);
+                let vendor_inc = vendor_build.as_ref().map(|vb| vb.include_dir.clone());
 
                 std::thread::scope(|scope| {
                     for _ in 0..worker_count {
@@ -9310,6 +9384,12 @@ fn compile_c_units(
                             let mut cmd = Command::new("clang");
                             for f in &obj_compile_flags {
                                 cmd.arg(f);
+                            }
+                            if let Some(ref vinc) = vendor_inc {
+                                for d in &vendor_defines {
+                                    cmd.arg(d);
+                                }
+                                cmd.arg("-I").arg(vinc);
                             }
                             cmd.arg("-I")
                                 .arg(&work_dir)
@@ -9361,6 +9441,10 @@ fn compile_c_units(
                 if let Some(err) = first_err.into_inner().unwrap() {
                     return Err(err);
                 }
+            }
+
+            if let Some(ref vb) = vendor_build {
+                obj_paths.extend(vb.objects.iter().cloned());
             }
 
             let link_key = match full_cache_entry {
