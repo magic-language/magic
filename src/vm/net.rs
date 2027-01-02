@@ -14,6 +14,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_HTTP_TIMEOUT_MS: i64 = 30_000;
 const MAX_HEADER_BYTES: usize = 65536;
 const MAX_HEADER_COUNT: usize = 100;
+const MAX_CHUNK_EXTENSION: usize = 4096;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const HTTP_CLIENT_DEFAULT_READ_BYTES: usize = 16384;
 const HTTP_CLIENT_MAX_READ_BYTES: usize = 1024 * 1024;
@@ -540,13 +541,102 @@ enum HttpFraming {
     None,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum ChunkState {
-    SizeLine,
-    Data,
-    DataCrlf,
-    Trailers,
-    Done,
+    #[default]
+    Size,
+    Data(usize),
+    End,
+    Trailers(usize),
+    Failed,
+}
+
+enum ChunkStep {
+    More,
+    Step { used: usize, data: usize },
+    Done(usize),
+    Bad,
+    Large,
+}
+
+impl ChunkState {
+    fn next(&mut self, buf: &[u8], want: usize) -> ChunkStep {
+        let step = self.advance(buf, want);
+        if matches!(step, ChunkStep::Bad | ChunkStep::Large) {
+            *self = Self::Failed;
+        }
+        step
+    }
+
+    fn remaining(self) -> usize {
+        if let Self::Data(left) = self { left } else { 0 }
+    }
+
+    fn advance(&mut self, buf: &[u8], want: usize) -> ChunkStep {
+        use ChunkStep::*;
+        if *self == Self::Failed { return Bad; }
+        let Some(&first) = buf.first() else { return More };
+        match *self {
+            Self::Failed => Bad,
+            Self::Size => {
+                let newline = buf.iter().position(|b| *b == b'\n');
+                let line = &buf[..newline.unwrap_or(buf.len())];
+                let line = match line.strip_suffix(b"\r") {
+                    Some(line) => line,
+                    None if newline.is_some() => return Bad,
+                    None => line,
+                };
+                let digits = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+                let (size, extension) = line.split_at(digits);
+                let mark = extension.iter().find(|b| !matches!(b, b' ' | b'\t'));
+                if digits == 0 || digits > MAX_CHUNK_EXTENSION || extension.len() > MAX_CHUNK_EXTENSION
+                    || mark.is_some_and(|b| *b != b';') || !http_text(extension)
+                {
+                    return Bad;
+                }
+                let Some(newline) = newline else { return More };
+                let size = size.iter().try_fold(0usize, |size, b| {
+                    Some(size.checked_mul(16)? + char::from(*b).to_digit(16)? as usize)
+                });
+                let Some(size) = size else { return Bad };
+                *self = if size == 0 { Self::Trailers(0) } else { Self::Data(size) };
+                Step { used: newline + 1, data: 0 }
+            }
+            Self::Data(left) => {
+                let take = left.min(buf.len()).min(want);
+                *self = if take == left { Self::End } else { Self::Data(left - take) };
+                Step { used: take, data: take }
+            }
+            Self::End => {
+                if first != b'\r' || buf.get(1).is_some_and(|b| *b != b'\n') { return Bad; }
+                if buf.len() < 2 { return More; }
+                *self = Self::Size;
+                Step { used: 2, data: 0 }
+            }
+            Self::Trailers(scanned) => {
+                if first == b'\n' { return Bad; }
+                if first == b'\r' {
+                    return match buf.get(1) {
+                        None => More,
+                        Some(b'\n') => Done(2),
+                        Some(_) => Bad,
+                    };
+                }
+                let Some(end) = http_head_end(buf, scanned) else {
+                    *self = Self::Trailers(buf.len());
+                    return if buf.len() > MAX_HEADER_BYTES { Large } else { More };
+                };
+                if end > MAX_HEADER_BYTES { return Large; }
+                let block = &buf[..end];
+                if !block.ends_with(b"\r\n\r\n") || std::str::from_utf8(block).is_err() { return Bad; }
+                match HttpFields::parse(&block[..end - 2]) {
+                    Some(fields) if fields.headers.len() > MAX_HEADER_COUNT => Large,
+                    Some(_) => Done(end),
+                    None => Bad,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -562,8 +652,7 @@ struct HttpClientStream {
     tls: Option<tls::TlsStream>,
     framing: HttpFraming,
     remaining: usize,
-    chunk_state: ChunkState,
-    chunk_rem: usize,
+    chunks: ChunkState,
     eof: bool,
     raw: Vec<u8>,
     raw_pos: usize,
@@ -1173,62 +1262,28 @@ enum HttpRequestBody {
 struct ChunkedRequestBody {
     pos: usize,
     bytes: Vec<u8>,
-    state: RequestChunk,
-}
-
-#[derive(Default)]
-enum RequestChunk {
-    #[default]
-    Size,
-    Data(usize),
-    End,
-    Trailers(usize),
+    state: ChunkState,
 }
 
 impl ChunkedRequestBody {
     fn parse(&mut self, buf: &mut Vec<u8>, limit: usize) -> Result<bool, (&'static str, &'static str)> {
-        const INVALID: (&str, &str) = ("400 Bad Request", "invalid chunked request");
         loop {
             let data = &buf[self.pos..];
-            match self.state {
-                RequestChunk::Size => {
-                    let Some(end) = find_subslice(data, b"\r\n") else {
-                        if data.len() > 4096 { return Err(INVALID); }
-                        break;
-                    };
-                    let line = std::str::from_utf8(&data[..end]).map_err(|_| INVALID)?;
-                    let hex = line.split(';').next().unwrap_or("").trim();
-                    let size = usize::from_str_radix(hex, 16).map_err(|_| INVALID)?;
-                    if size > limit - self.bytes.len() {
+            match self.state.next(data, usize::MAX) {
+                ChunkStep::Step { used, data: len } => {
+                    self.bytes.extend_from_slice(&data[..len]);
+                    self.pos += used;
+                    if self.state.remaining() > limit - self.bytes.len() {
                         return Err(("413 Payload Too Large", "request body too large"));
                     }
-                    self.pos += end + 2;
-                    self.state = if size == 0 { RequestChunk::Trailers(0) } else { RequestChunk::Data(size) };
                 }
-                RequestChunk::Data(remaining) if !data.is_empty() => {
-                    let take = remaining.min(data.len());
-                    self.bytes.extend_from_slice(&data[..take]);
-                    self.pos += take;
-                    self.state = if take == remaining { RequestChunk::End } else { RequestChunk::Data(remaining - take) };
+                ChunkStep::Done(used) => {
+                    self.pos += used;
+                    return Ok(true);
                 }
-                RequestChunk::End if data.len() >= 2 => {
-                    if !data.starts_with(b"\r\n") { return Err(INVALID); }
-                    self.pos += 2;
-                    self.state = RequestChunk::Size;
-                }
-                RequestChunk::Trailers(bytes) => {
-                    const LARGE: (&str, &str) = ("431 Request Header Fields Too Large", "request trailers too large");
-                    let Some(end) = find_subslice(data, b"\r\n") else {
-                        if bytes + data.len() > MAX_HEADER_BYTES { return Err(LARGE); }
-                        break;
-                    };
-                    let total = bytes + end + 2;
-                    if total > MAX_HEADER_BYTES { return Err(LARGE); }
-                    self.pos += end + 2;
-                    if end == 0 { return Ok(true); }
-                    self.state = RequestChunk::Trailers(total);
-                }
-                _ => break,
+                ChunkStep::Bad => return Err(("400 Bad Request", "invalid chunked request")),
+                ChunkStep::Large => return Err(("431 Request Header Fields Too Large", "request trailers too large")),
+                ChunkStep::More => break,
             }
         }
         if self.pos >= 4096 || self.pos == buf.len() {
@@ -1237,6 +1292,83 @@ impl ChunkedRequestBody {
         }
         Ok(false)
     }
+}
+
+#[derive(Default)]
+struct HttpFields {
+    headers: Vec<(String, String)>,
+    content_len: Option<usize>,
+    hosts: usize,
+    coding: bool,
+    chunked: bool,
+    unsupported: bool,
+    bad: bool,
+    expects_100: bool,
+    bad_expect: bool,
+    close: bool,
+    keep_alive: bool,
+    upgrade: bool,
+}
+
+impl HttpFields {
+    fn parse(mut data: &[u8]) -> Option<Self> {
+        let mut out = Self::default();
+        while !data.is_empty() {
+            let end = find_subslice(data, b"\r\n")?;
+            let line = &data[..end];
+            data = &data[end + 2..];
+            let colon = line.iter().position(|b| *b == b':')?;
+            let (name, value) = (&line[..colon], &line[colon + 1..]);
+            if !http_token(name) || !http_text(value) { return None; }
+            let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+            let value = String::from_utf8_lossy(value).trim_matches([' ', '\t']).to_owned();
+            out.read(&name, &value);
+            out.headers.push((name, value));
+        }
+        out.bad |= out.coding && out.content_len.is_some();
+        Some(out)
+    }
+
+    fn read(&mut self, name: &str, value: &str) {
+        match name {
+            "content-length" => {
+                let length = value.bytes().all(|b| b.is_ascii_digit()).then(|| value.parse::<usize>().ok()).flatten();
+                self.bad |= length.is_none() || self.content_len.is_some_and(|seen| Some(seen) != length);
+                self.content_len = Some(length.unwrap_or(0));
+            }
+            "transfer-encoding" => {
+                self.coding = true;
+                let mut named = false;
+                for token in value.split(',').map(|token| token.trim_matches([' ', '\t'])).filter(|token| !token.is_empty()) {
+                    named = true;
+                    if !token.eq_ignore_ascii_case("chunked") {
+                        self.unsupported = true;
+                    } else if self.chunked {
+                        self.bad = true;
+                    } else {
+                        self.chunked = true;
+                    }
+                }
+                self.bad |= !named;
+            }
+            "expect" if value.eq_ignore_ascii_case("100-continue") => self.expects_100 = true,
+            "expect" => self.bad_expect |= !value.is_empty(),
+            "host" => self.hosts += 1,
+            "connection" => {
+                self.close |= http_header_has_token(value, "close");
+                self.keep_alive |= http_header_has_token(value, "keep-alive");
+                self.upgrade |= http_header_has_token(value, "upgrade");
+            }
+            _ => {}
+        }
+    }
+}
+
+fn http_head_end(data: &[u8], scanned: usize) -> Option<usize> {
+    (scanned.saturating_sub(2)..data.len()).filter(|i| data[*i] == b'\n').find_map(|i| {
+        let rest = &data[i + 1..];
+        if rest.starts_with(b"\n") { Some(i + 2) } else { rest.starts_with(b"\r\n").then_some(i + 3) }
+    })
 }
 
 fn http_read_available(mut stream: &TcpStream, buf: &mut [u8], reads: &mut u8) -> std::io::Result<Option<usize>> {
@@ -1252,161 +1384,57 @@ fn http_read_available(mut stream: &TcpStream, buf: &mut [u8], reads: &mut u8) -
     }
 }
 
-fn parse_request_head(stream: &TcpStream, raw: &[u8], header_end: usize, max_body: usize, defer_continue: bool) -> Result<HttpRequestHead, &'static str> {
-    if header_end + 4 > MAX_HEADER_BYTES {
-        send_http_parse_error(stream, "431 Request Header Fields Too Large");
-        return Err("request headers too large");
+fn parse_request_head(stream: &TcpStream, raw: &[u8], body_start: usize, max_body: usize, defer_continue: bool) -> Result<HttpRequestHead, &'static str> {
+    let refuse = |status: &str, message: &'static str| {
+        send_http_parse_error(stream, status);
+        message
+    };
+    if body_start > MAX_HEADER_BYTES {
+        return Err(refuse("431 Request Header Fields Too Large", "request headers too large"));
     }
-    let Ok(header_text) = std::str::from_utf8(&raw[..header_end]) else {
-        send_http_parse_error(stream, "400 Bad Request");
-        return Err("invalid UTF-8");
+    let head = std::str::from_utf8(&raw[..body_start]).map_err(|_| refuse("400 Bad Request", "invalid UTF-8"))?;
+    let invalid = || refuse("400 Bad Request", "invalid http request");
+    let (line, rest) = head.split_once("\r\n").ok_or_else(invalid)?;
+    let mut parts = line.split(' ');
+    let (Some(method), Some(raw_target), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return Err(invalid());
     };
-    let mut lines = header_text.split("\r\n");
-    let Some(req_line) = lines.next() else {
-        send_http_parse_error(stream, "400 Bad Request");
-        return Err("invalid http request");
-    };
-    let mut parts = req_line.split(' ');
-    let Some(method) = parts.next() else {
-        send_http_parse_error(stream, "400 Bad Request");
-        return Err("invalid http request");
-    };
-    let Some(raw_target) = parts.next() else {
-        send_http_parse_error(stream, "400 Bad Request");
-        return Err("invalid http request");
-    };
-    let Some(version) = parts.next() else {
-        send_http_parse_error(stream, "400 Bad Request");
-        return Err("invalid http request");
-    };
-    if method.is_empty() || raw_target.is_empty() || parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
-        if version.starts_with("HTTP/") && !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
-            send_http_parse_error(stream, "505 HTTP Version Not Supported");
-            return Err("unsupported http version");
+    if !http_token(method) || raw_target.is_empty() || raw_target.bytes().any(|b| b <= b' ' || b == 127) {
+        return Err(invalid());
+    }
+    let http11 = version == "HTTP/1.1";
+    if !http11 && version != "HTTP/1.0" {
+        if matches!(version.as_bytes(), [b'H', b'T', b'T', b'P', b'/', b'0'..=b'9', b'.', b'0'..=b'9']) {
+            return Err(refuse("505 HTTP Version Not Supported", "unsupported http version"));
         }
-        send_http_parse_error(stream, "400 Bad Request");
-        return Err("invalid http request");
+        return Err(invalid());
+    }
+    if method.len() > 32 || raw_target.len() > 8192 {
+        return Err(invalid());
+    }
+    let fields = if head.ends_with("\r\n\r\n") { HttpFields::parse(&rest.as_bytes()[..rest.len() - 2]) } else { None };
+    let fields = fields.ok_or_else(|| refuse("400 Bad Request", "invalid http header"))?;
+    if fields.headers.len() > MAX_HEADER_COUNT {
+        return Err(refuse("431 Request Header Fields Too Large", "request headers too large"));
+    }
+    if fields.bad {
+        return Err(refuse("400 Bad Request", "smuggled request rejected"));
+    }
+    if http11 && fields.hosts != 1 {
+        return Err(refuse("400 Bad Request", "invalid http header"));
+    }
+    if fields.bad_expect {
+        return Err(refuse("417 Expectation Failed", "expectation failed"));
+    }
+    let content_len = fields.content_len.unwrap_or(0);
+    if content_len > max_body {
+        return Err(refuse("413 Payload Too Large", "request body too large"));
+    }
+    if fields.coding && (!fields.chunked || fields.unsupported) {
+        return Err(refuse("501 Not Implemented", "transfer-encoding not supported"));
     }
 
-    if method.len() > 32 || !http_token(method) || raw_target.len() > 8192
-        || raw_target.bytes().any(|b| b <= b' ' || b == 127)
-    {
-        send_http_parse_error(stream, "400 Bad Request");
-        return Err("invalid http request");
-    }
-    let method = method.to_owned();
-    let (path, query) = match raw_target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (raw_target.to_string(), String::new()),
-    };
-
-    let mut headers = Vec::new();
-    let mut content_len: usize = 0;
-    let mut has_cl = false;
-    let mut has_te = false;
-    let mut te_chunked = false;
-    let mut te_unsupported = false;
-    let mut smuggled = false;
-    let mut expects_100 = false;
-    let mut bad_expect = false;
-    let mut host_count = 0;
-    let mut wants_close = false;
-    let mut wants_keep_alive = false;
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let Some((k, v)) = line.split_once(':') else {
-            send_http_parse_error(stream, "400 Bad Request");
-            return Err("invalid http header");
-        };
-        if headers.len() == MAX_HEADER_COUNT {
-            send_http_parse_error(stream, "431 Request Header Fields Too Large");
-            return Err("request headers too large");
-        }
-        if !http_token(k) || v.bytes().any(|b| (b < b' ' && b != b'\t') || b == 127) {
-            send_http_parse_error(stream, "400 Bad Request");
-            return Err("invalid http header");
-        }
-        let key = k.to_ascii_lowercase();
-        let val = v.trim_matches([' ', '\t']).to_owned();
-        if key == "content-length" {
-            let cl = val.bytes().all(|b| b.is_ascii_digit()).then(|| val.parse::<usize>().ok()).flatten();
-            let Some(cl) = cl else {
-                send_http_parse_error(stream, "400 Bad Request");
-                return Err("invalid content-length");
-            };
-            if has_cl && cl != content_len {
-                smuggled = true;
-                break;
-            }
-            if cl > max_body {
-                send_http_parse_error(stream, "413 Payload Too Large");
-                return Err("request body too large");
-            }
-            has_cl = true;
-            content_len = cl;
-        } else if key == "transfer-encoding" {
-            has_te = true;
-            let mut saw_token = false;
-            for tok in val.split(',') {
-                let t = tok.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                saw_token = true;
-                if t.eq_ignore_ascii_case("chunked") {
-                    if te_chunked {
-                        smuggled = true;
-                    } else {
-                        te_chunked = true;
-                    }
-                } else {
-                    te_unsupported = true;
-                }
-            }
-            if !saw_token {
-                smuggled = true;
-            }
-        } else if key == "expect" {
-            if val.eq_ignore_ascii_case("100-continue") {
-                expects_100 = true;
-            } else if !val.is_empty() {
-                bad_expect = true;
-            }
-        } else if key == "host" {
-            host_count += 1;
-        } else if key == "connection" {
-            wants_close |= http_header_has_token(&val, "close");
-            wants_keep_alive |= http_header_has_token(&val, "keep-alive");
-        }
-        if has_cl && has_te {
-            smuggled = true;
-            break;
-        }
-        headers.push((key, val));
-    }
-
-    if smuggled {
-        send_http_parse_error(stream, "400 Bad Request");
-        return Err("smuggled request rejected");
-    }
-    if version == "HTTP/1.1" && host_count != 1 {
-        send_http_parse_error(stream, "400 Bad Request");
-        return Err("invalid http header");
-    }
-    if bad_expect {
-        send_http_parse_error(stream, "417 Expectation Failed");
-        return Err("expectation failed");
-    }
-    if has_te && (!te_chunked || te_unsupported) {
-        send_http_parse_error(stream, "501 Not Implemented");
-        return Err("transfer-encoding not supported");
-    }
-
-    let body_start = header_end + 4;
-    let body_already = raw.len() > body_start;
-    let wants_100 = expects_100 && version == "HTTP/1.1" && !body_already && (has_te || content_len > 0);
+    let wants_100 = fields.expects_100 && http11 && raw.len() == body_start && (fields.coding || content_len > 0);
     let deferred = wants_100 && defer_continue;
     if wants_100 && !defer_continue {
         let mut s = stream;
@@ -1415,10 +1443,19 @@ fn parse_request_head(stream: &TcpStream, raw: &[u8], header_end: usize, max_bod
         }
     }
 
-    let http11 = version == "HTTP/1.1";
-    let keep_alive = !wants_close && (http11 || wants_keep_alive);
-    let body = if has_te { HttpRequestBody::Chunked(ChunkedRequestBody::default()) } else { HttpRequestBody::Fixed(content_len) };
-    Ok(HttpRequestHead { method, path, query, headers, keep_alive, http11, deferred, body })
+    let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+    let keep_alive = !fields.close && (http11 || fields.keep_alive);
+    let body = if fields.coding { HttpRequestBody::Chunked(ChunkedRequestBody::default()) } else { HttpRequestBody::Fixed(content_len) };
+    Ok(HttpRequestHead {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        query: query.to_owned(),
+        headers: fields.headers,
+        keep_alive,
+        http11,
+        deferred,
+        body,
+    })
 }
 
 fn parse_http_conn(srv_id: i64, mut socket: HttpSocket, ignore_empty_eof: bool, defer_continue: bool) -> Result<HttpRequestProgress, &'static str> {
@@ -1433,10 +1470,10 @@ fn parse_http_conn(srv_id: i64, mut socket: HttpSocket, ignore_empty_eof: bool, 
                 send_http_parse_error(stream, "408 Request Timeout");
                 return Err("read failed");
             }
-            if let Some(idx) = find_subslice(&socket.pending[scan..], b"\r\n\r\n") {
-                break scan + idx;
+            if let Some(end) = http_head_end(&socket.pending, scan) {
+                break end;
             }
-            scan = socket.pending.len().saturating_sub(3);
+            scan = socket.pending.len();
             if socket.pending.len() >= MAX_HEADER_BYTES {
                 send_http_parse_error(stream, "431 Request Header Fields Too Large");
                 return Err("request headers too large");
@@ -1460,7 +1497,7 @@ fn parse_http_conn(srv_id: i64, mut socket: HttpSocket, ignore_empty_eof: bool, 
             }
         };
         socket.parsing = Some(parse_request_head(stream, &socket.pending, header_end, config.body, defer_continue)?);
-        socket.pending.drain(..header_end + 4);
+        socket.pending.drain(..header_end);
     }
     let head = socket.parsing.as_mut().unwrap();
     if head.deferred {
@@ -1572,8 +1609,13 @@ fn http_header_has_token(value: &str, token: &str) -> bool {
     value.split(',').any(|part| part.trim_matches([' ', '\t']).eq_ignore_ascii_case(token))
 }
 
-fn http_token(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+fn http_text(value: &[u8]) -> bool {
+    value.iter().all(|b| *b == b'\t' || (*b >= b' ' && *b != 127))
+}
+
+fn http_token(value: impl AsRef<[u8]>) -> bool {
+    let value = value.as_ref();
+    !value.is_empty() && value.iter().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
 }
 
 fn http_accept_next(srv: i64, timeout: Option<Duration>, skip_bad: bool) -> Result<Option<i64>, &'static str> {
@@ -1782,7 +1824,10 @@ fn read_deferred_locked(d: &mut DeferredBody, transport: &HttpTransport, mut str
                             break std::mem::take(&mut chunked.bytes);
                         }
                         Ok(false) => {}
-                        Err(_) => return None,
+                        Err((status, _)) => {
+                            send_http_parse_error(stream, status);
+                            return None;
+                        }
                     }
                 }
             }
@@ -2223,173 +2268,140 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl, &'static str> {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HttpResponseBoundary {
-    Pending,
-    Complete,
-    Reusable,
+struct HttpReplyHead {
+    status: i64,
+    http11: bool,
+    fields: HttpFields,
 }
 
-fn buffered_http_response_boundary(raw: &[u8], is_head: bool) -> HttpResponseBoundary {
-    use HttpResponseBoundary::*;
-    let complete = |reusable| if reusable { Reusable } else { Complete };
-    let mut clean = true;
-    let mut offset = 0usize;
-    let mut interim_count = 0usize;
-    let (header_end, status, chunked, content_len) = loop {
-        let Some(rel_end) = find_subslice(&raw[offset..], b"\r\n\r\n") else {
-            return Pending;
+impl HttpReplyHead {
+    fn parse(head: &[u8]) -> Result<Self, &'static str> {
+        const INVALID: &str = "invalid http response";
+        let line_end = find_subslice(head, b"\r\n").ok_or(INVALID)?;
+        let [b'H', b'T', b'T', b'P', b'/', b'1', b'.', minor @ b'0'..=b'9', b' ', code @ ..] = &head[..line_end] else {
+            return Err(INVALID);
         };
-        let header_end = offset + rel_end;
-        let Ok(header_text) = std::str::from_utf8(&raw[offset..header_end]) else {
-            return Complete;
+        let [a @ b'1'..=b'5', b @ b'0'..=b'9', c @ b'0'..=b'9', reason @ ..] = code else {
+            return Err(INVALID);
         };
-        let mut lines = header_text.split("\r\n");
-        let Some(status_line) = lines.next() else {
-            return Complete;
-        };
-        let mut parts = status_line.split(' ');
-        let Some(proto) = parts.next() else { return Complete };
-        let Some(status_str) = parts.next() else { return Complete };
-        if !proto.starts_with("HTTP/1.") {
-            return Complete;
+        if !(reason.is_empty() || reason[0] == b' ') || !http_text(reason) || !head.ends_with(b"\r\n\r\n") {
+            return Err(INVALID);
         }
-        let Ok(status) = status_str.parse::<i64>() else {
-            return Complete;
-        };
-        let interim = (100..200).contains(&status) && status != 101;
-        clean &= proto == "HTTP/1.1" && (100..=599).contains(&status);
-        let mut chunked = false;
-        let mut has_te = false;
-        let mut content_len: Option<usize> = None;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                clean &= http_token(k) && !v.bytes().any(|b| (b < b' ' && b != b'\t') || b == 127);
-                let key = k.trim();
-                let val = v.trim();
-                if key.eq_ignore_ascii_case("transfer-encoding") {
-                    clean &= !has_te && val.eq_ignore_ascii_case("chunked");
-                    has_te = true;
-                    chunked |= val.to_ascii_lowercase().contains("chunked");
-                } else if key.eq_ignore_ascii_case("connection") {
-                    clean &= !http_header_has_token(val, "close") && !http_header_has_token(val, "upgrade");
-                } else if key.eq_ignore_ascii_case("content-length") {
-                    if interim {
-                        clean = false;
-                        continue;
-                    }
-                    let Ok(cl) = val.parse::<usize>() else {
-                        return Complete;
-                    };
-                    if let Some(prev) = content_len {
-                        if prev != cl {
-                            return Complete;
-                        }
-                    }
-                    clean &= val.bytes().all(|b| b.is_ascii_digit());
-                    content_len = Some(cl);
-                }
-            } else {
-                clean = false;
-            }
+        let fields = HttpFields::parse(&head[line_end + 2..head.len() - 2]).ok_or(INVALID)?;
+        std::str::from_utf8(head).map_err(|_| "invalid UTF-8")?;
+        if fields.bad || fields.unsupported {
+            return Err(INVALID);
         }
-        clean &= !(has_te && content_len.is_some()) && (status != 204 || (!has_te && content_len.unwrap_or(0) == 0));
-        if interim {
-            clean &= !has_te && content_len.is_none();
-            interim_count += 1;
-            if interim_count > 16 {
-                return Complete;
-            }
-            offset = header_end + 4;
-            continue;
-        }
-        break (header_end, status, chunked, content_len);
-    };
-
-    clean &= status >= 200;
-    let body = &raw[header_end + 4..];
-    if is_head || status == 204 || status == 304 || (100..200).contains(&status) {
-        return complete(clean && body.is_empty());
+        let status = [a, b, c].iter().fold(0, |status, digit| status * 10 + i64::from(**digit - b'0'));
+        Ok(Self { status, http11: *minor == b'1', fields })
     }
-    if chunked {
-        let mut pos = 0usize;
+}
+
+#[derive(Default)]
+struct HttpReply {
+    is_head: bool,
+    head: Option<HttpReplyHead>,
+    interim: usize,
+    scanned: usize,
+    body: usize,
+    pos: usize,
+    chunks: ChunkState,
+    decoded: Vec<u8>,
+    dirty: bool,
+    done: bool,
+    reusable: bool,
+}
+
+impl HttpReply {
+    fn new(method: &str) -> Self {
+        Self { is_head: method.eq_ignore_ascii_case("HEAD"), ..Self::default() }
+    }
+
+    fn bodyless(&self, status: i64) -> bool {
+        self.is_head || status < 200 || matches!(status, 204 | 304)
+    }
+
+    fn read_head(&mut self, data: &[u8]) -> Result<Option<usize>, &'static str> {
+        if !b"HTTP/1.".starts_with(&data[..data.len().min(7)]) {
+            return Err("invalid http response");
+        }
+        let Some(end) = http_head_end(data, self.scanned) else {
+            self.scanned = data.len();
+            return Ok(None);
+        };
+        self.scanned = 0;
+        let head = HttpReplyHead::parse(&data[..end])?;
+        let fields = &head.fields;
+        let interim = head.status < 200 && head.status != 101;
+        self.dirty |= !head.http11 || fields.close || fields.upgrade
+            || (interim && (fields.coding || fields.content_len.is_some()));
+        if !interim {
+            self.head = Some(head);
+        } else {
+            self.interim += 1;
+            if self.interim > 16 { return Err("too many interim responses"); }
+        }
+        Ok(Some(end))
+    }
+
+    fn feed(&mut self, raw: &[u8]) -> Result<bool, &'static str> {
+        while self.head.is_none() {
+            let Some(used) = self.read_head(&raw[self.body..])? else { return Ok(false) };
+            self.body += used;
+            self.pos = self.body;
+        }
+        let have = raw.len() - self.body;
+        let (status, coding, length) = self.head.as_ref().map_or((0, false, None), |head| {
+            (head.status, head.fields.coding, head.fields.content_len)
+        });
+        if self.bodyless(status) {
+            self.done = true;
+            self.reusable = !self.dirty && have == 0 && status >= 200
+                && (status != 204 || (!coding && length.unwrap_or(0) == 0));
+            return Ok(true);
+        }
+        if !coding {
+            self.done = length.is_some_and(|length| have >= length);
+            self.reusable = self.done && !self.dirty && length == Some(have);
+            return Ok(self.done);
+        }
         loop {
-            let Some(rel) = find_subslice(&body[pos..], b"\r\n") else {
-                return Pending;
-            };
-            let Ok(size_line) = std::str::from_utf8(&body[pos..pos + rel]) else {
-                return Complete;
-            };
-            let hex_part = size_line.split(';').next().unwrap_or("").trim();
-            clean &= hex_part.bytes().all(|b| b.is_ascii_hexdigit());
-            let Ok(size) = usize::from_str_radix(hex_part, 16) else {
-                return Complete;
-            };
-            pos += rel + 2;
-            if size == 0 {
-                loop {
-                    let Some(trel) = find_subslice(&body[pos..], b"\r\n") else {
-                        return Pending;
-                    };
-                    pos += trel + 2;
-                    if trel == 0 {
-                        return complete(clean && pos == body.len());
+            let data = &raw[self.pos..];
+            match self.chunks.next(data, usize::MAX) {
+                ChunkStep::Step { used, data: len } => {
+                    self.decoded.extend_from_slice(&data[..len]);
+                    self.pos += used;
+                    if self.chunks.remaining() > MAX_BODY_BYTES - self.decoded.len() {
+                        return Err("invalid chunked response");
                     }
                 }
-            }
-            if size > body.len().saturating_sub(pos) || body.len() - pos - size < 2 {
-                return Pending;
-            }
-            if body[pos + size] != b'\r' || body[pos + size + 1] != b'\n' {
-                return Complete;
-            }
-            pos += size + 2;
-        }
-    }
-    if let Some(cl) = content_len {
-        if body.len() >= cl {
-            return complete(clean && body.len() == cl);
-        }
-    }
-    Pending
-}
-
-fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    loop {
-        let Some(rel) = find_subslice(&data[pos..], b"\r\n") else {
-            return Err("invalid chunked response");
-        };
-        let size_line = std::str::from_utf8(&data[pos..pos + rel]).map_err(|_| "invalid chunked response")?;
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(hex_part, 16).map_err(|_| "invalid chunked response")?;
-        pos += rel + 2;
-        if size == 0 {
-            loop {
-                let Some(trel) = find_subslice(&data[pos..], b"\r\n") else {
-                    return Err("invalid chunked response");
-                };
-                pos += trel + 2;
-                if trel == 0 {
-                    break;
+                ChunkStep::Done(used) => {
+                    self.pos += used;
+                    self.done = true;
+                    self.reusable = !self.dirty && self.pos == raw.len();
+                    return Ok(true);
                 }
+                ChunkStep::More => return Ok(false),
+                ChunkStep::Bad | ChunkStep::Large => return Err("invalid chunked response"),
             }
-            break;
         }
-        if size > data.len().saturating_sub(pos)
-            || data.len() - pos - size < 2
-            || out.len().saturating_add(size) > MAX_BODY_BYTES
-        {
-            return Err("invalid chunked response");
-        }
-        if data[pos + size] != b'\r' || data[pos + size + 1] != b'\n' {
-            return Err("invalid chunked response");
-        }
-        out.extend_from_slice(&data[pos..pos + size]);
-        pos += size + 2;
     }
-    Ok(out)
+
+    fn finish(mut self, raw: &[u8]) -> Result<HttpResponseData, &'static str> {
+        let head = self.head.take().ok_or("invalid http response")?;
+        let body = if self.bodyless(head.status) {
+            Vec::new()
+        } else if head.fields.coding {
+            if !self.done { return Err("invalid chunked response"); }
+            self.decoded
+        } else if let Some(length) = head.fields.content_len {
+            if !self.done { return Err("truncated http response"); }
+            raw[self.body..self.body + length].to_vec()
+        } else {
+            raw[self.body..].to_vec()
+        };
+        Ok(HttpResponseData { status: head.status, headers: head.fields.headers, body })
+    }
 }
 
 #[cfg(unix)]
@@ -2811,7 +2823,7 @@ mod tls {
         req: &[u8],
         max_resp: usize,
         deadline: Instant,
-        is_head: bool,
+        reply: &mut super::HttpReply,
         session: &mut Option<TlsStream>,
     ) -> Result<Vec<u8>, &'static str> {
         stream.set_nonblocking(context.is_some()).map_err(|_| "tls init failed")?;
@@ -2867,7 +2879,7 @@ mod tls {
                     return Err("response too large");
                 }
                 raw.extend_from_slice(&tmp[..n]);
-                if super::buffered_http_response_boundary(&raw, is_head) != super::HttpResponseBoundary::Pending {
+                if reply.feed(&raw)? {
                     break;
                 }
                 continue;
@@ -2920,7 +2932,7 @@ mod tls {
         _req: &[u8],
         _max_resp: usize,
         _deadline: Instant,
-        _is_head: bool,
+        _reply: &mut super::HttpReply,
         _session: &mut Option<TlsStream>,
     ) -> Result<Vec<u8>, &'static str> {
         Err("tls unavailable on this platform")
@@ -3144,7 +3156,7 @@ fn dial_http_client(parsed: &ParsedUrl, context: Option<&Context>, deadline: Ins
 
 fn exchange_http_plain(
     mut stream: &TcpStream, req: &[u8], deadline: Instant, context: Option<&Context>,
-    is_head: bool, retry_eof: bool,
+    reply: &mut HttpReply, retry_eof: bool,
 ) -> Result<Option<Vec<u8>>, &'static str> {
     stream.set_nonblocking(false).map_err(|_| "write failed")?;
     let mut sent = 0;
@@ -3175,7 +3187,7 @@ fn exchange_http_plain(
                     return Err("response too large");
                 }
                 raw.extend_from_slice(&tmp[..n]);
-                if buffered_http_response_boundary(&raw, is_head) != HttpResponseBoundary::Pending {
+                if reply.feed(&raw)? {
                     break;
                 }
             }
@@ -3216,7 +3228,8 @@ fn execute_http_with_context(
         https: parsed.https, host: parsed.host.to_ascii_lowercase(), port: parsed.port,
     });
     let mut cached = origin.as_ref().and_then(take_http_client);
-    let (raw, connection) = loop {
+    let (raw, connection, reply) = loop {
+        let mut reply = HttpReply::new(method);
         let reused = cached.is_some();
         let mut connection = match cached.take() {
             Some(connection) => connection,
@@ -3225,111 +3238,28 @@ fn execute_http_with_context(
         apply_http_deadline(&connection.stream, deadline, context)?;
         let result = if parsed.https {
             tls::exchange(context, &connection.stream, &parsed.host, &req, MAX_HEADER_BYTES + MAX_BODY_BYTES,
-                deadline, is_head, &mut connection.tls).map(Some)
+                deadline, &mut reply, &mut connection.tls).map(Some)
         } else {
-            exchange_http_plain(&connection.stream, &req, deadline, context, is_head, reused && retry_eof)
+            exchange_http_plain(&connection.stream, &req, deadline, context, &mut reply, reused && retry_eof)
         };
         match result? {
-            Some(raw) if !raw.is_empty() => break (raw, connection),
+            Some(raw) if !raw.is_empty() => break (raw, connection, reply),
             Some(_) if reused && retry_eof => continue,
             None if reused && (!body.binary() || body.bytes().is_empty()) => continue,
             Some(_) => return Err("invalid http response"),
             None => return Err("write failed"),
         }
     };
-
-    let mut offset = 0usize;
-    let mut interim_count = 0usize;
-    let (header_end, status, resp_headers, chunked, content_len) = loop {
-        let Some(rel_end) = find_subslice(&raw[offset..], b"\r\n\r\n") else {
-            return Err("invalid http response");
-        };
-        let header_end = offset + rel_end;
-        let Ok(header_text) = std::str::from_utf8(&raw[offset..header_end]) else {
-            return Err("invalid UTF-8");
-        };
-        let mut lines = header_text.split("\r\n");
-        let Some(status_line) = lines.next() else {
-            return Err("invalid http response");
-        };
-        let mut parts = status_line.split(' ');
-        let Some(proto) = parts.next() else { return Err("invalid http response") };
-        let Some(status_str) = parts.next() else { return Err("invalid http response") };
-        if !proto.starts_with("HTTP/1.") {
-            return Err("invalid http response");
-        }
-        let Ok(status) = status_str.parse::<i64>() else {
-            return Err("invalid http response");
-        };
-        if (100..200).contains(&status) && status != 101 {
-            interim_count += 1;
-            if interim_count > 16 {
-                return Err("too many interim responses");
-            }
-            offset = header_end + 4;
-            continue;
-        }
-
-        let mut resp_headers = Vec::new();
-        let mut chunked = false;
-        let mut content_len: Option<usize> = None;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v.trim().to_string();
-                if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                    chunked = true;
-                } else if key == "content-length" {
-                    let Ok(cl) = val.parse::<usize>() else {
-                        return Err("invalid http response");
-                    };
-                    if let Some(prev) = content_len {
-                        if prev != cl {
-                            return Err("invalid http response");
-                        }
-                    }
-                    content_len = Some(cl);
-                }
-                resp_headers.push((key, val));
-            }
-        }
-        break (header_end, status, resp_headers, chunked, content_len);
-    };
-
-    let raw_body = &raw[header_end + 4..];
-    let no_body = method.eq_ignore_ascii_case("HEAD")
-        || status == 204
-        || status == 304
-        || (100..200).contains(&status);
-    let body_bytes = if no_body {
-        Vec::new()
-    } else if chunked {
-        decode_chunked(raw_body)?
-    } else if let Some(cl) = content_len {
-        if raw_body.len() < cl {
-            return Err("truncated http response");
-        }
-        raw_body[..cl].to_vec()
-    } else {
-        raw_body.to_vec()
-    };
-
-    if !body.binary() && std::str::from_utf8(&body_bytes).is_err() { return Err("invalid UTF-8"); }
+    let reusable = reply.reusable;
+    let response = reply.finish(&raw)?;
+    if !body.binary() && std::str::from_utf8(&response.body).is_err() { return Err("invalid UTF-8"); }
     if let Some(error) = context.and_then(Context::error) { return Err(error); }
     if let Some(origin) = origin {
-        if context.and_then(Context::error).is_none()
-            && buffered_http_response_boundary(&raw, is_head) == HttpResponseBoundary::Reusable
-            && connection.clean()
-            && context.and_then(Context::error).is_none()
-        {
+        if reusable && connection.clean() && context.and_then(Context::error).is_none() {
             park_http_client(origin, connection);
         }
     }
-    Ok(HttpResponseData {
-        status,
-        headers: resp_headers,
-        body: body_bytes,
-    })
+    Ok(response)
 }
 
 pub(super) fn http_request_with_context(
@@ -3551,113 +3481,32 @@ impl HttpClientStream {
             HttpFraming::Chunked => {
                 let mut out = Vec::new();
                 loop {
-                    match self.chunk_state {
-                        ChunkState::Done => {
+                    if out.len() >= want && self.chunks.remaining() > 0 { break; }
+                    let data = &self.raw[self.raw_pos..];
+                    match self.chunks.next(data, want - out.len()) {
+                        ChunkStep::Step { used, data: len } => {
+                            out.extend_from_slice(&data[..len]);
+                            self.raw_pos += used;
+                        }
+                        ChunkStep::Done(used) => {
+                            self.raw_pos += used;
                             self.eof = true;
                             break;
                         }
-                        ChunkState::SizeLine => {
-                            let avail = &self.raw[self.raw_pos..];
-                            let Some(rel) = find_subslice(avail, b"\r\n") else {
-                                if avail.len() > 4096 {
-                                    return Err("invalid chunked response");
-                                }
-                                if !out.is_empty() {
-                                    break;
-                                }
-                                match self.fill_raw(deadline) {
-                                    StreamIoRes::Ok(_) => continue,
-                                    StreamIoRes::Timeout => return Err("timeout"),
-                                    StreamIoRes::Eof => return Err("unexpected eof"),
-                                    StreamIoRes::Err => return Err("read failed"),
-                                }
-                            };
-                            let Ok(size_line) = std::str::from_utf8(&avail[..rel]) else {
-                                return Err("invalid chunked response");
-                            };
-                            let hex_part = size_line.split(';').next().unwrap_or("").trim();
-                            let Ok(chunk_sz) = usize::from_str_radix(hex_part, 16) else {
-                                return Err("invalid chunked response");
-                            };
-                            self.raw_pos += rel + 2;
-                            if chunk_sz == 0 {
-                                self.chunk_state = ChunkState::Trailers;
-                            } else {
-                                self.chunk_rem = chunk_sz;
-                                self.chunk_state = ChunkState::Data;
-                            }
-                        }
-                        ChunkState::Data => {
-                            if out.len() >= want {
-                                break;
-                            }
-                            let avail = self.raw.len() - self.raw_pos;
-                            if avail == 0 {
-                                if !out.is_empty() {
-                                    break;
-                                }
-                                match self.fill_raw(deadline) {
-                                    StreamIoRes::Ok(_) => continue,
-                                    StreamIoRes::Timeout => return Err("timeout"),
-                                    StreamIoRes::Eof => return Err("unexpected eof"),
-                                    StreamIoRes::Err => return Err("read failed"),
-                                }
-                            }
-                            let take = avail.min(self.chunk_rem).min(want - out.len());
-                            out.extend_from_slice(&self.raw[self.raw_pos..self.raw_pos + take]);
-                            self.raw_pos += take;
-                            self.chunk_rem -= take;
-                            if self.chunk_rem == 0 {
-                                self.chunk_state = ChunkState::DataCrlf;
-                            }
-                        }
-                        ChunkState::DataCrlf => {
-                            let avail = self.raw.len() - self.raw_pos;
-                            if avail < 2 {
-                                if !out.is_empty() {
-                                    break;
-                                }
-                                match self.fill_raw(deadline) {
-                                    StreamIoRes::Ok(_) => continue,
-                                    StreamIoRes::Timeout => return Err("timeout"),
-                                    StreamIoRes::Eof => return Err("unexpected eof"),
-                                    StreamIoRes::Err => return Err("read failed"),
-                                }
-                            }
-                            if self.raw[self.raw_pos] != b'\r' || self.raw[self.raw_pos + 1] != b'\n' {
-                                return Err("invalid chunked response");
-                            }
-                            self.raw_pos += 2;
-                            self.chunk_state = ChunkState::SizeLine;
-                        }
-                        ChunkState::Trailers => {
-                            let avail = &self.raw[self.raw_pos..];
-                            let Some(rel) = find_subslice(avail, b"\r\n") else {
-                                if avail.len() > MAX_HEADER_BYTES {
-                                    return Err("invalid chunked response");
-                                }
-                                if !out.is_empty() {
-                                    break;
-                                }
-                                match self.fill_raw(deadline) {
-                                    StreamIoRes::Ok(_) => continue,
-                                    StreamIoRes::Timeout => return Err("timeout"),
-                                    StreamIoRes::Eof => {
-                                        if self.raw_pos == self.raw.len() {
-                                            self.chunk_state = ChunkState::Done;
-                                            self.eof = true;
-                                            break;
-                                        }
-                                        return Err("unexpected eof");
+                        ChunkStep::Bad | ChunkStep::Large => return Err("invalid chunked response"),
+                        ChunkStep::More => {
+                            if !out.is_empty() { break; }
+                            match self.fill_raw(deadline) {
+                                StreamIoRes::Ok(_) => {}
+                                StreamIoRes::Timeout => return Err("timeout"),
+                                StreamIoRes::Eof => {
+                                    if matches!(self.chunks, ChunkState::Trailers(_)) && self.raw_pos == self.raw.len() {
+                                        self.eof = true;
+                                        break;
                                     }
-                                    StreamIoRes::Err => return Err("read failed"),
+                                    return Err("unexpected eof");
                                 }
-                            };
-                            self.raw_pos += rel + 2;
-                            if rel == 0 {
-                                self.chunk_state = ChunkState::Done;
-                                self.eof = true;
-                                break;
+                                StreamIoRes::Err => return Err("read failed"),
                             }
                         }
                     }
@@ -3785,100 +3634,48 @@ fn execute_http_client_open(
 
     let mut raw = Vec::new();
     let mut tmp = [0u8; 4096];
-    let mut interim_count = 0usize;
-    let (header_end, status, resp_headers, chunked, content_len) = loop {
-        let header_end = loop {
-            if let Some(idx) = find_subslice(&raw, b"\r\n\r\n") {
-                break idx;
-            }
-            if raw.len() >= MAX_HEADER_BYTES {
-                return Err("response headers too large");
-            }
-            match stream_read_some_deadline(&mut tcp, &mut tls_conn, &mut tmp, deadline) {
-                StreamIoRes::Ok(n) => raw.extend_from_slice(&tmp[..n]),
-                StreamIoRes::Timeout => return Err("timeout"),
-                StreamIoRes::Eof => return Err("invalid http response"),
-                StreamIoRes::Err => return Err("read failed"),
-            }
-        };
-
-        let Ok(header_text) = std::str::from_utf8(&raw[..header_end]) else {
-            return Err("invalid UTF-8");
-        };
-        let mut lines = header_text.split("\r\n");
-        let Some(status_line) = lines.next() else {
-            return Err("invalid http response");
-        };
-        let mut parts = status_line.split(' ');
-        let Some(proto) = parts.next() else { return Err("invalid http response") };
-        let Some(status_str) = parts.next() else { return Err("invalid http response") };
-        if !proto.starts_with("HTTP/1.") {
-            return Err("invalid http response");
-        }
-        let Ok(status) = status_str.parse::<i64>() else {
-            return Err("invalid http response");
-        };
-        if (100..200).contains(&status) && status != 101 {
-            interim_count += 1;
-            if interim_count > 16 {
-                return Err("too many interim responses");
-            }
-            raw.drain(..header_end + 4);
+    let mut reply = HttpReply::new(method);
+    let (head_end, head) = loop {
+        if let Some(end) = reply.read_head(&raw)? {
+            if let Some(head) = reply.head.take() { break (end, head); }
+            raw.drain(..end);
             continue;
         }
-
-        let mut resp_headers = Vec::new();
-        let mut chunked = false;
-        let mut content_len: Option<usize> = None;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v.trim().to_string();
-                if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                    chunked = true;
-                } else if key == "content-length" {
-                    let Ok(cl) = val.parse::<usize>() else {
-                        return Err("invalid http response");
-                    };
-                    if let Some(prev) = content_len {
-                        if prev != cl {
-                            return Err("invalid http response");
-                        }
-                    }
-                    content_len = Some(cl);
-                }
-                resp_headers.push((key, val));
-            }
+        if raw.len() >= MAX_HEADER_BYTES {
+            return Err("response headers too large");
         }
-        break (header_end, status, resp_headers, chunked, content_len);
+        match stream_read_some_deadline(&mut tcp, &mut tls_conn, &mut tmp, deadline) {
+            StreamIoRes::Ok(n) => raw.extend_from_slice(&tmp[..n]),
+            StreamIoRes::Timeout => return Err("timeout"),
+            StreamIoRes::Eof => return Err("invalid http response"),
+            StreamIoRes::Err => return Err("read failed"),
+        }
     };
 
-    let body_start = header_end + 4;
-    let mut body_prefix = raw.split_off(body_start);
-    let (framing, remaining, eof) =
-        if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 || (100..200).contains(&status) {
-            body_prefix.clear();
-            (HttpFraming::None, 0, true)
-        } else if chunked {
-            (HttpFraming::Chunked, 0, false)
-        } else if let Some(cl) = content_len {
-            (HttpFraming::ContentLength, cl, cl == 0)
-        } else {
-            (HttpFraming::Eof, 0, false)
-        };
+    let HttpReplyHead { status, fields, .. } = head;
+    let mut body_prefix = raw.split_off(head_end);
+    let (framing, remaining, eof) = if reply.bodyless(status) {
+        body_prefix.clear();
+        (HttpFraming::None, 0, true)
+    } else if fields.coding {
+        (HttpFraming::Chunked, 0, false)
+    } else if let Some(length) = fields.content_len {
+        (HttpFraming::ContentLength, length, length == 0)
+    } else {
+        (HttpFraming::Eof, 0, false)
+    };
 
     let handle = alloc_client_handle(HttpClientStream {
         tcp,
         tls: tls_conn,
         framing,
         remaining,
-        chunk_state: ChunkState::SizeLine,
-        chunk_rem: 0,
+        chunks: ChunkState::default(),
         eof,
         raw: body_prefix,
         raw_pos: 0,
     });
-    Ok((handle, status, resp_headers))
+    Ok((handle, status, fields.headers))
 }
 
 pub(super) fn http_client_open(
