@@ -431,7 +431,7 @@ pub(crate) fn is_builtin_call(name: &str) -> bool {
     matches!(
         name,
         "Ok" | "Err" | "Some" | "None"
-            | "sqrt" | "sin" | "cos" | "abs" | "abs_f64" | "min" | "max" | "min_f64" | "max_f64" | "clamp"
+            | "sqrt" | "sin" | "cos" | "abs" | "abs_f64" | "min" | "max" | "min_f64" | "max_f64" | "clamp" | "fma"
             | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
             | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64"
             | "f32_from_bits" | "f64_from_bits"
@@ -719,8 +719,8 @@ fn check_simd_load_src(
                 err(diags, "simd_type", a.line, ctx.func, format!("simd load subview bound must be i64, got {}", at.display()));
             }
         }
-        if kind != SimdKind::U8x16 {
-            err(diags, "simd_type", src.line, ctx.func, format!("only `u8x16` accepts a `BytesView` load source, got {}", kind.name()));
+        if !kind.is_byte() {
+            err(diags, "simd_type", src.line, ctx.func, format!("only byte vectors accept a `BytesView` load source, got {}", kind.name()));
         }
         return;
     }
@@ -728,7 +728,7 @@ fn check_simd_load_src(
     match &sty {
         Type::List(e) if **e == kind.lane() => {}
         Type::Unknown => {}
-        Type::BytesView if kind == SimdKind::U8x16 => {}
+        Type::BytesView if kind.is_byte() => {}
         other => err(diags, "simd_type", src.line, ctx.func, format!("simd load source must be `[{}]`, got {}", kind.lane().display(), other.display())),
     }
 }
@@ -1554,9 +1554,7 @@ pub fn check_with_intrinsics(
             }
         }
     }
-    info.info.uses_systems = info.systems.enabled() || concrete_prog.funcs.iter()
-        .chain(concrete_prog.impls.iter().flat_map(|imp| &imp.methods))
-        .any(|f| f.params.iter().any(|p| p.access != ParamAccess::Legacy));
+    info.info.uses_systems = info.systems.enabled();
     check_value_cycles(&concrete_prog, &mut diags);
     let executable = if diags.is_empty() {
         info.systems.elaborate(&mut concrete_prog, &mut info.info, &mut diags)
@@ -1857,8 +1855,11 @@ fn collect_inv_deps_in_stmts(stmts: &[Stmt], type_info: &TypeInfo, out_structs: 
                 collect_inv_deps_in_expr(expr, type_info, out_structs, out_calls);
                 collect_inv_deps_in_stmts(body, type_info, out_structs, out_calls);
             }
-            StmtKind::For(_, it, b) => {
+            StmtKind::For(_, it, invs, b) => {
                 collect_inv_deps_in_expr(it, type_info, out_structs, out_calls);
+                for inv in invs {
+                    collect_inv_deps_in_expr(inv, type_info, out_structs, out_calls);
+                }
                 collect_inv_deps_in_stmts(b, type_info, out_structs, out_calls);
             }
             StmtKind::ForRange(_, s, e, _, invs, b) => {
@@ -2211,7 +2212,7 @@ fn check_func_def(
     let mut seen_params: HashSet<&str> = HashSet::new();
     for p in &f.params {
         let pty = info.resolve_ty(&p.ty, f.line, label, diags);
-        if p.access != ParamAccess::Legacy && (p.is_mut || p.is_move) {
+        if p.access != ParamAccess::Legacy && p.access != ParamAccess::NoaliasMut && (p.is_mut || p.is_move) {
             err(diags, "readonly_mutation", f.line, label, format!("readonly parameter `{}` cannot take mutable access or ownership", p.name));
         }
         let linear = is_linear(&pty, &info.mono.concrete_structs, &info.mono.concrete_enums);
@@ -2254,7 +2255,7 @@ fn check_func_def(
                 inferred_collection: None,
                 ty: pty,
                 owned: p.is_move,
-                mutable: p.is_move || p.is_mut,
+                mutable: p.is_move || p.is_mut || p.access == ParamAccess::NoaliasMut,
                 moved: false,
                 linear: linear && p.is_move,
                 region: 0,
@@ -2263,7 +2264,7 @@ fn check_func_def(
                 live_loop_depth: 0,
                 deferred_moved: false,
                 scoped: false,
-                readonly: p.access != ParamAccess::Legacy,
+        readonly: matches!(p.access, ParamAccess::Readonly | ParamAccess::NoaliasReadonly),
                 assigned_linear_depth: 0,
                 binding_id: info.alloc_binding_id(),
             },
@@ -4047,17 +4048,19 @@ fn check_block_inner(
                 let mut else_env = env.clone();
                 let t_ret = check_block(then_b, &mut then_env, &then_ctx, diags, info);
                 let e_ret = check_block(else_b, &mut else_env, &else_ctx, diags, info);
-                if !t_ret {
+                let t_div = t_ret || block_does_not_fallthrough(then_b);
+                let e_div = e_ret || block_does_not_fallthrough(else_b);
+                if !t_div {
                     check_block_local_linear(&then_env, then_block_id, stmt.line, ctx, "`if` branch", diags, info);
                 }
-                if !e_ret {
+                if !e_div {
                     check_block_local_linear(&else_env, else_block_id, stmt.line, ctx, "`else` branch", diags, info);
                 }
-                if t_ret && e_ret {
+                if t_div && e_div {
                     return true;
                 }
-                let then_falls = !t_ret && !block_does_not_fallthrough(then_b);
-                let else_falls = !e_ret && !block_does_not_fallthrough(else_b);
+                let then_falls = !t_div;
+                let else_falls = !e_div;
                 if then_falls {
                     propagate_branch_env(env, &then_env, ctx.loop_depth, info);
                 }
@@ -4075,10 +4078,10 @@ fn check_block_inner(
                     let orig_moved = env[&k].moved;
                     let tm = t_map.get(&orig_id).copied().unwrap_or(orig_moved);
                     let em = e_map.get(&orig_id).copied().unwrap_or(orig_moved);
-                    if !t_ret && !e_ret && tm != em && env[&k].linear {
+                    if !t_div && !e_div && tm != em && env[&k].linear {
                         err(diags, "linear_branch_mismatch", stmt.line, ctx.func, format!("linear value `{k}` consumed in only one branch of `if`"));
                     }
-                    let merged = if t_ret { em } else if e_ret { tm } else { tm || em };
+                    let merged = if t_div { em } else if e_div { tm } else { tm || em };
                     if let Some(st) = env.get_mut(&k) {
                         if orig_moved && !merged {
                             st.live_loop_depth = ctx.loop_depth;
@@ -4407,7 +4410,7 @@ fn check_block_inner(
                 }
                 propagate_loop_breaks(&loop_breaks, env, ctx, info);
             }
-            StmtKind::For(var, iter, body) => {
+            StmtKind::For(var, iter, invariants, body) => {
                 if matches!(iter.kind, ExprKind::MethodCall(..) | ExprKind::Pipe(..)) {
                     info.text_uses.insert(iter.id, library::Use::Loop);
                 }
@@ -4464,6 +4467,14 @@ fn check_block_inner(
                 };
                 if let Some(target) = viewed_target.clone() {
                     info.viewed_vars.push(target);
+                }
+                let inv_ctx = CheckCtx { in_spec: true, in_ensures: true, ..*ctx };
+                let mut inv_env = body_env.clone();
+                for inv in invariants {
+                    let (ity, _) = check_expr(inv, Some(&Type::Bool), &mut inv_env, &inv_ctx, diags, info);
+                    if !ity.matches(&Type::Bool) {
+                        err(diags, "type_mismatch", inv.line, ctx.func, format!("invariant clause must be bool, got {}", ity.display()));
+                    }
                 }
                 let body_ret = check_block(body, &mut body_env, &loop_ctx, diags, info);
                 if viewed_target.is_some() {
@@ -4829,13 +4840,12 @@ fn check_block_inner(
                         },
                     }
                     let arm_ret = check_block(&arm.body, &mut arm_env, &arm_ctx, diags, info);
-                    if !arm_ret {
+                    let arm_div = arm_ret || block_does_not_fallthrough(&arm.body);
+                    if !arm_div {
                         check_block_local_linear(&arm_env, arm_block_id, arm.line, ctx, "`match` arm", diags, info);
                         all_ret = false;
                         non_ret_moves.push(arm_moved.into_inner());
-                        if !block_does_not_fallthrough(&arm.body) {
-                            fallthrough_envs.push(arm_env);
-                        }
+                        fallthrough_envs.push(arm_env);
                     }
                 }
 
@@ -5297,25 +5307,131 @@ fn block_does_not_fallthrough(stmts: &[Stmt]) -> bool {
     for stmt in stmts {
         match &stmt.kind {
             StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => return true,
-            StmtKind::If(_, tb, eb) if !eb.is_empty() => {
-                if block_does_not_fallthrough(tb) && block_does_not_fallthrough(eb) {
+            StmtKind::Let(_, _, _, e)
+            | StmtKind::ScopedLet(_, _, _, e)
+            | StmtKind::LetTuple(_, _, e)
+            | StmtKind::Assign(_, e)
+            | StmtKind::Assert(e)
+            | StmtKind::Expr(e)
+            | StmtKind::For(_, e, _, _) => {
+                if expr_always_diverges(e) {
                     return true;
                 }
             }
-            StmtKind::Match(_, arms) if !arms.is_empty() => {
-                if arms.iter().all(|a| block_does_not_fallthrough(&a.body)) {
+            StmtKind::FieldAssign(base, _, val) | StmtKind::ForRange(_, base, val, _, _, _) => {
+                if expr_always_diverges(base) || expr_always_diverges(val) {
                     return true;
                 }
             }
-            StmtKind::Arena(b) | StmtKind::Scope(b) | StmtKind::Handle(_, _, b) | StmtKind::Block(b) | StmtKind::Lock { body: b, .. } => {
+            StmtKind::IndexAssign(base, idx, val) => {
+                if expr_always_diverges(base) || expr_always_diverges(idx) || expr_always_diverges(val) {
+                    return true;
+                }
+            }
+            StmtKind::CompoundAssign(target, _, val) => {
+                let target_div = match target {
+                    CompoundTarget::Var(_) => false,
+                    CompoundTarget::Field(base, _) => expr_always_diverges(base),
+                    CompoundTarget::Index(base, idx) => expr_always_diverges(base) || expr_always_diverges(idx),
+                };
+                if target_div || expr_always_diverges(val) {
+                    return true;
+                }
+            }
+            StmtKind::Spawn(_, args) => {
+                if args.iter().any(|a| expr_always_diverges(&a.expr)) {
+                    return true;
+                }
+            }
+            StmtKind::If(cond, tb, eb) => {
+                if expr_always_diverges(cond)
+                    || (!eb.is_empty() && block_does_not_fallthrough(tb) && block_does_not_fallthrough(eb))
+                {
+                    return true;
+                }
+            }
+            StmtKind::Match(scrut, arms) => {
+                if expr_always_diverges(scrut)
+                    || (!arms.is_empty() && arms.iter().all(|a| block_does_not_fallthrough(&a.body)))
+                {
+                    return true;
+                }
+            }
+            StmtKind::Handle(_, provider, b) => {
+                if expr_always_diverges(provider) || block_does_not_fallthrough(b) {
+                    return true;
+                }
+            }
+            StmtKind::Lock { mutex, body: b, .. } => {
+                if expr_always_diverges(mutex) || block_does_not_fallthrough(b) {
+                    return true;
+                }
+            }
+            StmtKind::Arena(b) | StmtKind::Scope(b) | StmtKind::Block(b) => {
                 if block_does_not_fallthrough(b) {
                     return true;
                 }
             }
-            _ => {}
+            StmtKind::While(..) | StmtKind::WhileLet { .. } | StmtKind::Defer(_) => {}
         }
     }
     false
+}
+
+fn expr_always_diverges(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::If(c, t, e) => {
+            expr_always_diverges(c)
+                || e.as_deref().is_some_and(|el| expr_always_diverges(t) && expr_always_diverges(el))
+        }
+        ExprKind::Match(s, arms) => {
+            expr_always_diverges(s)
+                || (!arms.is_empty()
+                    && arms.iter().all(|a| {
+                        block_does_not_fallthrough(&a.stmts)
+                            || a.value.as_deref().is_some_and(expr_always_diverges)
+                    }))
+        }
+        ExprKind::Lock { mutex, stmts, value, .. } => {
+            expr_always_diverges(mutex)
+                || block_does_not_fallthrough(stmts)
+                || value.as_deref().is_some_and(expr_always_diverges)
+        }
+        ExprKind::Binary(op, lhs, rhs) => {
+            expr_always_diverges(lhs)
+                || (!matches!(op, BinOp::And | BinOp::Or | BinOp::Implies) && expr_always_diverges(rhs))
+        }
+        ExprKind::Unary(_, inner)
+        | ExprKind::Field(inner, _)
+        | ExprKind::Try(inner)
+        | ExprKind::Old(inner) => expr_always_diverges(inner),
+        ExprKind::Index(base, idx) => expr_always_diverges(base) || expr_always_diverges(idx),
+        ExprKind::Slice(base, start, end) => {
+            expr_always_diverges(base)
+                || start.as_deref().is_some_and(expr_always_diverges)
+                || end.as_deref().is_some_and(expr_always_diverges)
+        }
+        ExprKind::Call(_, _, args) => args.iter().any(|a| expr_always_diverges(&a.expr)),
+        ExprKind::MethodCall(base, method, args) => {
+            expr_always_diverges(base)
+                || (method != "unwrap_or" && args.iter().any(|a| expr_always_diverges(&a.expr)))
+        }
+        ExprKind::Pipe(lhs, rhs) => {
+            expr_always_diverges(lhs)
+                || (!matches!(&rhs.kind, ExprKind::Call(n, _, _) if n == "unwrap_or")
+                    && expr_always_diverges(rhs))
+        }
+        ExprKind::ListLit(items, _) | ExprKind::TupleLit(items) => items.iter().any(expr_always_diverges),
+        ExprKind::MapLit(entries) => {
+            entries.iter().any(|(k, v)| expr_always_diverges(k) || expr_always_diverges(v))
+        }
+        ExprKind::StructLit(_, _, fields) => fields.iter().any(|(_, v)| expr_always_diverges(v)),
+        ExprKind::Interp(parts) => parts.iter().any(|p| match p {
+            InterpPart::Expr(sub) => expr_always_diverges(sub),
+            InterpPart::Text(_) => false,
+        }),
+        _ => false,
+    }
 }
 
 fn extract_field_chain(expr: &Expr) -> Option<(&str, Vec<&str>)> {
@@ -7359,7 +7475,41 @@ fn check_expr_inner(
                         return (inner.as_ref().clone(), breg);
                     }
                     let hint = if **inner == Type::Unknown { expected } else { Some(inner.as_ref()) };
-                    let (dty, dreg) = check_expr(&args[0].expr, hint, env, ctx, diags, info);
+                    let def_moved = std::cell::RefCell::new(HashMap::new());
+                    let def_ctx = CheckCtx { moved_outer: Some(&def_moved), ..*ctx };
+                    let mut def_env = env.clone();
+                    let (dty, dreg) = check_expr(&args[0].expr, hint, &mut def_env, &def_ctx, diags, info);
+                    if !ctx.in_spec && !expr_always_diverges(&args[0].expr) {
+                        propagate_branch_env(env, &def_env, ctx.loop_depth, info);
+                        let d_map = def_moved.borrow();
+                        let outer_keys: Vec<(String, usize)> = env
+                            .iter()
+                            .filter(|(k, _)| !k.starts_with('\0'))
+                            .map(|(k, v)| (k.clone(), v.binding_id))
+                            .collect();
+                        for (k, orig_id) in outer_keys {
+                            let orig_moved = env[&k].moved;
+                            let dm = d_map.get(&orig_id).copied().unwrap_or(orig_moved);
+                            if dm != orig_moved && env[&k].linear {
+                                err(
+                                    diags,
+                                    "linear_branch_mismatch",
+                                    args[0].expr.line,
+                                    ctx.func,
+                                    format!("linear value `{k}` consumed conditionally in the lazy `.unwrap_or(...)` default"),
+                                );
+                            }
+                            if dm != orig_moved || d_map.contains_key(&orig_id) {
+                                let merged = orig_moved || dm;
+                                if let Some(st) = env.get_mut(&k) {
+                                    st.moved = merged;
+                                }
+                                if let Some(parent) = ctx.moved_outer {
+                                    parent.borrow_mut().insert(orig_id, merged);
+                                }
+                            }
+                        }
+                    }
                     if !ctx.in_spec
                         && (is_linear(&bty, &info.mono.concrete_structs, &info.mono.concrete_enums)
                             || is_linear(&dty, &info.mono.concrete_structs, &info.mono.concrete_enums))
@@ -8582,6 +8732,31 @@ fn check_expr_inner(
                     }
                     return (if t.is_numeric() { t } else { Type::I64 }, 0);
                 }
+                "fma" => {
+                    if args.len() != 3 {
+                        err(diags, "arity_mismatch", expr.line, ctx.func, "`fma(a, b, c)` expects 3 arguments");
+                        return (Type::F64, 0);
+                    }
+                    let fma_ok = |t: &Type| {
+                        matches!(t, Type::F32 | Type::F64 | Type::Unknown)
+                            || matches!(t, Type::Simd(SimdKind::F32x4) | Type::Simd(SimdKind::F32x8) | Type::Simd(SimdKind::F64x2))
+                    };
+                    let scalar = |t: &Type| matches!(t, Type::F32 | Type::F64);
+                    let (lt, _) = check_expr(&args[0].expr, None, env, ctx, diags, info);
+                    let hint = if lt.is_float() { Some(&lt) } else { None };
+                    let (rt, _) = check_expr(&args[1].expr, hint, env, ctx, diags, info);
+                    let ch = if lt.is_float() { Some(&lt) } else if rt.is_float() { Some(&rt) } else { None };
+                    let (ct, _) = check_expr(&args[2].expr, ch, env, ctx, diags, info);
+                    let scalar_ok = scalar(&lt) && scalar(&rt) && scalar(&ct) && lt.matches(&rt) && lt.matches(&ct);
+                    let simd_ok = matches!(lt, Type::Simd(SimdKind::F32x4) | Type::Simd(SimdKind::F32x8) | Type::Simd(SimdKind::F64x2))
+                        && lt.matches(&rt)
+                        && lt.matches(&ct);
+                    if !scalar_ok && !simd_ok {
+                        err(diags, "type_mismatch", expr.line, ctx.func, format!("`fma` expects matching f32, f64, f32x4, f32x8, or f64x2 arguments, got {}, {}, and {}", lt.display(), rt.display(), ct.display()));
+                    }
+                    let out = if lt == Type::Unknown { rt } else { lt };
+                    return (if fma_ok(&out) { out } else { Type::F64 }, 0);
+                }
                 "abs_f64" => {
                     if args.len() != 1 {
                         err(diags, "arity_mismatch", expr.line, ctx.func, "`abs_f64(x)` expects 1 argument");
@@ -8611,7 +8786,7 @@ fn check_expr_inner(
                         err(diags, "arity_mismatch", expr.line, ctx.func, format!("`{name}(a, b)` expects 2 arguments"));
                         return (Type::I64, 0);
                     }
-                    let is_wrap_ty = |t: &Type| matches!(t, Type::I32 | Type::I64 | Type::U32 | Type::U64);
+                    let is_wrap_ty = |t: &Type| matches!(t, Type::I32 | Type::I64 | Type::U32 | Type::U64 | Type::U8);
                     let (lt, rt) = if let Some(exp) = expected.filter(|t| is_wrap_ty(t)) {
                         let (lt, _) = check_expr(&args[0].expr, Some(exp), env, ctx, diags, info);
                         let (rt, _) = check_expr(&args[1].expr, Some(exp), env, ctx, diags, info);
@@ -8636,7 +8811,7 @@ fn check_expr_inner(
                             "type_mismatch",
                             expr.line,
                             ctx.func,
-                            format!("`{name}` expects matching i32, i64, u32, or u64 arguments, got {} and {}", lt.display(), rt.display()),
+                            format!("`{name}` expects matching i32, i64, u32, u64, or u8 arguments, got {} and {}", lt.display(), rt.display()),
                         );
                     }
                     let out = if lt == Type::Unknown { rt } else { lt };
@@ -11172,30 +11347,38 @@ fn check_expr_inner(
             }
             let t_map = then_moved.borrow();
             let e_map = else_moved.borrow();
-            propagate_branch_env(env, &then_env, ctx.loop_depth, info);
-            propagate_branch_env(env, &else_env, ctx.loop_depth, info);
-            let outer_keys: Vec<(String, usize)> = env
-                .iter()
-                .filter(|(k, _)| !k.starts_with('\0'))
-                .map(|(k, v)| (k.clone(), v.binding_id))
-                .collect();
-            for (k, orig_id) in outer_keys {
-                let orig_moved = env[&k].moved;
-                let tm = t_map.get(&orig_id).copied().unwrap_or(orig_moved);
-                let em = e_map.get(&orig_id).copied().unwrap_or(orig_moved);
-                if tm != em && env[&k].linear {
-                    err(diags, "linear_branch_mismatch", expr.line, ctx.func, format!("linear value `{k}` consumed in only one branch of `if`"));
-                }
-                let merged = tm || em;
-                if let Some(st) = env.get_mut(&k) {
-                    if orig_moved && !merged {
-                        st.live_loop_depth = ctx.loop_depth;
+            let t_div = expr_always_diverges(then_e);
+            let e_div = expr_always_diverges(else_e);
+            if !t_div {
+                propagate_branch_env(env, &then_env, ctx.loop_depth, info);
+            }
+            if !e_div {
+                propagate_branch_env(env, &else_env, ctx.loop_depth, info);
+            }
+            if !(t_div && e_div) {
+                let outer_keys: Vec<(String, usize)> = env
+                    .iter()
+                    .filter(|(k, _)| !k.starts_with('\0'))
+                    .map(|(k, v)| (k.clone(), v.binding_id))
+                    .collect();
+                for (k, orig_id) in outer_keys {
+                    let orig_moved = env[&k].moved;
+                    let tm = t_map.get(&orig_id).copied().unwrap_or(orig_moved);
+                    let em = e_map.get(&orig_id).copied().unwrap_or(orig_moved);
+                    if !t_div && !e_div && tm != em && env[&k].linear {
+                        err(diags, "linear_branch_mismatch", expr.line, ctx.func, format!("linear value `{k}` consumed in only one branch of `if`"));
                     }
-                    st.moved = merged;
-                }
-                if merged != orig_moved || t_map.contains_key(&orig_id) || e_map.contains_key(&orig_id) {
-                    if let Some(parent) = ctx.moved_outer {
-                        parent.borrow_mut().insert(orig_id, merged);
+                    let merged = if t_div { em } else if e_div { tm } else { tm || em };
+                    if let Some(st) = env.get_mut(&k) {
+                        if orig_moved && !merged {
+                            st.live_loop_depth = ctx.loop_depth;
+                        }
+                        st.moved = merged;
+                    }
+                    if merged != orig_moved || t_map.contains_key(&orig_id) || e_map.contains_key(&orig_id) {
+                        if let Some(parent) = ctx.moved_outer {
+                            parent.borrow_mut().insert(orig_id, merged);
+                        }
                     }
                 }
             }
@@ -11867,9 +12050,11 @@ fn check_match_expr(
             } else {
                 result_ty = Some(aty);
             }
-            check_block_local_linear(arm_env, *arm_block_id, arm.line, ctx, "`match` arm", diags, info);
-            non_ret_moves.push(arm_moved.into_inner());
-            if !block_does_not_fallthrough(&arm.stmts) {
+            let arm_falls = !block_does_not_fallthrough(&arm.stmts)
+                && !arm.value.as_deref().is_some_and(expr_always_diverges);
+            if arm_falls {
+                check_block_local_linear(arm_env, *arm_block_id, arm.line, ctx, "`match` arm", diags, info);
+                non_ret_moves.push(arm_moved.into_inner());
                 fallthrough_arm_indices.push(idx);
             }
         }

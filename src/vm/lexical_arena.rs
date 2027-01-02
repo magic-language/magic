@@ -162,8 +162,10 @@ impl Layout {
                 Val::F64(n) => bytes.copy_from_slice(&n.to_le_bytes()),
                 Val::Bool(n) => bytes[0] = u8::from(*n),
                 Val::SimdU8x16(n) => bytes.copy_from_slice(n),
+                Val::SimdU8x32(n) => bytes.copy_from_slice(n),
                 Val::SimdI64x4(n) => { lanes!(n); }
                 Val::SimdF32x4(n) => { lanes!(n); }
+                Val::SimdF32x8(n) => { lanes!(n); }
                 Val::SimdF64x2(n) => { lanes!(n); }
                 Val::Mask(_, bits) => bytes.copy_from_slice(&bits.to_le_bytes()[..self.size]),
                 Val::ArenaRef(handle) => {
@@ -203,13 +205,15 @@ impl Layout {
             Type::F64 => Val::F64(read!(f64)),
             Type::Bool => Val::Bool(bytes[0] != 0),
             Type::Simd(SimdKind::U8x16) => Val::SimdU8x16(bytes.try_into().unwrap()),
+            Type::Simd(SimdKind::U8x32) => Val::SimdU8x32(bytes.try_into().unwrap()),
             Type::Simd(SimdKind::I64x4) => Val::SimdI64x4(lanes!(i64, 4)),
             Type::Simd(SimdKind::F32x4) => Val::SimdF32x4(lanes!(f32, 4)),
+            Type::Simd(SimdKind::F32x8) => Val::SimdF32x8(lanes!(f32, 8)),
             Type::Simd(SimdKind::F64x2) => Val::SimdF64x2(lanes!(f64, 2)),
             Type::Mask(width) => {
-                let mut bits = [0; 2];
+                let mut bits = [0; 4];
                 bits[..self.size].copy_from_slice(bytes);
-                Val::Mask(*width, u16::from_le_bytes(bits))
+                Val::Mask(*width, u32::from_le_bytes(bits))
             }
             Type::ArenaRef(_) => {
                 let packed = read!(u64);
@@ -293,6 +297,17 @@ impl ArenaList {
         self.handle.offset + 2 * WORD + index * self.layout.size
     }
 
+    pub(super) fn raw_offset(&self) -> usize {
+        self.handle.offset
+    }
+
+    pub(super) fn scalar_type(&self) -> Option<&Type> {
+        match &self.layout.shape {
+            Shape::Scalar(ty) => Some(ty),
+            _ => None,
+        }
+    }
+
     pub(super) fn len(&self, arena: &Arena) -> usize {
         arena.slab.word(self.handle.offset)
     }
@@ -320,6 +335,22 @@ impl ArenaList {
 }
 
 impl Arena {
+    pub(super) fn slab_word(&self, at: usize) -> usize {
+        self.slab.word(at)
+    }
+
+    pub(super) fn set_slab_word(&mut self, at: usize, value: usize) {
+        self.slab.set_word(at, value);
+    }
+
+    pub(super) fn slab_bytes(&self) -> &[u8] {
+        &self.slab.bytes
+    }
+
+    pub(super) fn slab_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.slab.bytes
+    }
+
     fn reserve_lexical(&mut self, size: usize) -> Result<ArenaHandle, RuntimeTrap> {
         let start = self.slab.end;
         let end = start.checked_add(size).ok_or_else(out_of_memory)?;
@@ -440,6 +471,17 @@ impl RuntimeCtx {
                 }
                 items.len()
             }
+            Val::BoolList(items) => {
+                let items = items.lock().unwrap();
+                if items.len() > available {
+                    return Err(capacity_error());
+                }
+                self.charge_fuel(items.len() as u64)?;
+                for (index, &value) in items.iter().enumerate() {
+                    list.write(&mut self.arena, len + index, &Val::Bool(value));
+                }
+                items.len()
+            }
             _ => return Err(RuntimeTrap::error("expected list")),
         };
         self.arena.slab.set_word(list.handle.offset, len + n);
@@ -449,6 +491,7 @@ impl RuntimeCtx {
     pub(super) fn list_snapshot(&mut self, value: Val) -> Result<Vec<Val>, RuntimeTrap> {
         match value {
             Val::List(items) => Ok(items.lock().unwrap().clone()),
+            Val::BoolList(items) => Ok(items.lock().unwrap().iter().copied().map(Val::Bool).collect()),
             Val::ArenaList(list) => {
                 (0..list.len(&self.arena)).map(|index| self.arena.read_lexical(&list.layout, list.slot(index))).collect()
             }
@@ -463,6 +506,16 @@ impl RuntimeCtx {
             let end = usize::try_from(end).ok().filter(|&i| i >= start && i <= len)
                 .ok_or_else(|| RuntimeTrap::invalid_access(end, len))?;
             Ok(start..end)
+        }
+
+        if let Val::BoolList(items) = value {
+            let sliced = {
+                let items = items.lock().unwrap();
+                items[range(start, end, items.len())?].to_vec()
+            };
+            self.charge_heap(sliced.len())?;
+            self.charge_fuel(sliced.len() as u64)?;
+            return Ok(Val::BoolList(Arc::new(Mutex::new(sliced))));
         }
 
         let values: Vec<Val> = match value {

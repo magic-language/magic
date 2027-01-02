@@ -264,10 +264,12 @@ pub enum Val {
     F32(f32),
     F64(f64),
     SimdU8x16([u8; 16]),
+    SimdU8x32([u8; 32]),
     SimdI64x4([i64; 4]),
     SimdF32x4([f32; 4]),
+    SimdF32x8([f32; 8]),
     SimdF64x2([f64; 2]),
-    Mask(u8, u16),
+    Mask(u8, u32),
     ArenaRef(lexical_arena::ArenaHandle),
     ArenaList(lexical_arena::ArenaList),
     Bool(bool),
@@ -283,6 +285,7 @@ pub enum Val {
     Some(Box<Val>),
     None,
     List(Arc<Mutex<Vec<Val>>>),
+    BoolList(Arc<Mutex<Vec<bool>>>),
     Array(Arc<Vec<Val>>),
     View(View),
     Map(Arc<Mutex<VmMap>>),
@@ -412,8 +415,17 @@ impl Val {
             Val::F32(n) => text.push_str(&n.to_string()),
             Val::F64(n) => text.push_str(&n.to_string()),
             Val::SimdU8x16(x) => text.push_str(&format!("{x:?}")),
+            Val::SimdU8x32(x) => text.push_str(&format!("{x:?}")),
             Val::SimdI64x4(x) => text.push_str(&format!("{x:?}")),
             Val::SimdF32x4(x) => {
+                text.push('[');
+                for (i, v) in x.iter().enumerate() {
+                    if i > 0 { text.push_str(", "); }
+                    text.push_str(&v.to_string());
+                }
+                text.push(']');
+            }
+            Val::SimdF32x8(x) => {
                 text.push('[');
                 for (i, v) in x.iter().enumerate() {
                     if i > 0 { text.push_str(", "); }
@@ -491,6 +503,15 @@ impl Val {
                 for (i, v) in values.iter().enumerate() {
                     if i > 0 { text.push_str(", "); }
                     v.write_value(m, arena.as_deref_mut(), text, limit, depth + 1)?;
+                }
+                text.push(']');
+            }
+            Val::BoolList(items) => {
+                let values = items.lock().unwrap().clone();
+                text.push('[');
+                for (i, &b) in values.iter().enumerate() {
+                    if i > 0 { text.push_str(", "); }
+                    text.push_str(if b { "true" } else { "false" });
                 }
                 text.push(']');
             }
@@ -741,6 +762,11 @@ fn deep_clone_val(val: &Val, rt: &mut RuntimeCtx, depth: usize) -> Result<Val, R
                 out.push(deep_clone_val(item, rt, depth + 1)?);
             }
             Ok(Val::List(Arc::new(Mutex::new(out))))
+        }
+        Val::BoolList(list) => {
+            let snapshot: Vec<bool> = list.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            rt.charge_heap(size_of::<Vec<bool>>().saturating_add(snapshot.len()))?;
+            Ok(Val::BoolList(Arc::new(Mutex::new(snapshot))))
         }
         Val::Table(items) => {
             let snapshot: Vec<Val> = items.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1060,6 +1086,7 @@ pub enum Op {
     CheckInt(i64, usize),
     CheckBool(bool, usize),
     MakeList(usize),
+    MakeBoolList(usize),
     MakeArray(usize),
     RepeatArray(usize),
     View(ViewOp),
@@ -1321,7 +1348,9 @@ pub struct Chunk {
 
 impl Chunk {
     fn loops(&self) -> Option<&fast_loops::Table> {
-        self.loops.get_or_init(|| fast_loops::build(&self.code, &self.local_tys)).as_ref()
+        self.loops
+            .get_or_init(|| fast_loops::build(&self.code, &self.local_tys, &self.mut_params))
+            .as_ref()
     }
 }
 
@@ -2039,6 +2068,7 @@ pub struct BytecodeModule {
     pub fuzzes: Vec<CompiledFuzz>,
     pub enum_variants: Vec<Vec<String>>,
     pub json_structs: HashMap<String, Vec<VmJsonField>>,
+    pub json_struct_invs: HashMap<String, usize>,
     pub json_enums: HashMap<String, (usize, Vec<String>)>,
     arena_layouts: Vec<Arc<lexical_arena::Layout>>,
 }
@@ -2114,6 +2144,15 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
         .iter()
         .enumerate()
         .map(|(i, f)| (f.name.clone(), i))
+        .collect();
+    let json_struct_invs: HashMap<String, usize> = mir
+        .structs
+        .iter()
+        .filter_map(|s| {
+            let inv_name = s.json_inv_fn.as_deref()?;
+            let &fi = func_index.get(inv_name)?;
+            Some((s.name.clone(), fi))
+        })
         .collect();
     let mut chunks = Vec::new();
     let mut scalar_chunks = Vec::with_capacity(mir.funcs.len());
@@ -2244,6 +2283,7 @@ pub fn compile_vm(mir: &MirProgram) -> BytecodeModule {
         fuzzes,
         enum_variants,
         json_structs,
+        json_struct_invs,
         json_enums,
         arena_layouts,
     }
@@ -2763,7 +2803,13 @@ impl<'a> MirCompiler<'a> {
                 for it in items {
                     self.compile_expr(it);
                 }
-                self.code.push(if matches!(expr.ty, Type::Array(..)) { Op::MakeArray(items.len()) } else { Op::MakeList(items.len()) });
+                self.code.push(if matches!(expr.ty, Type::Array(..)) {
+                    Op::MakeArray(items.len())
+                } else if matches!(&expr.ty, Type::List(inner) if matches!(inner.as_ref(), Type::Bool)) {
+                    Op::MakeBoolList(items.len())
+                } else {
+                    Op::MakeList(items.len())
+                });
             }
             MirExprKind::MapLit(entries) => {
                 for (k, v) in entries {
@@ -2894,6 +2940,10 @@ impl<'a> MirCompiler<'a> {
                 }
                 if let Some(command) = Command::lookup(name) {
                     self.code.push(Op::Command(command));
+                    return;
+                }
+                if name == "fma" {
+                    self.code.push(Op::Simd(simd::SimdOp::ScalarFma));
                     return;
                 }
                 match name.as_str() {
@@ -3173,6 +3223,19 @@ pub fn disasm(m: &BytecodeModule) {
     }
 }
 
+fn compare_bool_slices(a: &[bool], b: &[bool], metered: bool) -> (bool, usize) {
+    if a.len() != b.len() {
+        return (false, 0);
+    }
+    if !metered {
+        return (a == b, 0);
+    }
+    match a.iter().zip(b.iter()).position(|(x, y)| x != y) {
+        Some(i) => (false, i + 1),
+        None => (true, a.len()),
+    }
+}
+
 fn val_eq(a: &Val, b: &Val, rt: &mut RuntimeCtx) -> Result<bool, RuntimeTrap> {
     let mut pending: Vec<(Val, Val)> = vec![(a.clone(), b.clone())];
     while let Some((left, right)) = pending.pop() {
@@ -3182,11 +3245,37 @@ fn val_eq(a: &Val, b: &Val, rt: &mut RuntimeCtx) -> Result<bool, RuntimeTrap> {
             if !a.equal(b, &rt.arena)? {
                 return Ok(false);
             }
+        } else if let (Val::BoolList(a), Val::BoolList(b)) = (&left, &right) {
+            if Arc::ptr_eq(a, b) {
+                continue;
+            }
+            let pa = Arc::as_ptr(a) as usize;
+            let pb = Arc::as_ptr(b) as usize;
+            let metered = rt.fuel_limit.is_some();
+            let (same, compared) = if pa < pb {
+                let ga = a.lock().unwrap_or_else(|e| e.into_inner());
+                let gb = b.lock().unwrap_or_else(|e| e.into_inner());
+                compare_bool_slices(&ga, &gb, metered)
+            } else {
+                let gb = b.lock().unwrap_or_else(|e| e.into_inner());
+                let ga = a.lock().unwrap_or_else(|e| e.into_inner());
+                compare_bool_slices(&ga, &gb, metered)
+            };
+            if compared > 0 {
+                rt.charge_fuel(compared as u64)?;
+            }
+            if !same {
+                return Ok(false);
+            }
         } else if matches!(
             (&left, &right),
             (Val::ArenaList(_), Val::ArenaList(_))
                 | (Val::ArenaList(_), Val::List(_))
                 | (Val::List(_), Val::ArenaList(_))
+                | (Val::BoolList(_), Val::List(_))
+                | (Val::List(_), Val::BoolList(_))
+                | (Val::BoolList(_), Val::ArenaList(_))
+                | (Val::ArenaList(_), Val::BoolList(_))
         ) {
             let lv = rt.list_snapshot(left)?;
             let rv = rt.list_snapshot(right)?;
@@ -3217,8 +3306,10 @@ fn compare_values(a: &Val, b: &Val, pending: &mut Vec<(Val, Val)>) -> bool {
         (Val::F32(x), Val::F32(y)) => x == y,
         (Val::F64(x), Val::F64(y)) => x == y,
         (Val::SimdU8x16(x), Val::SimdU8x16(y)) => x == y,
+        (Val::SimdU8x32(x), Val::SimdU8x32(y)) => x == y,
         (Val::SimdI64x4(x), Val::SimdI64x4(y)) => x == y,
         (Val::SimdF32x4(x), Val::SimdF32x4(y)) => x == y,
+        (Val::SimdF32x8(x), Val::SimdF32x8(y)) => x == y,
         (Val::SimdF64x2(x), Val::SimdF64x2(y)) => x == y,
         (Val::Mask(w1, b1), Val::Mask(w2, b2)) => w1 == w2 && b1 == b2,
         (Val::Bool(x), Val::Bool(y)) => x == y,
@@ -4068,6 +4159,15 @@ fn try_op(
             let items: Vec<Val> = stack.drain(start..).collect();
             stack.push(Val::List(Arc::new(Mutex::new(items))));
         }
+        Op::MakeBoolList(n) => {
+            rt.charge_heap(*n)?;
+            let start = stack.len().checked_sub(*n).ok_or_else(|| RuntimeTrap::error("missing operands"))?;
+            let mut items = Vec::with_capacity(*n);
+            for v in stack.drain(start..) {
+                items.push(v.as_bool()?);
+            }
+            stack.push(Val::BoolList(Arc::new(Mutex::new(items))));
+        }
         Op::MakeMap(n) => {
             let start = stack.len().checked_sub(*n * 2).ok_or_else(|| RuntimeTrap::error("missing operands"))?;
             let pairs: Vec<Val> = stack.drain(start..).collect();
@@ -4258,6 +4358,7 @@ fn try_op(
             let start = pop(stack)?.as_i64()?;
             let len = match pop(stack)? {
                 Val::List(items) => items.lock().unwrap().len(),
+                Val::BoolList(items) => items.lock().unwrap().len(),
                 Val::ArenaList(list) => list.len(&rt.arena),
                 _ => return Err(RuntimeTrap::error("expected list")),
             };
@@ -4278,6 +4379,13 @@ fn try_op(
                     let g = items.lock().unwrap();
                     match g.get(idx) {
                         Some(v) => stack.push(v.clone()),
+                        None => return Err(RuntimeTrap::invalid_access(index, g.len())),
+                    }
+                }
+                Val::BoolList(items) => {
+                    let g = items.lock().unwrap();
+                    match g.get(idx) {
+                        Some(&v) => stack.push(Val::Bool(v)),
                         None => return Err(RuntimeTrap::invalid_access(index, g.len())),
                     }
                 }
@@ -4310,6 +4418,14 @@ fn try_op(
                         return Err(RuntimeTrap::invalid_access(index, slots.len()));
                     }
                     slots[idx] = val;
+                }
+                Val::BoolList(items) => {
+                    let b = val.as_bool()?;
+                    let mut slots = items.lock().unwrap();
+                    if idx >= slots.len() {
+                        return Err(RuntimeTrap::invalid_access(index, slots.len()));
+                    }
+                    slots[idx] = b;
                 }
                 Val::ArenaList(list) => {
                     let index = Arena::list_index(list, &rt.arena, index)?;
@@ -4477,6 +4593,7 @@ fn try_op(
         Op::Len => {
             let n = match pop(stack)? {
                 Val::List(items) | Val::Table(items) => items.lock().unwrap().len() as i64,
+                Val::BoolList(items) => items.lock().unwrap().len() as i64,
                 Val::ArenaList(list) => list.len(&rt.arena) as i64,
                 Val::Map(map) => map.lock().unwrap().entries.len() as i64,
                 Val::Set(set) => set.lock().unwrap().len() as i64,
@@ -4494,6 +4611,10 @@ fn try_op(
                     rt.charge_heap(16)?;
                     items.lock().unwrap().push(val);
                 }
+                Val::BoolList(items) => {
+                    rt.charge_heap(1)?;
+                    items.lock().unwrap().push(val.as_bool()?);
+                }
                 Val::ArenaList(list) => rt.arena.list_push(&list, &val)?,
                 _ => return Err(RuntimeTrap::error("expected list")),
             }
@@ -4502,6 +4623,7 @@ fn try_op(
         Op::ListPop => {
             let popped = match pop(stack)? {
                 Val::List(items) => items.lock().unwrap().pop(),
+                Val::BoolList(items) => items.lock().unwrap().pop().map(Val::Bool),
                 Val::ArenaList(list) => rt.arena.list_pop(&list)?,
                 _ => return Err(RuntimeTrap::error("expected list")),
             };
@@ -4511,15 +4633,50 @@ fn try_op(
             });
         }
         Op::ListCopy => {
-            let cloned = rt.list_snapshot(pop(stack)?)?;
-            rt.charge_heap(cloned.len().saturating_mul(16))?;
-            rt.charge_fuel(cloned.len() as u64)?;
-            stack.push(Val::List(Arc::new(Mutex::new(cloned))));
+            match pop(stack)? {
+                Val::BoolList(items) => {
+                    let cloned = items.lock().unwrap().clone();
+                    rt.charge_heap(cloned.len())?;
+                    rt.charge_fuel(cloned.len() as u64)?;
+                    stack.push(Val::BoolList(Arc::new(Mutex::new(cloned))));
+                }
+                other => {
+                    let cloned = rt.list_snapshot(other)?;
+                    rt.charge_heap(cloned.len().saturating_mul(16))?;
+                    rt.charge_fuel(cloned.len() as u64)?;
+                    stack.push(Val::List(Arc::new(Mutex::new(cloned))));
+                }
+            }
         }
         Op::ListExtend => {
             let other = pop(stack)?;
             match pop(stack)? {
                 Val::ArenaList(list) => rt.extend_arena_list(&list, other)?,
+                Val::BoolList(items) => match other {
+                    Val::BoolList(other) if Arc::ptr_eq(&items, &other) => {
+                        let mut values = items.lock().unwrap();
+                        let n = values.len();
+                        rt.charge_heap(n)?;
+                        rt.charge_fuel(n as u64)?;
+                        values.extend_from_within(..n);
+                    }
+                    Val::BoolList(other) => {
+                        let snapshot = other.lock().unwrap().clone();
+                        rt.charge_heap(snapshot.len())?;
+                        rt.charge_fuel(snapshot.len() as u64)?;
+                        items.lock().unwrap().extend_from_slice(&snapshot);
+                    }
+                    other => {
+                        let snapshot = rt.list_snapshot(other)?;
+                        rt.charge_heap(snapshot.len())?;
+                        rt.charge_fuel(snapshot.len() as u64)?;
+                        let mut bools = Vec::with_capacity(snapshot.len());
+                        for v in snapshot {
+                            bools.push(v.as_bool()?);
+                        }
+                        items.lock().unwrap().extend_from_slice(&bools);
+                    }
+                },
                 Val::List(items) => match other {
                     Val::List(other) if Arc::ptr_eq(&items, &other) => {
                         let mut values = items.lock().unwrap();
@@ -4956,7 +5113,8 @@ fn try_op(
                 (Val::Int(x), Val::Int(y)) => Val::Int(x.wrapping_add(y)),
                 (Val::U32(x), Val::U32(y)) => Val::U32(x.wrapping_add(y)),
                 (Val::U64(x), Val::U64(y)) => Val::U64(x.wrapping_add(y)),
-                _ => return Err(RuntimeTrap::error("wrapping_add expects matching i32/i64/u32/u64")),
+                (Val::U8(x), Val::U8(y)) => Val::U8(x.wrapping_add(y)),
+                _ => return Err(RuntimeTrap::error("wrapping_add expects matching i32/i64/u32/u64/u8")),
             };
             stack.push(v);
         }
@@ -4968,7 +5126,8 @@ fn try_op(
                 (Val::Int(x), Val::Int(y)) => Val::Int(x.wrapping_sub(y)),
                 (Val::U32(x), Val::U32(y)) => Val::U32(x.wrapping_sub(y)),
                 (Val::U64(x), Val::U64(y)) => Val::U64(x.wrapping_sub(y)),
-                _ => return Err(RuntimeTrap::error("wrapping_sub expects matching i32/i64/u32/u64")),
+                (Val::U8(x), Val::U8(y)) => Val::U8(x.wrapping_sub(y)),
+                _ => return Err(RuntimeTrap::error("wrapping_sub expects matching i32/i64/u32/u64/u8")),
             };
             stack.push(v);
         }
@@ -4980,7 +5139,8 @@ fn try_op(
                 (Val::Int(x), Val::Int(y)) => Val::Int(x.wrapping_mul(y)),
                 (Val::U32(x), Val::U32(y)) => Val::U32(x.wrapping_mul(y)),
                 (Val::U64(x), Val::U64(y)) => Val::U64(x.wrapping_mul(y)),
-                _ => return Err(RuntimeTrap::error("wrapping_mul expects matching i32/i64/u32/u64")),
+                (Val::U8(x), Val::U8(y)) => Val::U8(x.wrapping_mul(y)),
+                _ => return Err(RuntimeTrap::error("wrapping_mul expects matching i32/i64/u32/u64/u8")),
             };
             stack.push(v);
         }
@@ -5729,7 +5889,7 @@ fn try_op(
         }
         Op::JsonDecode(ty) => {
             let s = pop(stack)?;
-            let val = json::decode(s.as_str()?, ty, &m.json_structs, &m.json_enums, rt)?;
+            let val = json::decode(s.as_str()?, ty, m, allow_io, rt)?;
             stack.push(val);
         }
         Op::Sha256Bytes => {
@@ -6621,6 +6781,11 @@ pub fn exec_func_ctx(m: &Arc<BytecodeModule>, fi: usize, args: &[Val], allow_io:
     exec_func_ctx_muts(m, fi, args, allow_io, rt).0
 }
 
+fn trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MAGIC_VM_TRACE_UNBOXED").is_some_and(|v| v == "1"))
+}
+
 fn try_exec_scalar(m: &BytecodeModule, fi: usize, args: &[Val], rt: &mut RuntimeCtx) -> Option<Val> {
     let sig = &m.scalar_chunk(fi)?.signature;
     if sig.params.len() != args.len() {
@@ -6641,8 +6806,14 @@ fn try_exec_scalar(m: &BytecodeModule, fi: usize, args: &[Val], rt: &mut Runtime
     for ((slot, kind), arg) in rt.scalar_frames.iter_mut().zip(&sig.params).zip(args) {
         *slot = kind.unpack(arg)?;
     }
+    let trace = trace_enabled();
     Some(match func.run(m, depth, &mut rt.scalar_frames[..slots]) {
-        Ok(value) => sig.ret.pack(value),
+        Ok(value) => {
+            if trace {
+                eprintln!("unboxed scalar");
+            }
+            sig.ret.pack(value)
+        }
         Err(error) => {
             rt.trap = Some(RuntimeTrap::error(error));
             Val::Void
@@ -6690,27 +6861,55 @@ fn exec_func_ctx_muts(
     let mut stack: Vec<Val> = Vec::with_capacity(32);
     let mut ip = 0usize;
     let mut ret_val = Val::Void;
-    let fast_loops = rt.fuel_limit.is_none()
+    let loops = if rt.fuel_limit.is_none()
         && rt.arena.cap_limit.is_none()
         && rt.sched.is_none()
-        && rt.deadline.is_none();
+        && rt.deadline.is_none()
+    {
+        chunk.loops()
+    } else {
+        None
+    };
+    let mut rejected_mask: u64 = 0;
+    let mut rejected_extra: Vec<bool> = Vec::new();
     while ip < chunk.code.len() {
         if rt.trap.is_some() {
             break;
         }
-        if fast_loops
+        if let Some(table) = loops
             && stack.is_empty()
-            && let Some(region) = chunk.loops().and_then(|table| table.region(ip))
+            && let Some(ridx) = table.region_index(ip)
         {
-            match region.run(&mut locals) {
-                Ok(true) => {
-                    ip = region.exit;
-                    continue;
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    rt.trap = Some(err);
-                    break;
+            let rejected = if ridx < 64 {
+                (rejected_mask & (1u64 << ridx)) != 0
+            } else {
+                rejected_extra.get(ridx - 64).copied().unwrap_or(false)
+            };
+            if !rejected {
+                let region = table.get(ridx);
+                match region.run(&mut locals, &mut rt.arena) {
+                    Ok(true) => {
+                        if trace_enabled() {
+                            region.trace();
+                        }
+                        ip = region.exit;
+                        continue;
+                    }
+                    Ok(false) => {
+                        if ridx < 64 {
+                            rejected_mask |= 1u64 << ridx;
+                        } else {
+                            let extra_idx = ridx - 64;
+                            if rejected_extra.len() <= extra_idx {
+                                rejected_extra.resize(extra_idx + 1, false);
+                            }
+                            rejected_extra[extra_idx] = true;
+                        }
+                    }
+                    Err(err) => {
+                        rt.trap = Some(err);
+                        break;
+                    }
                 }
             }
         }

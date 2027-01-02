@@ -98,6 +98,7 @@ impl CType {
             Type::Result(ok, err) => CType::Result(Box::new(CType::from_mir(ok)), Box::new(CType::from_mir(err))),
             Type::BytesView | Type::StrView => CType::View,
             Type::Simd(kind) => simd::storage(*kind),
+            Type::Mask(32) => CType::U32,
             Type::Mask(16) => CType::U16,
             Type::Mask(_) => CType::U8,
             Type::Array(inner, n) => CType::Array(Box::new(CType::from_mir(inner)), *n),
@@ -216,6 +217,7 @@ impl CType {
             CType::Array(..) => format!("mg_{}", self.mangle()),
             CType::View => "mg_view".into(),
             CType::Slice(inner) => format!("mg_slice_{}", inner.mangle()),
+            CType::Option(inner) if matches!(**inner, CType::ArenaRef(_)) => inner.c_decl(),
             CType::Option(inner) => format!("mg_opt_{}", inner.mangle()),
             CType::Pool(inner) => format!("mg_pool_{} *", inner.mangle()),
             CType::Table(inner) => format!("mg_table_{} *", inner.mangle()),
@@ -248,6 +250,7 @@ impl CType {
             CType::Idx => "UINT32_C(0)".into(),
             CType::Struct(_) | CType::Enum(_) | CType::Result(..) | CType::Array(..) | CType::View => format!("({}){{ 0 }}", self.c_decl()),
             CType::Slice(inner) => format!("(mg_slice_{}){{0}}", inner.mangle()),
+            CType::Option(inner) if matches!(**inner, CType::ArenaRef(_)) => "NULL".into(),
             CType::Option(inner) => format!("(mg_opt_{}){{ false, {} }}", inner.mangle(), inner.zero_expr()),
             CType::Pool(_) | CType::Table(_) | CType::Map(_, _) | CType::Set(_) | CType::Chan(_) | CType::Mutex(_) => "NULL".into(),
         }
@@ -794,15 +797,19 @@ struct CEmitCtx<'a> {
     uses_crypto: Cell<bool>,
     uses_sysops: Cell<bool>,
     uses_telemetry: Cell<bool>,
+    uses_simd: Cell<bool>,
     growing: BTreeSet<CType>,
     heap_slices: BTreeSet<CType>,
     managed_structs: HashSet<String>,
     managed_enums: HashSet<String>,
     borrowed_structs: HashSet<&'a str>,
+    exclusive_params: HashMap<(&'a str, usize), CType>,
     moves: RefCell<rc::Moves>,
     single_threaded_release: bool,
     small_slices: bool,
     loop_access: RefCell<Option<loops::Access>>,
+    raw_float_simd: Cell<bool>,
+    defer_simd_locals: RefCell<HashMap<usize, String>>,
     pmap_sites: HashMap<*const MirExpr, usize>,
     func_file: HashMap<&'a str, String>,
     structs: &'a HashMap<&'a str, &'a MirStruct>,
@@ -810,14 +817,166 @@ struct CEmitCtx<'a> {
     funcs: &'a HashMap<&'a str, &'a MirFunc>,
 }
 
+fn exclusive_view(param: &crate::mir::MirParam) -> bool {
+    param.access == crate::ast::ParamAccess::NoaliasReadonly && param.ty == Type::BytesView
+}
+
 fn exclusive_element(param: &crate::mir::MirParam) -> Option<CType> {
-    if param.access == crate::ast::ParamAccess::NoaliasReadonly
-        && let Type::List(elem) = &param.ty
-        && (elem.is_numeric() || **elem == Type::Bool)
-    {
-        return Some(CType::from_mir(elem));
+    if matches!(param.access, crate::ast::ParamAccess::NoaliasReadonly | crate::ast::ParamAccess::NoaliasMut) {
+        if let Type::List(elem) = &param.ty
+            && (elem.is_numeric() || **elem == Type::Bool)
+        {
+            return Some(CType::from_mir(elem));
+        }
+        if exclusive_view(param) {
+            return Some(CType::U8);
+        }
     }
     None
+}
+
+fn exclusive_expr_ok(
+    e: &MirExpr,
+    local: usize,
+    access: crate::ast::ParamAccess,
+    is_view: bool,
+    funcs: &HashMap<&str, &MirFunc>,
+    active: &HashMap<(&str, usize), CType>,
+) -> bool {
+    let sub = |x: &MirExpr| exclusive_expr_ok(x, local, access, is_view, funcs, active);
+    match &e.kind {
+        MirExprKind::Local(id) => *id != local,
+        MirExprKind::SliceGet { slice, idx, .. } => {
+            (matches!(slice.kind, MirExprKind::Local(id) if id == local) || sub(slice)) && sub(idx)
+        }
+        MirExprKind::SliceLen { slice } => {
+            matches!(slice.kind, MirExprKind::Local(id) if id == local) || sub(slice)
+        }
+        MirExprKind::Intrinsic { name, args } => {
+            let allow_idx: Option<usize> = match name.as_str() {
+                "simd_load" | "simd_load_window" => Some(0),
+                "simd_store" | "simd_store_window" if access == crate::ast::ParamAccess::NoaliasMut => Some(1),
+                "view_len" | "view_get" | "view_slice" | "view_prefix" | "view_suffix"
+                | "view_find_byte" | "view_parse_i64" | "view_to_utf8" | "view_to_owned" if is_view => Some(0),
+                _ => None,
+            };
+            args.iter().enumerate().all(|(i, a)| {
+                (allow_idx == Some(i) && matches!(a.kind, MirExprKind::Local(id) if id == local)) || sub(a)
+            })
+        }
+        MirExprKind::Call { func, args } => {
+            let callee = funcs.get(func.as_str()).copied();
+            args.iter().enumerate().all(|(i, a)| {
+                let forwarded = matches!(a.expr.kind, MirExprKind::Local(id) if id == local)
+                    && callee.and_then(|cf| cf.params.get(i)).is_some_and(|cp| {
+                        active.contains_key(&(func.as_str(), cp.local))
+                            && !(access == crate::ast::ParamAccess::NoaliasReadonly
+                                && cp.access == crate::ast::ParamAccess::NoaliasMut)
+                    });
+                forwarded || (a.mut_place.as_ref().is_none_or(|p| !exclusive_place_mentions(p, local)) && sub(&a.expr))
+            })
+        }
+        MirExprKind::UnaryOp { expr, .. }
+        | MirExprKind::Cast { expr, .. }
+        | MirExprKind::FieldGet { base: expr, .. }
+        | MirExprKind::PoolNew { cap: expr, .. }
+        | MirExprKind::PoolLen { pool: expr }
+        | MirExprKind::PoolCap { pool: expr }
+        | MirExprKind::IdIndex { id: expr }
+        | MirExprKind::IdGen { id: expr }
+        | MirExprKind::Try { expr, .. }
+        | MirExprKind::DeepClone(expr) => sub(expr),
+        MirExprKind::ConstructWrapper { payload: Some(expr), .. } => sub(expr),
+        MirExprKind::BinOp { lhs, rhs, .. }
+        | MirExprKind::SliceAlloc { len: lhs, init: rhs, .. }
+        | MirExprKind::PoolInsert { pool: lhs, val: rhs }
+        | MirExprKind::PoolGet { pool: lhs, id: rhs }
+        | MirExprKind::PoolRemove { pool: lhs, id: rhs } => sub(lhs) && sub(rhs),
+        MirExprKind::PoolSet { pool, id, val } => sub(pool) && sub(id) && sub(val),
+        MirExprKind::If { cond, then_expr, else_expr } => sub(cond) && sub(then_expr) && sub(else_expr),
+        MirExprKind::Construct { fields, .. }
+        | MirExprKind::ConstructEnum { fields, .. }
+        | MirExprKind::ListLit(fields)
+        | MirExprKind::Interp(fields) => fields.iter().all(sub),
+        MirExprKind::MapLit(entries) => entries.iter().all(|(k, v)| sub(k) && sub(v)),
+        _ => true,
+    }
+}
+
+fn exclusive_place_mentions(place: &MirPlace, local: usize) -> bool {
+    match place {
+        MirPlace::Local(id) => *id == local,
+        MirPlace::Field(base, ..) | MirPlace::Index(base, ..) => exclusive_place_mentions(base, local),
+    }
+}
+
+fn exclusive_stmts_ok(
+    stmts: &[MirStmt],
+    local: usize,
+    access: crate::ast::ParamAccess,
+    is_view: bool,
+    funcs: &HashMap<&str, &MirFunc>,
+    active: &HashMap<(&str, usize), CType>,
+) -> bool {
+    let sub = |x: &MirExpr| exclusive_expr_ok(x, local, access, is_view, funcs, active);
+    let block = |body: &[MirStmt]| exclusive_stmts_ok(body, local, access, is_view, funcs, active);
+    stmts.iter().all(|s| match s {
+        MirStmt::Assign { dst, expr, .. } => *dst != local && sub(expr),
+        MirStmt::PlaceSet { place, val } => {
+            !exclusive_place_mentions(place, local) && sub(val)
+        }
+        MirStmt::SliceSet { slice, idx, val, .. } => {
+            let allow_slice = access == crate::ast::ParamAccess::NoaliasMut
+                && matches!(slice.kind, MirExprKind::Local(id) if id == local);
+            (allow_slice || sub(slice)) && sub(idx) && sub(val)
+        }
+        MirStmt::Expr(expr) | MirStmt::Assert { cond: expr, .. } | MirStmt::Return { val: Some(expr), .. } => sub(expr),
+        MirStmt::If { cond, then_body, else_body } => sub(cond) && block(then_body) && block(else_body),
+        MirStmt::While { cond, step, body } => sub(cond) && block(step) && block(body),
+        MirStmt::Match { scrutinee, arms } => sub(scrutinee) && arms.iter().all(|a| block(&a.body)),
+        MirStmt::ArenaScope { body } | MirStmt::TaskScope { body } => block(body),
+        MirStmt::LockScope { mutex, body, .. } => sub(mutex) && block(body),
+        MirStmt::Spawn { args, .. } => args.iter().all(sub),
+        MirStmt::Break { .. } | MirStmt::Continue { .. } | MirStmt::Return { val: None, .. } => true,
+    })
+}
+
+fn collect_exclusive_params<'a>(
+    mir: &'a MirProgram,
+    eligible: &HashSet<&str>,
+    funcs: &HashMap<&'a str, &'a MirFunc>,
+) -> HashMap<(&'a str, usize), CType> {
+    let mut active: HashMap<(&'a str, usize), CType> = HashMap::new();
+    for f in &mir.funcs {
+        if !eligible.contains(f.name.as_str()) || f.extern_c.is_some() {
+            continue;
+        }
+        for p in &f.params {
+            if let Some(elem) = exclusive_element(p) {
+                active.insert((f.name.as_str(), p.local), elem);
+            }
+        }
+    }
+    loop {
+        let mut drop_keys = Vec::new();
+        for &(fname, local) in active.keys() {
+            let f = funcs[fname];
+            let p = f.params.iter().find(|p| p.local == local).expect("param");
+            if !exclusive_stmts_ok(&f.body, local, p.access, exclusive_view(p), funcs, &active) {
+                drop_keys.push((fname, local));
+            }
+        }
+        if drop_keys.is_empty() {
+            return active;
+        }
+        for k in drop_keys {
+            active.remove(&k);
+        }
+    }
+}
+
+fn is_nullable_option(ty: &CType) -> bool {
+    matches!(ty, CType::Option(inner) if matches!(**inner, CType::ArenaRef(_)))
 }
 
 impl CEmitCtx<'_> {
@@ -827,8 +986,16 @@ impl CEmitCtx<'_> {
             && matches!(f.locals[id].ty, Type::Struct(_))
     }
 
+    fn exclusive_param(&self, f: &MirFunc, id: usize) -> Option<CType> {
+        self.exclusive_params.get(&(f.name.as_str(), id)).cloned()
+    }
+
+    pub(super) fn is_mut_ptr_local(&self, f: &MirFunc, id: usize) -> bool {
+        is_mut_param_local(f, id) && !self.exclusive_params.contains_key(&(f.name.as_str(), id))
+    }
+
     fn local_value(&self, f: &MirFunc, id: usize) -> String {
-        if is_mut_param_local(f, id) || self.borrows_struct(f, id) {
+        if self.is_mut_ptr_local(f, id) || self.borrows_struct(f, id) {
             format!("(*mg_l_{id})")
         } else {
             format!("mg_l_{id}")
@@ -843,8 +1010,8 @@ impl CEmitCtx<'_> {
         if self.growing.contains(elem) { format!("(*({value}).shared)") } else { value.to_string() }
     }
 
-    fn exclusive_args(&self, elem: &CType, value: &str) -> String {
-        if self.growing.contains(elem) {
+    fn exclusive_args(&self, elem: &CType, is_view: bool, value: &str) -> String {
+        if !is_view && self.growing.contains(elem) {
             format!("(({value}).shared ? ({value}).shared->data : NULL), (({value}).shared ? ({value}).shared->len : 0)")
         } else {
             format!("({value}).data, ({value}).len")
@@ -926,7 +1093,7 @@ fn emit_place_lval(place: &MirPlace, f: &MirFunc, ctx: &CEmitCtx, next_id: &mut 
             _ if matches!(place_mir_type(base, f, &ctx.structs), Type::ArenaRef(_)) => {
                 format!("({})->mg_f_{fname}", emit_place_lval(base, f, ctx, next_id))
             }
-            MirPlace::Local(id) if is_mut_param_local(f, *id) || ctx.borrows_struct(f, *id) => {
+            MirPlace::Local(id) if ctx.is_mut_ptr_local(f, *id) || ctx.borrows_struct(f, *id) => {
                 format!("mg_l_{id}->mg_f_{fname}")
             }
             _ => format!("({}).mg_f_{fname}", emit_place_lval(base, f, ctx, next_id)),
@@ -954,7 +1121,7 @@ fn emit_place_lval(place: &MirPlace, f: &MirFunc, ctx: &CEmitCtx, next_id: &mut 
 
 fn emit_place_addr(place: &MirPlace, f: &MirFunc, ctx: &CEmitCtx, next_id: &mut usize) -> String {
     match place {
-        MirPlace::Local(id) if is_mut_param_local(f, *id) => format!("mg_l_{id}"),
+        MirPlace::Local(id) if ctx.is_mut_ptr_local(f, *id) => format!("mg_l_{id}"),
         _ => format!("&({})", emit_place_lval(place, f, ctx, next_id)),
     }
 }
@@ -1375,7 +1542,7 @@ fn emit_raw_expr(
             }
             let idx_mutates = crate::mir_opt::may_mutate_local(idx);
             let stage_slice = idx_mutates
-                || (ctx.growing.contains(&ecty) && !(ctx.single_threaded_release && rc::is_scalar_atom(idx)))
+                || (ctx.growing.contains(&ecty) && !ctx.single_threaded_release)
                 || (slice.ty.is_view() && !rc::is_pure_place(slice));
             let (ss, sty) = emit_borrowed(slice, f, ctx, &mut init, next_id, stage_slice);
             let (is, _) = emit_expr(idx, f, ctx, next_id);
@@ -1542,6 +1709,7 @@ fn emit_raw_expr(
             };
             let (value, _) = emit_expr(payload, f, ctx, next_id);
             let init = match kind {
+                WrapperKind::Some if is_nullable_option(&ty) => return (format!("({value})"), ty),
                 WrapperKind::Some => format!("true, {value}"),
                 WrapperKind::Ok => format!(".is_ok = true, .val = {value}"),
                 WrapperKind::Err => format!(".is_ok = false, .err = {value}"),
@@ -1555,17 +1723,22 @@ fn emit_raw_expr(
             let id = *next_id;
             *next_id += 1;
             let decl = ty.c_decl();
+            let niche = is_nullable_option(&ty);
             if *check == Check::Proven {
-                return (sequence(format!("{decl} _mg_t_{id} = ({value}); "), format!("_mg_t_{id}.val")), payload);
+                let extract = if niche { format!("_mg_t_{id}") } else { format!("_mg_t_{id}.val") };
+                return (sequence(format!("{decl} _mg_t_{id} = ({value}); "), extract), payload);
             }
             let ret = CType::from_mir(&f.ret);
             let (tag, failure) = match &ty {
+                CType::Option(_) if niche => ("", ret.zero_expr()),
                 CType::Option(_) => ("is_some", ret.zero_expr()),
                 CType::Result(..) => ("is_ok", format!("({}){{ .is_ok = false, .err = _mg_t_{id}.err }}", ret.c_decl())),
                 _ => unreachable!(),
             };
-            let init = format!("{decl} _mg_t_{id} = ({value}); if (!_mg_t_{id}.{tag}) {{ return {failure}; }} ");
-            (sequence(init, format!("_mg_t_{id}.val")), payload)
+            let cond = if niche { format!("_mg_t_{id}") } else { format!("_mg_t_{id}.{tag}") };
+            let extract = if niche { format!("_mg_t_{id}") } else { format!("_mg_t_{id}.val") };
+            let init = format!("{decl} _mg_t_{id} = ({value}); if (!{cond}) {{ return {failure}; }} ");
+            (sequence(init, extract), payload)
         }
         MirExprKind::DeepClone(inner) => {
             let mut init = String::new();
@@ -1738,10 +1911,13 @@ fn emit_raw_expr(
             let callee = ctx.funcs[func.as_str()];
             let mut arg_strs = Vec::with_capacity(args.len());
             let has_mut = callee.params.iter().any(|p| p.is_mut);
-            let stage = has_mut || callee.params.iter().any(|p| exclusive_element(p).is_some()) || crate::mir_opt::stage_call_values(args);
+            let stage = has_mut || callee.params.iter().any(|p| ctx.exclusive_param(callee, p.local).is_some()) || crate::mir_opt::stage_call_values(args);
             let mut init = String::new();
             for (p, a) in callee.params.iter().zip(args) {
-                if p.is_mut {
+                if let Some(elem) = ctx.exclusive_param(callee, p.local) {
+                    let (value, _) = emit_borrowed(&a.expr, f, ctx, &mut init, next_id, stage);
+                    arg_strs.push(ctx.exclusive_args(&elem, exclusive_view(p), &value));
+                } else if p.is_mut {
                     let place = a.mut_place.as_ref().expect("mut param must have place");
                     arg_strs.push(emit_place_addr(place, f, ctx, next_id));
                 } else if ctx.borrows_struct(callee, p.local) {
@@ -1754,9 +1930,8 @@ fn emit_raw_expr(
                     };
                     arg_strs.push(addr);
                 } else {
-                    let exclusive = exclusive_element(p);
                     let (value, _) = emit_borrowed(&a.expr, f, ctx, &mut init, next_id, stage);
-                    arg_strs.push(if let Some(elem) = exclusive { ctx.exclusive_args(&elem, &value) } else { value });
+                    arg_strs.push(value);
                 }
             }
             (
@@ -1860,6 +2035,8 @@ fn emit_raw_expr(
                     _ => "*",
                 };
                 let (unsigned, cast_back) = match aty {
+                    CType::I8 => ("uint8_t", "int8_t"),
+                    CType::U8 => ("uint8_t", "uint8_t"),
                     CType::I32 => ("uint32_t", "int32_t"),
                     CType::U32 => ("uint32_t", "uint32_t"),
                     CType::I64 => ("uint64_t", "int64_t"),
@@ -1914,6 +2091,28 @@ fn emit_raw_expr(
                         let line = e.line;
                         (format!("mg_abs{sfx}({a}, {file}, INT64_C({line}))"), aty)
                     }
+                }
+            }
+            "fma" => {
+                let (a, aty) = emit_expr(&args[0], f, ctx, next_id);
+                let (b, _) = emit_expr(&args[1], f, ctx, next_id);
+                let (c, _) = emit_expr(&args[2], f, ctx, next_id);
+                let id = *next_id;
+                *next_id += 1;
+                if aty == CType::F32 {
+                    (
+                        format!(
+                            "__extension__ ({{ float mg_fm_{id} = fmaf({a}, {b}, {c}); if (mg_fm_{id} != mg_fm_{id}) {{ uint32_t mg_qn_{id} = UINT32_C(0x7fc00000); memcpy(&mg_fm_{id}, &mg_qn_{id}, 4); }} mg_fm_{id}; }})"
+                        ),
+                        CType::F32,
+                    )
+                } else {
+                    (
+                        format!(
+                            "__extension__ ({{ double mg_fm_{id} = fma({a}, {b}, {c}); if (mg_fm_{id} != mg_fm_{id}) {{ uint64_t mg_qn_{id} = UINT64_C(0x7ff8000000000000); memcpy(&mg_fm_{id}, &mg_qn_{id}, 8); }} mg_fm_{id}; }})"
+                        ),
+                        CType::F64,
+                    )
                 }
             }
             "print" | "host_log" => {
@@ -2079,16 +2278,28 @@ fn emit_raw_expr(
                 let id = *next_id;
                 *next_id += 1;
                 let ty = CType::from_mir(&e.ty);
-                let mut init = format!("{} mg_rt_{id} = {{ 0 }}; ", ty.c_decl());
+                let niche = is_nullable_option(&ty);
+                let mut init = if niche {
+                    format!("{} mg_rt_{id} = NULL; ", ty.c_decl())
+                } else {
+                    format!("{} mg_rt_{id} = {{ 0 }}; ", ty.c_decl())
+                };
                 let stage_ch = crate::mir_opt::may_mutate_local(&args[1]);
                 let (ch, chty) = emit_borrowed(&args[0], f, ctx, &mut init, next_id, stage_ch);
                 let (tms, _) = emit_borrowed(&args[1], f, ctx, &mut init, next_id, false);
                 let CType::Chan(elem) = chty else { panic!("expected chan type") };
                 let em = elem.mangle();
-                let _ = write!(
-                    init,
-                    "mg_rt_{id}.is_some = mg_chan_recv_timeout_{em}({ch}, (int64_t)({tms}), &mg_rt_{id}.val); "
-                );
+                if niche {
+                    let _ = write!(
+                        init,
+                        "if (!mg_chan_recv_timeout_{em}({ch}, (int64_t)({tms}), &mg_rt_{id})) mg_rt_{id} = NULL; "
+                    );
+                } else {
+                    let _ = write!(
+                        init,
+                        "mg_rt_{id}.is_some = mg_chan_recv_timeout_{em}({ch}, (int64_t)({tms}), &mg_rt_{id}.val); "
+                    );
+                }
                 (sequence(init, format!("mg_rt_{id}")), ty)
             }
             "fmt_f64" => {
@@ -2388,11 +2599,17 @@ fn emit_raw_expr(
             }
             "list_push" => {
                 let mut init = String::new();
-                let stage_list = !ctx.single_threaded_release || !rc::is_scalar_atom(&args[1]);
+                let stage_list = !ctx.single_threaded_release || crate::mir_opt::may_mutate_local(&args[1]);
                 let (list, _) = emit_borrowed(&args[0], f, ctx, &mut init, next_id, stage_list);
                 let (item, ty) = emit_borrowed(&args[1], f, ctx, &mut init, next_id, false);
                 let m = ty.mangle();
-                (sequence(init, format!("mg_list_{m}_push({list}, {item})")), CType::Void)
+                let bounded = matches!(args[0].kind, MirExprKind::Local(id) if ctx.moves.borrow().bounded_lists.contains(&id));
+                let push_fn = if bounded {
+                    format!("mg_list_{m}_push_bounded")
+                } else {
+                    format!("mg_list_{m}_push")
+                };
+                (sequence(init, format!("{push_fn}({list}, {item})")), CType::Void)
             }
             "list_pop" => {
                 let id = *next_id;
@@ -2400,12 +2617,24 @@ fn emit_raw_expr(
                 let ty = CType::from_mir(&e.ty);
                 let CType::Option(ref elem) = ty else { panic!("expected option in list_pop") };
                 let m = elem.mangle();
-                let mut init = format!("{} mg_pop_{id} = {{ false, {} }}; ", ty.c_decl(), elem.zero_expr());
+                let niche = is_nullable_option(&ty);
+                let mut init = if niche {
+                    format!("{} mg_pop_{id} = NULL; ", ty.c_decl())
+                } else {
+                    format!("{} mg_pop_{id} = {{ false, {} }}; ", ty.c_decl(), elem.zero_expr())
+                };
                 let (list, _) = emit_borrowed(&args[0], f, ctx, &mut init, next_id, false);
-                let _ = write!(
-                    init,
-                    "mg_list_{m} *mg_lp_{id} = ({list}).shared; if (mg_lp_{id} && mg_lp_{id}->len > 0) {{ mg_pop_{id}.is_some = true; mg_pop_{id}.val = mg_lp_{id}->data[--mg_lp_{id}->len]; }} "
-                );
+                if niche {
+                    let _ = write!(
+                        init,
+                        "mg_list_{m} *mg_lp_{id} = ({list}).shared; if (mg_lp_{id} && mg_lp_{id}->len > 0) {{ mg_pop_{id} = mg_lp_{id}->data[--mg_lp_{id}->len]; }} "
+                    );
+                } else {
+                    let _ = write!(
+                        init,
+                        "mg_list_{m} *mg_lp_{id} = ({list}).shared; if (mg_lp_{id} && mg_lp_{id}->len > 0) {{ mg_pop_{id}.is_some = true; mg_pop_{id}.val = mg_lp_{id}->data[--mg_lp_{id}->len]; }} "
+                    );
+                }
                 (sequence(init, format!("mg_pop_{id}")), ty)
             }
             "map_keys" => {
@@ -3967,7 +4196,11 @@ fn emit_raw_expr(
             }
             "is_some" | "is_none" | "is_ok" | "is_err" => {
                 let mut init = String::new();
-                let (a, _) = emit_borrowed(&args[0], f, ctx, &mut init, next_id, false);
+                let (a, aty) = emit_borrowed(&args[0], f, ctx, &mut init, next_id, false);
+                if is_nullable_option(&aty) {
+                    let cmp = if matches!(name.as_str(), "is_none" | "is_err") { "==" } else { "!=" };
+                    return (sequence(init, format!("(({a}) {cmp} NULL)")), CType::Bool);
+                }
                 let tag = if matches!(name.as_str(), "is_ok" | "is_err") { "is_ok" } else { "is_some" };
                 let negate = if matches!(name.as_str(), "is_none" | "is_err") { "!" } else { "" };
                 (sequence(init, format!("({negate}({a}).{tag})")), CType::Bool)
@@ -4095,7 +4328,27 @@ fn emit_stmts(
                         emit_expr(expr, f, ctx, next_id)
                     }
                 } else {
-                    emit_expr(expr, f, ctx, next_id)
+                    let defer_flag = if !*is_decl
+                        && matches!(&expr.kind, MirExprKind::Intrinsic { name, .. } if simd::is_float_simd_arith(name))
+                    {
+                        ctx.defer_simd_locals.borrow().get(dst).cloned()
+                    } else {
+                        None
+                    };
+                    let prev_raw_simd = ctx.raw_float_simd.get();
+                    if defer_flag.is_some() {
+                        ctx.raw_float_simd.set(true);
+                    }
+                    let res = emit_expr(expr, f, ctx, next_id);
+                    ctx.raw_float_simd.set(prev_raw_simd);
+                    res
+                };
+                let defer_flag = if !*is_decl
+                    && matches!(&expr.kind, MirExprKind::Intrinsic { name, .. } if simd::is_float_simd_arith(name))
+                {
+                    ctx.defer_simd_locals.borrow().get(dst).cloned()
+                } else {
+                    None
                 };
                 if *is_decl {
                     let decl_ty = ty.c_decl();
@@ -4116,6 +4369,9 @@ fn emit_stmts(
                         let _ = writeln!(out, "{pad}{{ {decl_ty} mg_nv_{id} = {es}; {rel}{lval} = mg_nv_{id}; }}");
                     } else {
                         let _ = writeln!(out, "{pad}{lval} = {es};");
+                    }
+                    if let Some(flag) = defer_flag {
+                        let _ = writeln!(out, "{pad}{flag} = true;");
                     }
                 }
             }
@@ -4188,6 +4444,22 @@ fn emit_stmts(
                 }
             }
             MirStmt::While { cond, step, body } => {
+                let newly_deferred: Vec<(usize, crate::ast::SimdKind, String)> = {
+                    let existing = ctx.defer_simd_locals.borrow();
+                    simd::deferred_float_simd_locals(cond, step, body, f)
+                        .into_iter()
+                        .filter(|(id, _)| !existing.contains_key(id))
+                        .map(|(id, kind)| {
+                            let tag = *next_id;
+                            *next_id += 1;
+                            (id, kind, format!("mg_dc_{tag}"))
+                        })
+                        .collect()
+                };
+                for (id, _, flag) in &newly_deferred {
+                    let _ = writeln!(out, "{pad}bool {flag} = false;");
+                    ctx.defer_simd_locals.borrow_mut().insert(*id, flag.clone());
+                }
                 let fast = if ctx.single_threaded_release {
                     loops::GuardedLoop::analyze(cond, step, body, f, ctx)
                 } else {
@@ -4237,6 +4509,17 @@ fn emit_stmts(
                 if guarded {
                     let pad = " ".repeat(indent - 8);
                     let _ = writeln!(out, "{pad}    }}\n{pad}}}");
+                }
+                let outer_pad = " ".repeat(indent - if guarded { 8 } else { 0 });
+                for (id, kind, flag) in &newly_deferred {
+                    ctx.defer_simd_locals.borrow_mut().remove(id);
+                    let lval = emit_place_lval(&MirPlace::Local(*id), f, ctx, next_id);
+                    let decl = simd::storage(*kind).c_decl();
+                    let vector = format!("mg_{}", kind.name());
+                    let _ = writeln!(
+                        out,
+                        "{outer_pad}if ({flag}) {{ {lval} = __builtin_bit_cast({decl}, {vector}_canonical(__builtin_bit_cast({vector}, {lval}))); }}"
+                    );
                 }
             }
             MirStmt::Break { .. } => {
@@ -4297,24 +4580,32 @@ fn emit_stmts(
                             let _ = writeln!(out, "{inner_pad}}}");
                         }
                         MirPattern::Some(bind) | MirPattern::Ok(bind) | MirPattern::Err(bind) => {
+                            let niche = matches!(arm.pattern, MirPattern::Some(_)) && is_nullable_option(&sty);
                             let (negate, tag, field) = match arm.pattern {
+                                MirPattern::Some(_) if niche => ("", "", ""),
                                 MirPattern::Some(_) => ("", "is_some", "val"),
                                 MirPattern::Ok(_) => ("", "is_ok", "val"),
                                 _ => ("!", "is_ok", "err"),
                             };
-                            let _ = writeln!(out, "{inner_pad}{kw} ({negate}{svar}.{tag}) {{");
+                            let cond = if niche { format!("{svar}") } else { format!("{negate}{svar}.{tag}") };
+                            let _ = writeln!(out, "{inner_pad}{kw} ({cond}) {{");
                             if let Some(slot) = bind {
                                 let bty = CType::from_mir(&f.locals[*slot].ty);
                                 let bdecl = bty.c_decl();
                                 let battr = ctx.drop_attr(&bty);
-                                let bval = ctx.retain(&bty, &format!("{svar}.{field}"));
+                                let src = if niche { format!("({bdecl})({svar})") } else { format!("{svar}.{field}") };
+                                let bval = ctx.retain(&bty, &src);
                                 let _ = writeln!(out, "{inner_pad}    {bdecl} mg_l_{slot}{battr} = {bval};");
                             }
                             emit_stmts(&arm.body, f, ctx, borrowed_params, active_scope, indent + 8, next_id, out);
                             let _ = writeln!(out, "{inner_pad}}}");
                         }
                         MirPattern::None => {
-                            let _ = writeln!(out, "{inner_pad}{kw} (!{svar}.is_some) {{");
+                            if is_nullable_option(&sty) {
+                                let _ = writeln!(out, "{inner_pad}{kw} (!{svar}) {{");
+                            } else {
+                                let _ = writeln!(out, "{inner_pad}{kw} (!{svar}.is_some) {{");
+                            }
                             emit_stmts(&arm.body, f, ctx, borrowed_params, active_scope, indent + 8, next_id, out);
                             let _ = writeln!(out, "{inner_pad}}}");
                         }
@@ -4430,7 +4721,7 @@ fn emit_stmts(
                         let ret_ty = CType::from_mir(&f.ret);
                         if ctx.needs_rc(&ret_ty) {
                             if let MirExprKind::Local(lid) = e.kind {
-                                if !is_mut_param_local(f, lid) && !borrowed_params.contains(&lid) {
+                                if !ctx.is_mut_ptr_local(f, lid) && !borrowed_params.contains(&lid) {
                                     let id = *next_id;
                                     *next_id += 1;
                                     let z = ret_ty.zero_expr();
@@ -4700,6 +4991,9 @@ fn emit_transfer_predicate(c: &mut String, ty: &CType, ctx: &CEmitCtx) {
             }
             let _ = writeln!(c, "    return true;");
         }
+        CType::Option(inner) if is_nullable_option(ty) => {
+            let _ = writeln!(c, "    return !v || mg_transferable_{}(v);", inner.mangle());
+        }
         CType::Option(inner) => {
             let _ = writeln!(c, "    return !v.is_some || mg_transferable_{}(v.val);", inner.mangle());
         }
@@ -4865,6 +5159,9 @@ fn emit_deep_clone_helpers(
                     c.push_str("            break;\n");
                 }
                 c.push_str("        default: break;\n    }\n    return out;\n}\n");
+            }
+            CType::Option(inner) if matches!(**inner, CType::ArenaRef(_)) => {
+                let _ = writeln!(c, "static inline {decl} mg_deep_clone_{m}({decl} v) {{ return v; }}");
             }
             CType::Option(inner) => {
                 let im = inner.mangle();
@@ -5436,6 +5733,7 @@ fn emit_list_elem_eq_expr(elem: &CType, a: &str, b: &str) -> String {
         CType::Str => format!("mg_str_eq(({a}).data[i], ({b}).data[i])"),
         CType::StrBuf => format!("mg_strbuf_eq(({a}).data[i], ({b}).data[i])"),
         CType::Result(..) => format!("mg_eq_{}(({a}).data[i], ({b}).data[i])", elem.mangle()),
+        CType::Option(inner) if matches!(**inner, CType::ArenaRef(_)) => format!("(({a}).data[i] == ({b}).data[i])"),
         CType::Option(inner) => format!("mg_opt_eq_{}(({a}).data[i], ({b}).data[i])", inner.mangle()),
         CType::Struct(s) => format!("mg_s_eq_{s}(({a}).data[i], ({b}).data[i])"),
         CType::ArenaRef(_) => format!("(({a}).data[i] == ({b}).data[i])"),
@@ -5542,21 +5840,27 @@ static inline mg_slice_{m} mg_list_{m}_bounded(int64_t cap, const char *file, in
     let _ = writeln!(c, "}}");
     if ctx.growing.contains(elem) {
         let store_val = ctx.retain(elem, "value");
-        let _ = writeln!(c, r#"static inline void mg_list_{m}_push(mg_slice_{m} list, {decl} value) {{
+        let _ = writeln!(c, r#"static __attribute__((noinline, cold)) void mg_list_{m}_grow(mg_list_{m} *s) {{
+    if (__builtin_expect(s->bounded, 0)) mg_panic("arena list capacity");
+    if (__builtin_expect(s->len > INT64_MAX / 2, 0)) mg_panic("list capacity overflow");
+    int64_t cap = s->len ? s->len * 2 : 4;
+    if (__builtin_expect((uint64_t)cap > SIZE_MAX / sizeof({decl}), 0)) mg_panic("list capacity overflow");
+    bool arena = s->rc == 0;
+    {decl} *p = realloc(s->cap < 0 ? NULL : s->data, (size_t)cap * sizeof({decl}));
+    if (__builtin_expect(!p, 0)) mg_panic("out of memory");
+    if (s->cap < 0 && s->len) memcpy(p, s->data, (size_t)s->len * sizeof({decl}));
+    if (arena) s->cleanup.heap = p;
+    s->data = p;
+    s->cap = cap;
+}}
+static inline void mg_list_{m}_push(mg_slice_{m} list, {decl} value) {{
     mg_list_{m} *s = list.shared;
-    if (s->len >= s->cap) {{
-        if (__builtin_expect(s->bounded, 0)) mg_panic("arena list capacity");
-        if (__builtin_expect(s->len > INT64_MAX / 2, 0)) mg_panic("list capacity overflow");
-        int64_t cap = s->len ? s->len * 2 : 4;
-        if (__builtin_expect((uint64_t)cap > SIZE_MAX / sizeof({decl}), 0)) mg_panic("list capacity overflow");
-        bool arena = s->rc == 0;
-        {decl} *p = realloc(s->cap < 0 ? NULL : s->data, (size_t)cap * sizeof({decl}));
-        if (__builtin_expect(!p, 0)) mg_panic("out of memory");
-        if (s->cap < 0 && s->len) memcpy(p, s->data, (size_t)s->len * sizeof({decl}));
-        if (arena) s->cleanup.heap = p;
-        s->data = p;
-        s->cap = cap;
-    }}
+    if (__builtin_expect(s->len >= s->cap, 0)) mg_list_{m}_grow(s);
+    s->data[s->len++] = {store_val};
+}}
+static inline void mg_list_{m}_push_bounded(mg_slice_{m} list, {decl} value) {{
+    mg_list_{m} *s = list.shared;
+    if (__builtin_expect(s->len >= s->cap, 0)) mg_panic("arena list capacity");
     s->data[s->len++] = {store_val};
 }}"#);
         let copy_loop = if elem_rc {
@@ -5675,6 +5979,7 @@ fn emit_val_eq_expr(ty: &CType, a: &str, b: &str) -> String {
         CType::Str => format!("mg_str_eq({a}, {b})"),
         CType::StrBuf => format!("mg_strbuf_eq({a}, {b})"),
         CType::Result(..) => format!("mg_eq_{}({a}, {b})", ty.mangle()),
+        CType::Option(inner) if matches!(**inner, CType::ArenaRef(_)) => format!("(({a}) == ({b}))"),
         CType::Option(inner) => format!("mg_opt_eq_{}({a}, {b})", inner.mangle()),
         CType::Struct(s) => format!("mg_s_eq_{s}({a}, {b})"),
         CType::Enum(e) => format!("mg_e_eq_{e}({a}, {b})"),
@@ -5932,8 +6237,16 @@ fn emit_map_helper(c: &mut String, k: &CType, v: &CType, ctx: &CEmitCtx) {
             let _ = writeln!(c, "}}");
         }
     }
-    let _ = writeln!(c, "static inline mg_opt_{vm} mg_map_get_{km}_{vm}(mg_map_{km}_{vm} *m, {kdecl} key) {{");
-    let _ = writeln!(c, "    if (!m || m->len == 0u) return (mg_opt_{vm}){{ false, {vz} }};");
+    let opt_ty = CType::Option(Box::new(v.clone()));
+    let opt_decl = opt_ty.c_decl();
+    let opt_none = opt_ty.zero_expr();
+    let opt_some = if is_nullable_option(&opt_ty) {
+        v_ret_get.clone()
+    } else {
+        format!("(mg_opt_{vm}){{ true, {v_ret_get} }}")
+    };
+    let _ = writeln!(c, "static inline {opt_decl} mg_map_get_{km}_{vm}(mg_map_{km}_{vm} *m, {kdecl} key) {{");
+    let _ = writeln!(c, "    if (!m || m->len == 0u) return {opt_none};");
     let _ = writeln!(c, "    uint64_t h = {khash};");
     let _ = writeln!(c, "    uint32_t mask = m->mask;");
     let _ = writeln!(c, "    uint8_t h2 = (uint8_t)(h & 0x7Fu);");
@@ -5944,18 +6257,18 @@ fn emit_map_helper(c: &mut String, k: &CType, v: &CType, ctx: &CEmitCtx) {
     let _ = writeln!(c, "        while (mm != 0u) {{");
     let _ = writeln!(c, "            uint32_t idx = (g + (uint32_t)__builtin_ctz(mm)) & mask;");
     let _ = writeln!(c, "            mm &= mm - 1u;");
-    let _ = writeln!(c, "            if ({keq}) return (mg_opt_{vm}){{ true, {v_ret_get} }};");
+    let _ = writeln!(c, "            if ({keq}) return {opt_some};");
     let _ = writeln!(c, "        }}");
-    let _ = writeln!(c, "        if (mg_ctrl_mask(m->ctrl + g) != 0u) return (mg_opt_{vm}){{ false, {vz} }};");
+    let _ = writeln!(c, "        if (mg_ctrl_mask(m->ctrl + g) != 0u) return {opt_none};");
     let _ = writeln!(c, "        step += MG_GROUP; g = (g + step) & mask;");
     let _ = writeln!(c, "    }}");
     let _ = writeln!(c, "}}");
     if *k == CType::Str {
-        let _ = writeln!(c, "static inline mg_opt_{vm} mg_map_get_span_str_{vm}(mg_map_str_{vm} *m, mg_str s, int64_t start, int64_t end) {{");
+        let _ = writeln!(c, "static inline {opt_decl} mg_map_get_span_str_{vm}(mg_map_str_{vm} *m, mg_str s, int64_t start, int64_t end) {{");
         let _ = writeln!(c, "    int64_t n = 0;");
         let _ = writeln!(c, "    const char *p = mg_str_slice_ptr(s, start, end, &n);");
-        let _ = writeln!(c, "    if (__builtin_expect(p == NULL, 0)) {{ mg_str mg_k = mg_str_slice(s, start, end); mg_opt_{vm} mg_r = mg_map_get_str_{vm}(m, mg_k); mg_release_str(mg_k); return mg_r; }}");
-        let _ = writeln!(c, "    if (!m || m->len == 0u) return (mg_opt_{vm}){{ false, {vz} }};");
+        let _ = writeln!(c, "    if (__builtin_expect(p == NULL, 0)) {{ mg_str mg_k = mg_str_slice(s, start, end); {opt_decl} mg_r = mg_map_get_str_{vm}(m, mg_k); mg_release_str(mg_k); return mg_r; }}");
+        let _ = writeln!(c, "    if (!m || m->len == 0u) return {opt_none};");
         let _ = writeln!(c, "    uint64_t h = mg_hash_span(p, (size_t)n);");
         let _ = writeln!(c, "    uint32_t mask = m->mask;");
         let _ = writeln!(c, "    uint8_t h2 = (uint8_t)(h & 0x7Fu);");
@@ -5966,9 +6279,9 @@ fn emit_map_helper(c: &mut String, k: &CType, v: &CType, ctx: &CEmitCtx) {
         let _ = writeln!(c, "        while (mm != 0u) {{");
         let _ = writeln!(c, "            uint32_t idx = (g + (uint32_t)__builtin_ctz(mm)) & mask;");
         let _ = writeln!(c, "            mm &= mm - 1u;");
-        let _ = writeln!(c, "            if (mg_str_eq_span(m->keys[idx], p, n)) return (mg_opt_{vm}){{ true, {v_ret_get} }};");
+        let _ = writeln!(c, "            if (mg_str_eq_span(m->keys[idx], p, n)) return {opt_some};");
         let _ = writeln!(c, "        }}");
-        let _ = writeln!(c, "        if (mg_ctrl_mask(m->ctrl + g) != 0u) return (mg_opt_{vm}){{ false, {vz} }};");
+        let _ = writeln!(c, "        if (mg_ctrl_mask(m->ctrl + g) != 0u) return {opt_none};");
         let _ = writeln!(c, "        step += MG_GROUP; g = (g + step) & mask;");
         let _ = writeln!(c, "    }}");
         let _ = writeln!(c, "}}");
@@ -6429,11 +6742,24 @@ fn emit_pool_helper(c: &mut String, elem: &CType, ctx: &CEmitCtx) {
     let _ = writeln!(c, "    mg_id id = (((uint64_t)p->gens[idx]) << 32) | (uint64_t)idx;");
     let _ = writeln!(c, "    return (mg_opt_id){{ true, id }};");
     let _ = writeln!(c, "}}");
-    let _ = writeln!(c, "static inline mg_opt_{m} mg_pool_get_{m}(mg_pool_{m} *p, mg_id id) {{");
+    let opt_ty = CType::Option(Box::new(elem.clone()));
+    let opt_decl = opt_ty.c_decl();
+    let opt_none = opt_ty.zero_expr();
+    let opt_some_get = if is_nullable_option(&opt_ty) {
+        slot_ret.clone()
+    } else {
+        format!("(mg_opt_{m}){{ true, {slot_ret} }}")
+    };
+    let opt_some_remove = if is_nullable_option(&opt_ty) {
+        "val".to_string()
+    } else {
+        format!("(mg_opt_{m}){{ true, val }}")
+    };
+    let _ = writeln!(c, "static inline {opt_decl} mg_pool_get_{m}(mg_pool_{m} *p, mg_id id) {{");
     let _ = writeln!(c, "    uint32_t idx = (uint32_t)(id & UINT64_C(0xFFFFFFFF));");
     let _ = writeln!(c, "    uint32_t gen = (uint32_t)(id >> 32);");
-    let _ = writeln!(c, "    if (idx < p->cap && p->occupied[idx] && p->gens[idx] == gen) return (mg_opt_{m}){{ true, {slot_ret} }};");
-    let _ = writeln!(c, "    return (mg_opt_{m}){{ false, {z} }};");
+    let _ = writeln!(c, "    if (idx < p->cap && p->occupied[idx] && p->gens[idx] == gen) return {opt_some_get};");
+    let _ = writeln!(c, "    return {opt_none};");
     let _ = writeln!(c, "}}");
     let _ = writeln!(c, "static inline bool mg_pool_set_{m}(mg_pool_{m} *p, mg_id id, {decl} val) {{");
     let _ = writeln!(c, "    uint32_t idx = (uint32_t)(id & UINT64_C(0xFFFFFFFF));");
@@ -6445,7 +6771,7 @@ fn emit_pool_helper(c: &mut String, elem: &CType, ctx: &CEmitCtx) {
     }
     let _ = writeln!(c, "    return false;");
     let _ = writeln!(c, "}}");
-    let _ = writeln!(c, "static inline mg_opt_{m} mg_pool_remove_{m}(mg_pool_{m} *p, mg_id id) {{");
+    let _ = writeln!(c, "static inline {opt_decl} mg_pool_remove_{m}(mg_pool_{m} *p, mg_id id) {{");
     let _ = writeln!(c, "    uint32_t idx = (uint32_t)(id & UINT64_C(0xFFFFFFFF));");
     let _ = writeln!(c, "    uint32_t gen = (uint32_t)(id >> 32);");
     let _ = writeln!(c, "    if (idx < p->cap && p->occupied[idx] && p->gens[idx] == gen) {{");
@@ -6456,9 +6782,9 @@ fn emit_pool_helper(c: &mut String, elem: &CType, ctx: &CEmitCtx) {
     let _ = writeln!(c, "        p->gens[idx] = ng == 0u ? 1u : ng;");
     let _ = writeln!(c, "        p->free_list[p->free_top++] = idx;");
     let _ = writeln!(c, "        p->len--;");
-    let _ = writeln!(c, "        return (mg_opt_{m}){{ true, val }};");
+    let _ = writeln!(c, "        return {opt_some_remove};");
     let _ = writeln!(c, "    }}");
-    let _ = writeln!(c, "    return (mg_opt_{m}){{ false, {z} }};");
+    let _ = writeln!(c, "    return {opt_none};");
     let _ = writeln!(c, "}}");
 }
 
@@ -6484,6 +6810,10 @@ fn ensure_type_emitted(
                 let err_eq = emit_val_eq_expr(err, "a.err", "b.err");
                 let _ = writeln!(c, "static inline bool mg_eq_{}({decl} a, {decl} b) {{ return a.is_ok == b.is_ok && (a.is_ok ? {ok_eq} : {err_eq}); }}", ty.mangle());
             }
+        }
+        CType::Option(inner) if matches!(**inner, CType::ArenaRef(_)) => {
+            ensure_type_emitted(inner, emitted, structs, enums, c);
+            emitted.insert(key);
         }
         CType::Option(inner) => {
             ensure_type_emitted(inner, emitted, structs, enums, c);
@@ -6599,7 +6929,7 @@ fn ensure_type_emitted(
 fn expr_uses_sqrt(e: &MirExpr) -> bool {
     match &e.kind {
         MirExprKind::Intrinsic { name, args } => {
-            matches!(name.as_str(), "sqrt" | "sin" | "cos") || args.iter().any(expr_uses_sqrt)
+            matches!(name.as_str(), "sqrt" | "sin" | "cos" | "fma" | "simd_fma") || args.iter().any(expr_uses_sqrt)
         }
         MirExprKind::UnaryOp { expr, .. }
         | MirExprKind::Cast { expr, .. }
@@ -7208,6 +7538,7 @@ fn emit_rt_hdr_and_src(
     let mut hdr = String::with_capacity(16384);
     hdr.push_str("#define _GNU_SOURCE\n");
     hdr.push_str("#define MG_MULTI_TU 1\n");
+    hdr.push_str("#pragma STDC FP_CONTRACT OFF\n");
     hdr.push_str("#ifndef MG_API\n#define MG_API\n#endif\n");
     hdr.push_str("#include <errno.h>\n");
     hdr.push_str("#include <fcntl.h>\n");
@@ -7513,7 +7844,9 @@ fn emit_types_and_helpers(
         c.push_str(include_str!("release_c/small_slab.c"));
     }
     c.push_str(include_str!("release_c/views.c"));
-    c.push_str(include_str!("release_c/simd.c"));
+    if ctx.uses_simd.get() {
+        c.push_str(include_str!("release_c/simd.c"));
+    }
     for sd in native_structs {
         let name = &sd.name;
         let _ = writeln!(c, "typedef struct mg_s_{name} mg_s_{name};");
@@ -7656,21 +7989,23 @@ fn emit_one_function(
     let mut borrowed_params = HashSet::new();
     let _ = writeln!(out, "{sig} {{");
     for p in &f.params {
-        if p.is_mut {
-            continue;
-        }
-        if let Some(elem) = exclusive_element(p) {
+        if let Some(elem) = ctx.exclusive_param(f, p.local) {
             let id = p.local;
             let decl = elem.c_decl();
             let m = elem.mangle();
             let data = format!("({decl} *)mg_data_{id}");
-            if ctx.growing.contains(&elem) {
+            if exclusive_view(p) {
+                let _ = writeln!(out, "    mg_view mg_l_{id} = {{ mg_data_{id}, mg_len_{id} }};");
+            } else if ctx.growing.contains(&elem) {
                 let _ = writeln!(out, "    mg_list_{m} mg_borrow_{id} = {{ .data = {data}, .len = mg_len_{id} }};");
                 let _ = writeln!(out, "    mg_slice_{m} mg_l_{id} = {{ &mg_borrow_{id} }};");
             } else {
                 let _ = writeln!(out, "    mg_slice_{m} mg_l_{id} = {{ .data = {data}, .len = mg_len_{id} }};");
             }
             borrowed_params.insert(id);
+            continue;
+        }
+        if p.is_mut {
             continue;
         }
         let cty = CType::from_mir(&p.ty);
@@ -7733,8 +8068,8 @@ fn emit_spawn_entry_fn(out: &mut String, sname: &str, sf: &MirFunc, ctx: &CEmitC
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            if let Some(elem) = exclusive_element(p) {
-                ctx.exclusive_args(&elem, &format!("a->a{i}"))
+            if let Some(elem) = ctx.exclusive_param(sf, p.local) {
+                ctx.exclusive_args(&elem, exclusive_view(p), &format!("a->a{i}"))
             } else if p.is_mut {
                 format!("&a->a{i}")
             } else {
@@ -8029,15 +8364,19 @@ fn emit_c_source(
         uses_crypto: Cell::new(false),
         uses_sysops: Cell::new(false),
         uses_telemetry: Cell::new(false),
+        uses_simd: Cell::new(false),
         growing,
         heap_slices,
         managed_structs,
         managed_enums,
         borrowed_structs,
+        exclusive_params: collect_exclusive_params(mir, &eligible, &func_map),
         moves: RefCell::default(),
         single_threaded_release,
         small_slices,
         loop_access: RefCell::default(),
+        raw_float_simd: Cell::new(false),
+        defer_simd_locals: RefCell::default(),
         pmap_sites,
         func_file,
         structs: &structs,
@@ -8075,8 +8414,9 @@ fn emit_c_source(
                 .iter()
                 .map(|p| {
                     let cty = CType::from_mir(&p.ty);
-                    if let Some(elem) = exclusive_element(p) {
-                        format!("const {} * restrict mg_data_{}, int64_t mg_len_{}", elem.c_decl(), p.local, p.local)
+                    if let Some(elem) = ctx.exclusive_param(f, p.local) {
+                        let cq = if p.access == crate::ast::ParamAccess::NoaliasMut { "" } else { "const " };
+                        format!("{cq}{} * restrict mg_data_{}, int64_t mg_len_{}", elem.c_decl(), p.local, p.local)
                     } else if p.is_mut {
                         format!("{} *mg_l_{}", cty.c_decl(), p.local)
                     } else if ctx.borrows_struct(f, p.local) {
@@ -8321,6 +8661,7 @@ fn emit_c_source(
 
     let mut c = String::with_capacity(8192);
     c.push_str("#define _GNU_SOURCE\n");
+    c.push_str("#pragma STDC FP_CONTRACT OFF\n");
     c.push_str("#define MG_API static\n");
     c.push_str("#include <errno.h>\n");
     c.push_str("#include <fcntl.h>\n");

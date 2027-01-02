@@ -451,8 +451,10 @@ impl Parser {
             "StrView" => Ok(Type::StrView),
             "StrBuf" => Ok(Type::StrBuf),
             "u8x16" => Ok(Type::Simd(SimdKind::U8x16)),
+            "u8x32" => Ok(Type::Simd(SimdKind::U8x32)),
             "i64x4" => Ok(Type::Simd(SimdKind::I64x4)),
             "f32x4" => Ok(Type::Simd(SimdKind::F32x4)),
+            "f32x8" => Ok(Type::Simd(SimdKind::F32x8)),
             "f64x2" => Ok(Type::Simd(SimdKind::F64x2)),
             "ArenaRef" => {
                 self.expect(TokKind::Lt)?;
@@ -900,6 +902,11 @@ impl Parser {
                 self.bump();
                 ParamAccess::NoaliasReadonly
             }
+            (TokKind::Ident(a), Some(TokKind::Mut), _) if a == "noalias" => {
+                self.bump();
+                self.bump();
+                ParamAccess::NoaliasMut
+            }
             (TokKind::Ident(a), Some(TokKind::Ident(_)), _) if a == "readonly" => {
                 self.bump();
                 ParamAccess::Readonly
@@ -933,6 +940,9 @@ impl Parser {
                     }
                 }
                 let access = self.parse_param_access();
+                if access == ParamAccess::NoaliasMut {
+                    is_mut = true;
+                }
                 let pname = self.ident()?;
                 let ty = if pname == "self" && *self.peek() != TokKind::Colon {
                     self_ty.clone()
@@ -1326,6 +1336,9 @@ impl Parser {
                     }
                 }
                 let access = self.parse_param_access();
+                if access == ParamAccess::NoaliasMut {
+                    is_mut = true;
+                }
                 let pname = self.ident()?;
                 let ty = if pname == "self" && *self.peek() != TokKind::Colon {
                     let Some(target) = impl_target else {
@@ -1797,8 +1810,17 @@ impl Parser {
                     let body = self.parse_body()?;
                     Ok(Stmt { kind: StmtKind::ForRange(var, iter, end, inclusive, invariants, body), line })
                 } else {
-                    let body = self.parse_block()?;
-                    Ok(Stmt { kind: StmtKind::For(var, iter, body), line })
+                    self.open_block()?;
+                    let mut invariants = Vec::new();
+                    while *self.peek() == TokKind::Invariant {
+                        self.bump();
+                        let inv = self.parse_expr()?;
+                        self.end_stmt()?;
+                        invariants.push(inv);
+                        self.skip_newlines();
+                    }
+                    let body = self.parse_body()?;
+                    Ok(Stmt { kind: StmtKind::For(var, iter, invariants, body), line })
                 }
             }
             TokKind::Match => {
@@ -2930,8 +2952,11 @@ fn resolve_stmt_enums(stmts: &mut [Stmt], enums: &HashSet<String>) {
                 resolve_expr_enums(expr, enums);
                 resolve_stmt_enums(body, enums);
             }
-            StmtKind::For(_, iter, b) => {
+            StmtKind::For(_, iter, invs, b) => {
                 resolve_expr_enums(iter, enums);
+                for inv in invs {
+                    resolve_expr_enums(inv, enums);
+                }
                 resolve_stmt_enums(b, enums);
             }
             StmtKind::ForRange(_, start, end, _, invs, b) => {

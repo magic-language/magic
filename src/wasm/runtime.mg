@@ -669,6 +669,342 @@ fn math_cos(x: f64) -> f64 {
     return math_trig(x, true)
 }
 
+fn math_fma64(a: f64, b: f64, c: f64) -> f64 {
+    let qnan = 9221120237041090560
+    let inf_bits = 9218868437227405312
+    let mask52 = 4503599627370495
+    let bit52 = 4503599627370496
+    let bit53 = 9007199254740992
+    let half52 = 2251799813685248
+    let mask26 = 67108863
+    let sign_mask = bits64(-0.0)
+    if a != a or b != b or c != c {
+        return from_bits64(qnan)
+    }
+    let ab = bits64(a)
+    let bb = bits64(b)
+    let cb = bits64(c)
+    let sa = if ab < 0 { 1 } else { 0 }
+    let ea = (ab >> 52) & 2047
+    let fa = ab & mask52
+    let sb = if bb < 0 { 1 } else { 0 }
+    let eb = (bb >> 52) & 2047
+    let fb = bb & mask52
+    let sc = if cb < 0 { 1 } else { 0 }
+    let ec = (cb >> 52) & 2047
+    let fc = cb & mask52
+    let psign = sa ^ sb
+    if ea == 2047 or eb == 2047 {
+        if (ea == 0 and fa == 0) or (eb == 0 and fb == 0) {
+            return from_bits64(qnan)
+        }
+        if ec == 2047 and sc != psign {
+            return from_bits64(qnan)
+        }
+        return from_bits64((if psign == 1 { sign_mask } else { 0 }) | inf_bits)
+    }
+    if ec == 2047 {
+        return c
+    }
+    if (ea == 0 and fa == 0) or (eb == 0 and fb == 0) {
+        let pz = if psign == 1 { -0.0 } else { 0.0 }
+        return pz + c
+    }
+    if ec == 0 and fc == 0 {
+        return a * b
+    }
+    let mut ma = if ea == 0 { fa } else { fa | bit52 }
+    let mut e_a = if ea == 0 { -1074 } else { ea - 1075 }
+    while ma < bit52 {
+        ma = ma << 1
+        e_a = e_a - 1
+    }
+    let mut mb = if eb == 0 { fb } else { fb | bit52 }
+    let mut e_b = if eb == 0 { -1074 } else { eb - 1075 }
+    while mb < bit52 {
+        mb = mb << 1
+        e_b = e_b - 1
+    }
+    let mut mc = if ec == 0 { fc } else { fc | bit52 }
+    let mut e_c = if ec == 0 { -1074 } else { ec - 1075 }
+    while mc < bit52 {
+        mc = mc << 1
+        e_c = e_c - 1
+    }
+    let ah = ma >> 26
+    let al = ma & mask26
+    let bh = mb >> 26
+    let bl = mb & mask26
+    let t0 = al * bl
+    let t1 = ah * bl + al * bh
+    let t2 = ah * bh
+    let mid = (t0 >> 26) + t1
+    let p_lo = (t0 & mask26) + ((mid & mask26) << 26)
+    let p_hi = t2 + (mid >> 26)
+    let ep = e_a + e_b
+    let top_p = ep + (if p_hi >= bit53 { 105 } else { 104 })
+    let top_c = e_c + 52
+    let top_max = if top_p > top_c { top_p } else { top_c }
+    let ebase = top_max - 155
+    let mut p2 = p_hi >> 52
+    let mut p1 = p_hi & mask52
+    let mut p0 = p_lo
+    let mut pstk = 0
+    let psh = ep - ebase
+    if psh >= 0 {
+        let mut s = psh
+        while s >= 52 {
+            p2 = p1
+            p1 = p0
+            p0 = 0
+            s = s - 52
+        }
+        if s > 0 {
+            let keep = (1 << (52 - s)) - 1
+            let k0 = p0 >> (52 - s)
+            let k1 = p1 >> (52 - s)
+            p0 = (p0 & keep) << s
+            p1 = ((p1 & keep) << s) | k0
+            p2 = (p2 << s) | k1
+        }
+    } else {
+        let mut d = 0 - psh
+        if d >= 160 {
+            if p2 != 0 or p1 != 0 or p0 != 0 {
+                pstk = 1
+            }
+            p2 = 0
+            p1 = 0
+            p0 = 0
+        } else {
+            while d >= 52 {
+                if p0 != 0 {
+                    pstk = 1
+                }
+                p0 = p1
+                p1 = p2
+                p2 = 0
+                d = d - 52
+            }
+            if d > 0 {
+                let low = (1 << d) - 1
+                if (p0 & low) != 0 {
+                    pstk = 1
+                }
+                p0 = (p0 >> d) | ((p1 & low) << (52 - d))
+                p1 = (p1 >> d) | ((p2 & low) << (52 - d))
+                p2 = p2 >> d
+            }
+        }
+    }
+    let mut c2 = 0
+    let mut c1 = mc >> 52
+    let mut c0 = mc & mask52
+    let mut cstk = 0
+    let csh = e_c - ebase
+    if csh >= 0 {
+        let mut s = csh
+        while s >= 52 {
+            c2 = c1
+            c1 = c0
+            c0 = 0
+            s = s - 52
+        }
+        if s > 0 {
+            let keep = (1 << (52 - s)) - 1
+            let k0 = c0 >> (52 - s)
+            let k1 = c1 >> (52 - s)
+            c0 = (c0 & keep) << s
+            c1 = ((c1 & keep) << s) | k0
+            c2 = (c2 << s) | k1
+        }
+    } else {
+        let mut d = 0 - csh
+        if d >= 160 {
+            if c2 != 0 or c1 != 0 or c0 != 0 {
+                cstk = 1
+            }
+            c2 = 0
+            c1 = 0
+            c0 = 0
+        } else {
+            while d >= 52 {
+                if c0 != 0 {
+                    cstk = 1
+                }
+                c0 = c1
+                c1 = c2
+                c2 = 0
+                d = d - 52
+            }
+            if d > 0 {
+                let low = (1 << d) - 1
+                if (c0 & low) != 0 {
+                    cstk = 1
+                }
+                c0 = (c0 >> d) | ((c1 & low) << (52 - d))
+                c1 = (c1 >> d) | ((c2 & low) << (52 - d))
+                c2 = c2 >> d
+            }
+        }
+    }
+    let mut r2 = 0
+    let mut r1 = 0
+    let mut r0 = 0
+    let mut rstk = 0
+    let mut rsign = psign
+    if psign == sc {
+        let s0 = p0 + c0
+        r0 = s0 & mask52
+        let s1 = p1 + c1 + (s0 >> 52)
+        r1 = s1 & mask52
+        r2 = p2 + c2 + (s1 >> 52)
+        rstk = pstk | cstk
+    } else {
+        let mut cmp = 0
+        if p2 != c2 {
+            cmp = if p2 > c2 { 1 } else { -1 }
+        } else if p1 != c1 {
+            cmp = if p1 > c1 { 1 } else { -1 }
+        } else if p0 != c0 {
+            cmp = if p0 > c0 { 1 } else { -1 }
+        } else if pstk != cstk {
+            cmp = if pstk > cstk { 1 } else { -1 }
+        }
+        if cmp == 0 {
+            return 0.0
+        }
+        let mut a2 = p2
+        let mut a1 = p1
+        let mut a0 = p0
+        let mut astk = pstk
+        let mut b2 = c2
+        let mut b1 = c1
+        let mut b0 = c0
+        let mut bstk = cstk
+        if cmp < 0 {
+            rsign = sc
+            a2 = c2
+            a1 = c1
+            a0 = c0
+            astk = cstk
+            b2 = p2
+            b1 = p1
+            b0 = p0
+            bstk = pstk
+        }
+        let borrow0 = bstk
+        rstk = astk | bstk
+        let mut d0 = a0 - b0 - borrow0
+        let mut borrow1 = 0
+        if d0 < 0 {
+            d0 = d0 + bit52
+            borrow1 = 1
+        }
+        let mut d1 = a1 - b1 - borrow1
+        let mut borrow2 = 0
+        if d1 < 0 {
+            d1 = d1 + bit52
+            borrow2 = 1
+        }
+        r0 = d0
+        r1 = d1
+        r2 = a2 - b2 - borrow2
+    }
+    let mut exp_out = ebase + 104
+    while r2 >= bit53 {
+        if (r0 & 1) != 0 {
+            rstk = 1
+        }
+        r0 = (r0 >> 1) | ((r1 & 1) << 51)
+        r1 = (r1 >> 1) | ((r2 & 1) << 51)
+        r2 = r2 >> 1
+        exp_out = exp_out + 1
+    }
+    while r2 < bit52 {
+        if r2 == 0 {
+            r2 = r1
+            r1 = r0
+            r0 = 0
+            exp_out = exp_out - 52
+        } else {
+            r2 = (r2 << 1) | (r1 >> 51)
+            r1 = ((r1 << 1) & mask52) | (r0 >> 51)
+            r0 = (r0 << 1) & mask52
+            exp_out = exp_out - 1
+        }
+    }
+    if exp_out < -1074 {
+        let mut sub = -1074 - exp_out
+        if sub >= 55 {
+            return if rsign == 1 { -0.0 } else { 0.0 }
+        }
+        if sub >= 52 {
+            if r0 != 0 {
+                rstk = 1
+            }
+            r0 = r1
+            r1 = r2 & mask52
+            r2 = r2 >> 52
+            sub = sub - 52
+        }
+        if sub > 0 {
+            let low = (1 << sub) - 1
+            if (r0 & low) != 0 {
+                rstk = 1
+            }
+            r0 = (r0 >> sub) | ((r1 & low) << (52 - sub))
+            r1 = (r1 >> sub) | ((r2 & low) << (52 - sub))
+            r2 = r2 >> sub
+        }
+        exp_out = -1074
+    }
+    let guard = (r1 >> 51) & 1
+    let rem = if (r1 & (half52 - 1)) != 0 or r0 != 0 or rstk != 0 { 1 } else { 0 }
+    if guard == 1 and (rem == 1 or (r2 & 1) == 1) {
+        r2 = r2 + 1
+        if r2 == bit53 {
+            r2 = bit52
+            exp_out = exp_out + 1
+        }
+    }
+    let sbits = if rsign == 1 { sign_mask } else { 0 }
+    if exp_out > 971 {
+        return from_bits64(sbits | inf_bits)
+    }
+    if exp_out == -1074 and r2 < bit52 {
+        return from_bits64(sbits | r2)
+    }
+    let biased = exp_out + 1075
+    return from_bits64(sbits | (biased << 52) | (r2 & mask52))
+}
+
+fn math_fma32(a: f64, b: f64, c: f64) -> f64 {
+    let qnan = 9221120237041090560
+    if a != a or b != b or c != c {
+        return from_bits64(qnan)
+    }
+    let p = a * b
+    let s = p + c
+    if s != s {
+        return from_bits64(qnan)
+    }
+    let sb = bits64(s)
+    if ((sb >> 52) & 2047) == 2047 or s == 0.0 {
+        return s
+    }
+    let bv = s - p
+    let e = (p - (s - bv)) + (c - bv)
+    if e != 0.0 and (sb & 1) == 0 {
+        let eb = bits64(e)
+        if (sb ^ eb) >= 0 {
+            return from_bits64(sb + 1)
+        }
+        return from_bits64(sb - 1)
+    }
+    return s
+}
+
 fn rt_valid_utf8(p: i64, n: i64) -> bool {
     let mut i = 0
     while i < n {

@@ -712,6 +712,7 @@ pub(super) struct SliceReservation {
 pub(super) struct Moves {
     pub reads: HashMap<*const MirExpr, bool>,
     pub no_cleanup: HashSet<usize>,
+    pub bounded_lists: HashSet<usize>,
     pub reserve_before: HashMap<*const MirStmt, Vec<SliceReservation>>,
     pub reserved_lists: HashMap<*const MirExpr, usize>,
 }
@@ -739,6 +740,11 @@ pub(super) fn collect_moves(stmts: &[MirStmt], f: &MirFunc, ctx: &CEmitCtx, out:
                 if ctx.needs_rc(&CType::from_mir(&f.locals[*dst].ty)) {
                     owned.insert(*dst, i + 1);
                 }
+                if matches!(&expr.kind, MirExprKind::Intrinsic { name, .. } if name == "arena_list")
+                    && !stmts[i + 1..].iter().any(|s| stmt_mutates_local(s, *dst))
+                {
+                    out.bounded_lists.insert(*dst);
+                }
             }
             MirStmt::Return { val: Some(expr), .. } => {
                 find_moves(expr, &|local| {
@@ -761,6 +767,204 @@ pub(super) fn collect_moves(stmts: &[MirStmt], f: &MirFunc, ctx: &CEmitCtx, out:
     }
     if ctx.small_slices {
         reserve_owned_lists(stmts, ctx, out);
+    }
+    collect_borrow_aliases(stmts, f, ctx, out);
+}
+
+fn place_root_local(place: &MirPlace) -> usize {
+    match place {
+        MirPlace::Local(id) => *id,
+        MirPlace::Field(base, ..) | MirPlace::Index(base, ..) => place_root_local(base),
+    }
+}
+
+fn expr_mutates_local(e: &MirExpr, target: usize) -> bool {
+    match &e.kind {
+        MirExprKind::Call { args, .. } => args.iter().any(|a| {
+            a.mut_place.as_ref().is_some_and(|p| place_root_local(p) == target)
+                || expr_mutates_local(&a.expr, target)
+        }),
+        MirExprKind::UnaryOp { expr, .. }
+        | MirExprKind::Cast { expr, .. }
+        | MirExprKind::FieldGet { base: expr, .. }
+        | MirExprKind::SliceLen { slice: expr }
+        | MirExprKind::PoolNew { cap: expr, .. }
+        | MirExprKind::PoolLen { pool: expr }
+        | MirExprKind::PoolCap { pool: expr }
+        | MirExprKind::IdIndex { id: expr }
+        | MirExprKind::IdGen { id: expr }
+        | MirExprKind::Try { expr, .. }
+        | MirExprKind::DeepClone(expr) => expr_mutates_local(expr, target),
+        MirExprKind::ConstructWrapper { payload: Some(expr), .. } => expr_mutates_local(expr, target),
+        MirExprKind::BinOp { lhs, rhs, .. }
+        | MirExprKind::SliceGet { slice: lhs, idx: rhs, .. }
+        | MirExprKind::SliceAlloc { len: lhs, init: rhs, .. }
+        | MirExprKind::PoolInsert { pool: lhs, val: rhs }
+        | MirExprKind::PoolGet { pool: lhs, id: rhs }
+        | MirExprKind::PoolRemove { pool: lhs, id: rhs } => {
+            expr_mutates_local(lhs, target) || expr_mutates_local(rhs, target)
+        }
+        MirExprKind::PoolSet { pool, id, val } => {
+            expr_mutates_local(pool, target) || expr_mutates_local(id, target) || expr_mutates_local(val, target)
+        }
+        MirExprKind::If { cond, then_expr, else_expr } => {
+            expr_mutates_local(cond, target) || expr_mutates_local(then_expr, target) || expr_mutates_local(else_expr, target)
+        }
+        MirExprKind::Construct { fields, .. }
+        | MirExprKind::ConstructEnum { fields, .. }
+        | MirExprKind::ListLit(fields)
+        | MirExprKind::Interp(fields)
+        | MirExprKind::Intrinsic { args: fields, .. } => fields.iter().any(|x| expr_mutates_local(x, target)),
+        MirExprKind::MapLit(entries) => entries.iter().any(|(k, v)| expr_mutates_local(k, target) || expr_mutates_local(v, target)),
+        _ => false,
+    }
+}
+
+fn place_mutates_local(place: &MirPlace, target: usize) -> bool {
+    match place {
+        MirPlace::Local(id) => *id == target,
+        MirPlace::Field(base, ..) => place_mutates_local(base, target),
+        MirPlace::Index(base, idx, ..) => place_mutates_local(base, target) || expr_mutates_local(idx, target),
+    }
+}
+
+fn stmt_mutates_local(stmt: &MirStmt, target: usize) -> bool {
+    let block = |body: &[MirStmt]| body.iter().any(|s| stmt_mutates_local(s, target));
+    match stmt {
+        MirStmt::Assign { dst, expr, .. } => *dst == target || expr_mutates_local(expr, target),
+        MirStmt::PlaceSet { place, val } => place_mutates_local(place, target) || expr_mutates_local(val, target),
+        MirStmt::SliceSet { slice, idx, val, .. } => {
+            expr_mutates_local(slice, target) || expr_mutates_local(idx, target) || expr_mutates_local(val, target)
+        }
+        MirStmt::Expr(expr) | MirStmt::Assert { cond: expr, .. } | MirStmt::Return { val: Some(expr), .. } => {
+            expr_mutates_local(expr, target)
+        }
+        MirStmt::If { cond, then_body, else_body } => {
+            expr_mutates_local(cond, target) || block(then_body) || block(else_body)
+        }
+        MirStmt::While { cond, step, body } => {
+            expr_mutates_local(cond, target) || block(step) || block(body)
+        }
+        MirStmt::Match { scrutinee, arms } => {
+            expr_mutates_local(scrutinee, target) || arms.iter().any(|arm| block(&arm.body))
+        }
+        MirStmt::ArenaScope { body } | MirStmt::TaskScope { body } => block(body),
+        MirStmt::LockScope { mutex, body, .. } => expr_mutates_local(mutex, target) || block(body),
+        MirStmt::Spawn { .. } => true,
+        MirStmt::Break { .. } | MirStmt::Continue { .. } | MirStmt::Return { val: None, .. } => false,
+    }
+}
+
+fn expr_moves_local(e: &MirExpr, target: usize, reads: &HashMap<*const MirExpr, bool>) -> bool {
+    match &e.kind {
+        MirExprKind::Local(id) => *id == target && reads.contains_key(&(e as *const MirExpr)),
+        MirExprKind::UnaryOp { expr, .. }
+        | MirExprKind::Cast { expr, .. }
+        | MirExprKind::FieldGet { base: expr, .. }
+        | MirExprKind::SliceLen { slice: expr }
+        | MirExprKind::PoolNew { cap: expr, .. }
+        | MirExprKind::PoolLen { pool: expr }
+        | MirExprKind::PoolCap { pool: expr }
+        | MirExprKind::IdIndex { id: expr }
+        | MirExprKind::IdGen { id: expr }
+        | MirExprKind::Try { expr, .. }
+        | MirExprKind::DeepClone(expr) => expr_moves_local(expr, target, reads),
+        MirExprKind::ConstructWrapper { payload: Some(expr), .. } => expr_moves_local(expr, target, reads),
+        MirExprKind::BinOp { lhs, rhs, .. }
+        | MirExprKind::SliceGet { slice: lhs, idx: rhs, .. }
+        | MirExprKind::SliceAlloc { len: lhs, init: rhs, .. }
+        | MirExprKind::PoolInsert { pool: lhs, val: rhs }
+        | MirExprKind::PoolGet { pool: lhs, id: rhs }
+        | MirExprKind::PoolRemove { pool: lhs, id: rhs } => {
+            expr_moves_local(lhs, target, reads) || expr_moves_local(rhs, target, reads)
+        }
+        MirExprKind::PoolSet { pool, id, val } => {
+            expr_moves_local(pool, target, reads) || expr_moves_local(id, target, reads) || expr_moves_local(val, target, reads)
+        }
+        MirExprKind::If { cond, then_expr, else_expr } => {
+            expr_moves_local(cond, target, reads) || expr_moves_local(then_expr, target, reads) || expr_moves_local(else_expr, target, reads)
+        }
+        MirExprKind::Construct { fields, .. }
+        | MirExprKind::ConstructEnum { fields, .. }
+        | MirExprKind::ListLit(fields)
+        | MirExprKind::Interp(fields)
+        | MirExprKind::Intrinsic { args: fields, .. } => fields.iter().any(|x| expr_moves_local(x, target, reads)),
+        MirExprKind::Call { args, .. } => args.iter().any(|a| expr_moves_local(&a.expr, target, reads)),
+        MirExprKind::MapLit(entries) => entries.iter().any(|(k, v)| expr_moves_local(k, target, reads) || expr_moves_local(v, target, reads)),
+        _ => false,
+    }
+}
+
+fn place_moves_local(place: &MirPlace, target: usize, reads: &HashMap<*const MirExpr, bool>) -> bool {
+    match place {
+        MirPlace::Local(_) => false,
+        MirPlace::Field(base, ..) => place_moves_local(base, target, reads),
+        MirPlace::Index(base, idx, ..) => {
+            place_moves_local(base, target, reads) || expr_moves_local(idx, target, reads)
+        }
+    }
+}
+
+fn stmt_moves_local(stmt: &MirStmt, target: usize, reads: &HashMap<*const MirExpr, bool>) -> bool {
+    let block = |body: &[MirStmt]| body.iter().any(|s| stmt_moves_local(s, target, reads));
+    match stmt {
+        MirStmt::Assign { expr, .. }
+        | MirStmt::Expr(expr)
+        | MirStmt::Assert { cond: expr, .. }
+        | MirStmt::Return { val: Some(expr), .. } => expr_moves_local(expr, target, reads),
+        MirStmt::PlaceSet { place, val } => {
+            place_moves_local(place, target, reads) || expr_moves_local(val, target, reads)
+        }
+        MirStmt::SliceSet { slice, idx, val, .. } => {
+            expr_moves_local(slice, target, reads) || expr_moves_local(idx, target, reads) || expr_moves_local(val, target, reads)
+        }
+        MirStmt::If { cond, then_body, else_body } => {
+            expr_moves_local(cond, target, reads) || block(then_body) || block(else_body)
+        }
+        MirStmt::While { cond, step, body } => {
+            expr_moves_local(cond, target, reads) || block(step) || block(body)
+        }
+        MirStmt::Match { scrutinee, arms } => {
+            expr_moves_local(scrutinee, target, reads) || arms.iter().any(|arm| block(&arm.body))
+        }
+        MirStmt::ArenaScope { body } | MirStmt::TaskScope { body } => block(body),
+        MirStmt::LockScope { mutex, body, .. } => expr_moves_local(mutex, target, reads) || block(body),
+        MirStmt::Spawn { args, .. } => args.iter().any(|a| expr_moves_local(a, target, reads)),
+        MirStmt::Break { .. } | MirStmt::Continue { .. } | MirStmt::Return { val: None, .. } => false,
+    }
+}
+
+fn collect_borrow_aliases(stmts: &[MirStmt], f: &MirFunc, ctx: &CEmitCtx, out: &mut Moves) {
+    for (i, stmt) in stmts.iter().enumerate() {
+        let MirStmt::Assign { dst, is_decl: true, expr } = stmt else { continue };
+        let MirExprKind::Local(src) = expr.kind else { continue };
+        if src == *dst
+            || f.locals[src].ty == Type::Str
+            || !ctx.needs_rc(&CType::from_mir(&f.locals[*dst].ty))
+            || ctx.is_mut_ptr_local(f, src)
+            || out.reads.contains_key(&(expr as *const MirExpr))
+            || out.no_cleanup.contains(dst)
+            || out.no_cleanup.contains(&src)
+        {
+            continue;
+        }
+        let Some(rel_last) = stmts[i + 1..].iter().rposition(|s| stmt_uses_local(s, *dst)) else {
+            continue;
+        };
+        let live = &stmts[i + 1..=i + 1 + rel_last];
+        if live.iter().any(|s| {
+            stmt_mutates_local(s, src)
+                || stmt_mutates_local(s, *dst)
+                || stmt_moves_local(s, src, &out.reads)
+                || stmt_moves_local(s, *dst, &out.reads)
+        }) {
+            continue;
+        }
+        out.reads.insert(expr, false);
+        out.no_cleanup.insert(*dst);
+        if out.bounded_lists.contains(&src) {
+            out.bounded_lists.insert(*dst);
+        }
     }
 }
 
@@ -877,7 +1081,7 @@ pub(super) fn emit_pure_place_lval(e: &MirExpr, f: &MirFunc, ctx: &CEmitCtx) -> 
         MirExprKind::Local(id) => ctx.local_value(f, *id),
         MirExprKind::FieldGet { base, field_name, .. } => {
             if let MirExprKind::Local(id) = base.kind {
-                if is_mut_param_local(f, id) || ctx.borrows_struct(f, id) {
+                if ctx.is_mut_ptr_local(f, id) || ctx.borrows_struct(f, id) {
                     return format!("mg_l_{id}->mg_f_{field_name}");
                 }
             }
@@ -2186,14 +2390,25 @@ pub(super) fn emit_rc_helpers(
                 let _ = writeln!(c, "    free(s->data);");
                 let _ = writeln!(c, "    free(s);");
                 let _ = writeln!(c, "}}");
-                let _ = writeln!(
-                    c,
-                    "static inline {decl} mg_retain_{m}({decl} v) {{ if (v.shared && MG_RC_LOAD(v.shared) != 0) MG_RC_INC(v.shared); return v; }}"
-                );
-                let _ = writeln!(
-                    c,
-                    "static inline void mg_release_{m}({decl} v) {{ if (v.shared && MG_RC_LOAD(v.shared) != 0 && __builtin_expect(MG_RC_DEC_IS_ZERO(v.shared), 0)) mg_free_{m}(v.shared); }}"
-                );
+                if ctx.single_threaded_release {
+                    let _ = writeln!(
+                        c,
+                        "static inline {decl} mg_retain_{m}({decl} v) {{ if (v.shared && v.shared->rc) ++v.shared->rc; return v; }}"
+                    );
+                    let _ = writeln!(
+                        c,
+                        "static inline void mg_release_{m}({decl} v) {{ if (v.shared && v.shared->rc) {{ if (__builtin_expect(v.shared->rc == 1, 0)) mg_free_{m}(v.shared); else --v.shared->rc; }} }}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        c,
+                        "static inline {decl} mg_retain_{m}({decl} v) {{ if (v.shared && MG_RC_LOAD(v.shared) != 0) MG_RC_INC(v.shared); return v; }}"
+                    );
+                    let _ = writeln!(
+                        c,
+                        "static inline void mg_release_{m}({decl} v) {{ if (v.shared && MG_RC_LOAD(v.shared) != 0 && __builtin_expect(MG_RC_DEC_IS_ZERO(v.shared), 0)) mg_free_{m}(v.shared); }}"
+                    );
+                }
             }
             CType::Slice(inner) => {
                 let im = inner.mangle();

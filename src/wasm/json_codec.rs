@@ -372,6 +372,7 @@ pub(super) fn build_decode(
     ty: &Type,
     structs: &HashMap<&str, &MirStruct>,
     enums: &HashMap<&str, &MirEnum>,
+    func_indices: &HashMap<String, u32>,
     runtime: &mut Runtime,
     types: &mut TypeRegistry,
     fuel: bool,
@@ -849,6 +850,15 @@ pub(super) fn build_decode(
                     code.push(0x0f);
                 }
                 code.push(0x0b);
+            }
+            if let Some(ref inv_fn) = sd.json_inv_fn {
+                emit_local_get(&mut code, DEC_OUT);
+                emit_call(&mut code, func_indices[inv_fn]);
+                code.extend_from_slice(&[0x45, 0x04, 0x40]);
+                emit_local_get(&mut code, DEC_PATH);
+                runtime.literal(&mut code, &format!("invariant violated for {name}"));
+                runtime.call(&mut code, "rt_json_fmt_err");
+                code.extend_from_slice(&[0x0f, 0x0b]);
             }
             emit_i64_const(&mut code, 0);
         }

@@ -112,6 +112,12 @@ fn emit_body(c: &mut String, ctx: &CEmitCtx, ty: &CType) {
                 literal("Ok("), field(ok, "v.val"), literal("Err("), field(err, "v.err"));
             c.push_str(&literal(")"));
         }
+        CType::Option(inner) if matches!(**inner, CType::ArenaRef(_)) => {
+            let _ = writeln!(c, "    if (!v) {{ {} return; }}", literal("None"));
+            c.push_str(&literal("Some("));
+            c.push_str(&field(inner, "v"));
+            c.push_str(&literal(")"));
+        }
         CType::Option(inner) => {
             let _ = writeln!(c, "    if (!v.is_some) {{ {} return; }}", literal("None"));
             c.push_str(&literal("Some("));
@@ -164,8 +170,11 @@ fn emit_body(c: &mut String, ctx: &CEmitCtx, ty: &CType) {
             let _ = writeln!(c, "        if (i) {}", literal(", "));
             c.push_str(&field(k, &format!("{keys}.data[i]")));
             c.push_str(&literal(": "));
-            let _ = writeln!(c, "        mg_opt_{vm} mg_mv = mg_map_get_{m}(v, {keys}.data[i]);");
-            c.push_str(&field(v, "mg_mv.val"));
+            let opt_ty = CType::Option(v.clone());
+            let opt_decl = opt_ty.c_decl();
+            let _ = writeln!(c, "        {opt_decl} mg_mv = mg_map_get_{m}(v, {keys}.data[i]);");
+            let val_expr = if matches!(**v, CType::ArenaRef(_)) { "mg_mv" } else { "mg_mv.val" };
+            c.push_str(&field(v, val_expr));
             if ctx.needs_rc(v) {
                 let _ = writeln!(c, "        mg_release_opt_{vm}(mg_mv);");
             }

@@ -184,13 +184,12 @@ fn main() needs { io } { print(g()) }
 "#;
     let p2 = Project::new(src_list);
     let out2 = run(p2.magic("check").arg("main.mg"), b"");
-    assert!(!out2.status.success());
     let combined2 = format!(
         "{}{}",
         String::from_utf8_lossy(&out2.stdout),
         String::from_utf8_lossy(&out2.stderr)
     );
-    assert!(combined2.contains("proof_unsupported: arena allocation"), "{combined2}");
+    assert!(out2.status.success(), "{combined2}");
     assert!(!combined2.contains("panicked"), "{combined2}");
 }
 

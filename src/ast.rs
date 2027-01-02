@@ -1,8 +1,10 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SimdKind {
     U8x16,
+    U8x32,
     I64x4,
     F32x4,
+    F32x8,
     F64x2,
 }
 
@@ -11,19 +13,25 @@ impl SimdKind {
     pub fn lanes(self) -> usize {
         match self {
             SimdKind::U8x16 => 16,
+            SimdKind::U8x32 => 32,
             SimdKind::I64x4 => 4,
             SimdKind::F32x4 => 4,
+            SimdKind::F32x8 => 8,
             SimdKind::F64x2 => 2,
         }
     }
 
     pub fn lane(self) -> Type {
         match self {
-            SimdKind::U8x16 => Type::U8,
+            SimdKind::U8x16 | SimdKind::U8x32 => Type::U8,
             SimdKind::I64x4 => Type::I64,
-            SimdKind::F32x4 => Type::F32,
+            SimdKind::F32x4 | SimdKind::F32x8 => Type::F32,
             SimdKind::F64x2 => Type::F64,
         }
+    }
+
+    pub fn is_byte(self) -> bool {
+        matches!(self.lane(), Type::U8)
     }
 
     pub fn byte_size(self) -> usize {
@@ -33,8 +41,10 @@ impl SimdKind {
     pub fn name(self) -> &'static str {
         match self {
             SimdKind::U8x16 => "u8x16",
+            SimdKind::U8x32 => "u8x32",
             SimdKind::I64x4 => "i64x4",
             SimdKind::F32x4 => "f32x4",
+            SimdKind::F32x8 => "f32x8",
             SimdKind::F64x2 => "f64x2",
         }
     }
@@ -42,8 +52,10 @@ impl SimdKind {
     pub fn from_name(name: &str) -> Option<SimdKind> {
         match name {
             "u8x16" => Some(SimdKind::U8x16),
+            "u8x32" => Some(SimdKind::U8x32),
             "i64x4" => Some(SimdKind::I64x4),
             "f32x4" => Some(SimdKind::F32x4),
+            "f32x8" => Some(SimdKind::F32x8),
             "f64x2" => Some(SimdKind::F64x2),
             _ => None,
         }
@@ -52,8 +64,10 @@ impl SimdKind {
     pub fn from_lane(lane: &Type, count: u8) -> Option<SimdKind> {
         match (lane, count) {
             (Type::U8, 16) => Some(SimdKind::U8x16),
+            (Type::U8, 32) => Some(SimdKind::U8x32),
             (Type::I64, 4) => Some(SimdKind::I64x4),
             (Type::F32, 4) => Some(SimdKind::F32x4),
+            (Type::F32, 8) => Some(SimdKind::F32x8),
             (Type::F64, 2) => Some(SimdKind::F64x2),
             _ => None,
         }
@@ -447,6 +461,7 @@ pub enum ParamAccess {
     Legacy,
     Readonly,
     NoaliasReadonly,
+    NoaliasMut,
 }
 
 #[derive(Debug, Clone)]
@@ -691,7 +706,7 @@ pub enum StmtKind {
         expr: Expr,
         body: Vec<Stmt>,
     },
-    For(String, Expr, Vec<Stmt>),
+    For(String, Expr, Vec<Expr>, Vec<Stmt>),
     ForRange(String, Expr, Expr, bool, Vec<Expr>, Vec<Stmt>),
     Break,
     Continue,
@@ -1062,8 +1077,11 @@ pub(crate) fn walk_stmt(visitor: &mut impl AstVisitorMut, s: &mut Stmt) {
             visitor.expr(expr);
             visitor.stmts(body);
         }
-        StmtKind::For(_, iter, b) => {
+        StmtKind::For(_, iter, invs, b) => {
             visitor.expr(iter);
+            for inv in invs {
+                visitor.expr(inv);
+            }
             visitor.stmts(b);
         }
         StmtKind::ForRange(_, start, end, _, invs, b) => {

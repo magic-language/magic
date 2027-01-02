@@ -2195,6 +2195,7 @@ fn is_readonly_intrinsic(name: &str) -> bool {
             | "is_ok"
             | "is_none"
             | "is_err"
+            | "arena_alloc"
             | "len"
             | "str_len"
             | "abs"

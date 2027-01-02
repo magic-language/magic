@@ -17,6 +17,8 @@ pub enum SimdOp {
     Max,
     Eq,
     Lt,
+    Fma,
+    ScalarFma,
     Movemask,
     Any,
     All,
@@ -116,6 +118,24 @@ integer_lane!(i64, Int);
 float_lane!(f32, F32, 0x7fc0_0000);
 float_lane!(f64, F64, 0x7ff8_0000_0000_0000);
 
+fn fused_f32(a: f32, b: f32, c: f32) -> f32 {
+    let value = a.mul_add(b, c);
+    if value.is_nan() { f32::from_bits(0x7fc0_0000) } else { value }
+}
+
+fn fused_f64(a: f64, b: f64, c: f64) -> f64 {
+    let value = a.mul_add(b, c);
+    if value.is_nan() { f64::from_bits(0x7ff8_0000_0000_0000) } else { value }
+}
+
+pub(super) fn scalar_fma(a: Val, b: Val, c: Val) -> Result<Val, RuntimeTrap> {
+    match (a, b, c) {
+        (Val::F32(x), Val::F32(y), Val::F32(z)) => Ok(Val::F32(fused_f32(x, y, z))),
+        (Val::F64(x), Val::F64(y), Val::F64(z)) => Ok(Val::F64(fused_f64(x, y, z))),
+        _ => Err(RuntimeTrap::error("fma expects matching f32 or f64 arguments")),
+    }
+}
+
 fn load<T: Lane, const N: usize>(
     base: Val, window: Option<(i64, i64)>, offset: i64, arena: &Arena,
 ) -> Result<[T; N], RuntimeTrap> {
@@ -181,10 +201,10 @@ fn binary<T: Lane, const N: usize>(
     mut lhs: [T; N], rhs: [T; N], op: SimdOp, vector: impl FnOnce([T; N]) -> Val,
 ) -> Result<Val, RuntimeTrap> {
     if matches!(op, SimdOp::Eq | SimdOp::Lt) {
-        let mut bits = 0;
+        let mut bits = 0u32;
         for (i, (left, right)) in lhs.into_iter().zip(rhs).enumerate() {
             let set = if matches!(op, SimdOp::Eq) { left == right } else { left < right };
-            bits |= u16::from(set) << i;
+            bits |= u32::from(set) << i;
         }
         return Ok(Val::Mask(N as u8, bits));
     }
@@ -192,6 +212,16 @@ fn binary<T: Lane, const N: usize>(
         *left = left.arithmetic(right, op)?;
     }
     Ok(vector(lhs))
+}
+
+fn ternary<T: Copy, const N: usize>(
+    a: [T; N], b: [T; N], c: [T; N], f: impl Fn(T, T, T) -> T, vector: impl FnOnce([T; N]) -> Val,
+) -> Val {
+    let mut out = a;
+    for i in 0..N {
+        out[i] = f(a[i], b[i], c[i]);
+    }
+    vector(out)
 }
 
 impl SimdOp {
@@ -214,6 +244,7 @@ impl SimdOp {
             "simd_max" => Self::Max,
             "simd_eq" => Self::Eq,
             "simd_lt" => Self::Lt,
+            "simd_fma" => Self::Fma,
             "simd_movemask" => Self::Movemask,
             "simd_any" => Self::Any,
             "simd_all" => Self::All,
@@ -227,8 +258,10 @@ impl SimdOp {
                 let scalar = pop(stack)?;
                 match kind {
                     SimdKind::U8x16 => Val::SimdU8x16([u8::read(&scalar)?; 16]),
+                    SimdKind::U8x32 => Val::SimdU8x32([u8::read(&scalar)?; 32]),
                     SimdKind::I64x4 => Val::SimdI64x4([i64::read(&scalar)?; 4]),
                     SimdKind::F32x4 => Val::SimdF32x4([f32::read(&scalar)?; 4]),
+                    SimdKind::F32x8 => Val::SimdF32x8([f32::read(&scalar)?; 8]),
                     SimdKind::F64x2 => Val::SimdF64x2([f64::read(&scalar)?; 2]),
                 }
             }
@@ -238,8 +271,10 @@ impl SimdOp {
                 let base = pop(stack)?;
                 match kind {
                     SimdKind::U8x16 => Val::SimdU8x16(load(base, window, offset, arena)?),
+                    SimdKind::U8x32 => Val::SimdU8x32(load(base, window, offset, arena)?),
                     SimdKind::I64x4 => Val::SimdI64x4(load(base, window, offset, arena)?),
                     SimdKind::F32x4 => Val::SimdF32x4(load(base, window, offset, arena)?),
+                    SimdKind::F32x8 => Val::SimdF32x8(load(base, window, offset, arena)?),
                     SimdKind::F64x2 => Val::SimdF64x2(load(base, window, offset, arena)?),
                 }
             }
@@ -249,8 +284,10 @@ impl SimdOp {
                 let base = pop(stack)?;
                 match pop(stack)? {
                     Val::SimdU8x16(x) => store(x, base, window, offset, arena)?,
+                    Val::SimdU8x32(x) => store(x, base, window, offset, arena)?,
                     Val::SimdI64x4(x) => store(x, base, window, offset, arena)?,
                     Val::SimdF32x4(x) => store(x, base, window, offset, arena)?,
+                    Val::SimdF32x8(x) => store(x, base, window, offset, arena)?,
                     Val::SimdF64x2(x) => store(x, base, window, offset, arena)?,
                     _ => return Err(RuntimeTrap::error("expected SIMD vector")),
                 }
@@ -263,8 +300,10 @@ impl SimdOp {
                 }
                 match pop(stack)? {
                     Val::SimdU8x16(x) => extract(&x, index)?,
+                    Val::SimdU8x32(x) => extract(&x, index)?,
                     Val::SimdI64x4(x) => extract(&x, index)?,
                     Val::SimdF32x4(x) => extract(&x, index)?,
+                    Val::SimdF32x8(x) => extract(&x, index)?,
                     Val::SimdF64x2(x) => extract(&x, index)?,
                     _ => return Err(RuntimeTrap::error("expected SIMD vector")),
                 }
@@ -276,16 +315,34 @@ impl SimdOp {
                 match self {
                     Self::Movemask => Val::Int(i64::from(bits)),
                     Self::Any => Val::Bool(bits != 0),
-                    Self::All => Val::Bool(bits == u16::MAX >> (16 - width)),
+                    Self::All => Val::Bool(bits == u32::MAX >> (32 - width)),
                     _ => unreachable!(),
                 }
+            }
+            Self::Fma => {
+                let c = pop(stack)?;
+                let b = pop(stack)?;
+                match (pop(stack)?, b, c) {
+                    (Val::SimdF32x4(a), Val::SimdF32x4(b), Val::SimdF32x4(c)) => ternary(a, b, c, fused_f32, Val::SimdF32x4),
+                    (Val::SimdF32x8(a), Val::SimdF32x8(b), Val::SimdF32x8(c)) => ternary(a, b, c, fused_f32, Val::SimdF32x8),
+                    (Val::SimdF64x2(a), Val::SimdF64x2(b), Val::SimdF64x2(c)) => ternary(a, b, c, fused_f64, Val::SimdF64x2),
+                    _ => return Err(RuntimeTrap::error("expected matching SIMD vectors")),
+                }
+            }
+            Self::ScalarFma => {
+                let c = pop(stack)?;
+                let b = pop(stack)?;
+                let a = pop(stack)?;
+                scalar_fma(a, b, c)?
             }
             _ => {
                 let rhs = pop(stack)?;
                 match (pop(stack)?, rhs) {
                     (Val::SimdU8x16(a), Val::SimdU8x16(b)) => binary(a, b, self, Val::SimdU8x16)?,
+                    (Val::SimdU8x32(a), Val::SimdU8x32(b)) => binary(a, b, self, Val::SimdU8x32)?,
                     (Val::SimdI64x4(a), Val::SimdI64x4(b)) => binary(a, b, self, Val::SimdI64x4)?,
                     (Val::SimdF32x4(a), Val::SimdF32x4(b)) => binary(a, b, self, Val::SimdF32x4)?,
+                    (Val::SimdF32x8(a), Val::SimdF32x8(b)) => binary(a, b, self, Val::SimdF32x8)?,
                     (Val::SimdF64x2(a), Val::SimdF64x2(b)) => binary(a, b, self, Val::SimdF64x2)?,
                     _ => return Err(RuntimeTrap::error("expected matching SIMD vectors")),
                 }

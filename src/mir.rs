@@ -32,6 +32,7 @@ pub struct MirStruct {
     pub value: bool,
     pub fields: Vec<(String, Type)>,
     pub field_json: Vec<MirFieldJson>,
+    pub json_inv_fn: Option<String>,
 }
 
 mod codegen;
@@ -370,7 +371,7 @@ fn lower_tuple_type(
                     .iter()
                     .map(|(fname, _)| MirFieldJson { wire_name: fname.clone(), default: None })
                     .collect();
-                tuple_structs.insert(name.clone(), MirStruct { name: name.clone(), linear: false, value: false, fields, field_json });
+                tuple_structs.insert(name.clone(), MirStruct { name: name.clone(), linear: false, value: false, fields, field_json, json_inv_fn: None });
                 tuple_order.push(name.clone());
             }
             Type::Struct(name)
@@ -1928,7 +1929,7 @@ impl<'a> LowerCtx<'a> {
                         body: mb,
                     });
                 }
-                StmtKind::For(var, iter, body) => {
+                StmtKind::For(var, iter, _, body) => {
                     let saved = self.env.clone();
                     if self.text_loop(&mut out, iter, var, body) {
                         self.env = saved;
@@ -3970,6 +3971,11 @@ impl<'a> LowerCtx<'a> {
                     let x = self.lower_expr(&args[0].expr);
                     MirExpr { line: expr.line, kind: MirExprKind::Intrinsic { name: "abs".into(), args: vec![x] }, ty: Type::F64 }
                 }
+                "fma" => {
+                    let m = self.load_seq(&[&args[0].expr, &args[1].expr, &args[2].expr]);
+                    let name = if matches!(ty, Type::Simd(_)) { "simd_fma" } else { "fma" };
+                    MirExpr { line: expr.line, kind: MirExprKind::Intrinsic { name: name.into(), args: m }, ty }
+                }
                 "min_f64" => {
                     let ab = self.load_seq(&[&args[0].expr, &args[1].expr]);
                     let (a, b) = (ab[0].clone(), ab[1].clone());
@@ -4502,8 +4508,11 @@ fn collect_free_vars_stmts(
                 }
                 collect_free_vars_stmts(body, &mut bb, avail, out);
             }
-            StmtKind::For(var, iter, body) => {
+            StmtKind::For(var, iter, invs, body) => {
                 collect_free_vars(iter, bound, avail, out);
+                for inv in invs {
+                    collect_free_vars(inv, bound, avail, out);
+                }
                 let mut bb = bound.clone();
                 bb.insert(var.clone());
                 collect_free_vars_stmts(body, &mut bb, avail, out);
@@ -4739,6 +4748,122 @@ fn lower_func(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn lower_struct_json_inv_func(
+    name: String,
+    sd: &StructDef,
+    structs: &HashMap<&str, &StructDef>,
+    enums: &HashMap<&str, &EnumDef>,
+    enum_index: &HashMap<&str, usize>,
+    funcs: &HashMap<String, &FuncDef>,
+    type_info: &TypeInfo,
+    tuple_structs: &mut HashMap<String, MirStruct>,
+    tuple_order: &mut Vec<String>,
+    inv_helpers: &mut Vec<MirFunc>,
+    inv_helper_names: &mut HashMap<String, String>,
+    facts: &ProofFacts,
+) -> MirFunc {
+    let sty = Type::Struct(sd.name.clone());
+    let mut ctx = LowerCtx::new(
+        structs,
+        enums,
+        enum_index,
+        funcs,
+        type_info,
+        tuple_structs,
+        tuple_order,
+        inv_helpers,
+        inv_helper_names,
+        Type::Bool,
+        false,
+        facts,
+        name.clone(),
+    );
+    let param_local = ctx.alloc_local("v".into(), sty.clone(), true, false);
+    ctx.active_invariants.push(sd.name.clone());
+    let mut body = Vec::new();
+    for (fidx, fd) in sd.fields.iter().enumerate() {
+        let fty = ctx.lower_ty(&fd.ty);
+        let floc = ctx.alloc_temp(fty.clone());
+        body.push(MirStmt::Assign {
+            dst: floc,
+            is_decl: true,
+            expr: MirExpr {
+                line: fd.line,
+                kind: MirExprKind::FieldGet {
+                    base: Box::new(MirExpr {
+                        line: fd.line,
+                        kind: MirExprKind::Local(param_local),
+                        ty: sty.clone(),
+                    }),
+                    field_idx: fidx,
+                    field_name: fd.name.clone(),
+                },
+                ty: fty,
+            },
+        });
+        ctx.env.insert(fd.name.clone(), floc);
+    }
+    if !sd.fields.iter().any(|fd| fd.name == "self") {
+        ctx.env.insert("self".into(), param_local);
+    }
+    for inv in &sd.invariants {
+        let cond = ctx.lower_expr(inv);
+        ctx.flush_pre(&mut body);
+        body.push(MirStmt::If {
+            cond: MirExpr {
+                line: inv.line,
+                kind: MirExprKind::UnaryOp {
+                    op: UnOp::Not,
+                    expr: Box::new(cond),
+                },
+                ty: Type::Bool,
+            },
+            then_body: vec![MirStmt::Return {
+                val: Some(MirExpr {
+                    line: inv.line,
+                    kind: MirExprKind::ConstBool(false),
+                    ty: Type::Bool,
+                }),
+                unwind_arenas: 0,
+                unwind_locks: Vec::new(),
+                unwind_scopes: 0,
+            }],
+            else_body: Vec::new(),
+        });
+    }
+    body.push(MirStmt::Return {
+        val: Some(MirExpr {
+            line: sd.line,
+            kind: MirExprKind::ConstBool(true),
+            ty: Type::Bool,
+        }),
+        unwind_arenas: 0,
+        unwind_locks: Vec::new(),
+        unwind_scopes: 0,
+    });
+    ctx.active_invariants.pop();
+    MirFunc {
+        source_file: None,
+        line: sd.line,
+        name,
+        is_priv: true,
+        extern_c: None,
+        params: vec![MirParam {
+            access: ParamAccess::Legacy,
+            local: param_local,
+            name: "v".into(),
+            is_mut: false,
+            ty: sty,
+        }],
+        ret: Type::Bool,
+        locals: ctx.locals,
+        growing_elements: ctx.growing_elements,
+        body,
+        needs: Vec::new(),
+    }
+}
+
 fn lower_json_default(
     expr: &Expr,
     ty: &Type,
@@ -4838,6 +4963,8 @@ pub fn lower_program_with_facts(prog: &Program, type_info: &TypeInfo, facts: &Pr
     let mut tuple_order: Vec<String> = Vec::new();
     let mut inv_helpers: Vec<MirFunc> = Vec::new();
     let mut inv_helper_names: HashMap<String, String> = HashMap::new();
+    let mut json_inv_names: HashSet<String> = HashSet::new();
+    let mut json_inv_targets: Vec<(String, &StructDef)> = Vec::new();
 
     let mut structs: Vec<MirStruct> = prog
         .structs
@@ -4866,12 +4993,27 @@ pub fn lower_program_with_facts(prog: &Program, type_info: &TypeInfo, facts: &Pr
                     MirFieldJson { wire_name, default }
                 })
                 .collect();
+            let json_inv_fn = if s.invariants.is_empty() {
+                None
+            } else {
+                let base = format!("__mg_json_inv_{}", s.name);
+                let mut cand = base.clone();
+                let mut suffix = 0usize;
+                while funcs_map.contains_key(&cand) || json_inv_names.contains(&cand) {
+                    cand = format!("{base}_{suffix}");
+                    suffix += 1;
+                }
+                json_inv_names.insert(cand.clone());
+                json_inv_targets.push((cand.clone(), s));
+                Some(cand)
+            };
             MirStruct {
                 name: s.name.clone(),
                 linear: s.linear,
                 value: s.value,
                 fields,
                 field_json,
+                json_inv_fn,
             }
         })
         .collect();
@@ -5022,6 +5164,23 @@ pub fn lower_program_with_facts(prog: &Program, type_info: &TypeInfo, facts: &Pr
             }
         })
         .collect();
+
+    for (inv_name, sd) in json_inv_targets {
+        funcs.push(lower_struct_json_inv_func(
+            inv_name,
+            sd,
+            &structs_map,
+            &enums_map,
+            &enum_index,
+            &funcs_map,
+            type_info,
+            &mut tuple_structs,
+            &mut tuple_order,
+            &mut inv_helpers,
+            &mut inv_helper_names,
+            facts,
+        ));
+    }
 
     for name in tuple_order {
         if let Some(sd) = tuple_structs.remove(&name) {

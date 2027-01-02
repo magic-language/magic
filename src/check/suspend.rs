@@ -142,8 +142,11 @@ fn collect_stmts(
                 collect_expr(expr, type_info, known_funcs, direct, callees);
                 collect_stmts(body, type_info, known_funcs, direct, callees);
             }
-            StmtKind::For(_, it, body) => {
+            StmtKind::For(_, it, invs, body) => {
                 collect_expr(it, type_info, known_funcs, direct, callees);
+                for inv in invs {
+                    collect_expr(inv, type_info, known_funcs, direct, callees);
+                }
                 collect_stmts(body, type_info, known_funcs, direct, callees);
             }
             StmtKind::ForRange(_, start, end, _, _, body) => {
@@ -405,8 +408,11 @@ fn check_stmts(
                 check_expr(expr, active_lock, ctx, diags);
                 check_stmts(body, active_lock, ctx, diags);
             }
-            StmtKind::For(_, it, body) => {
+            StmtKind::For(_, it, invs, body) => {
                 check_expr(it, active_lock, ctx, diags);
+                for inv in invs {
+                    check_expr(inv, active_lock, ctx, diags);
+                }
                 check_stmts(body, active_lock, ctx, diags);
             }
             StmtKind::ForRange(_, start, end, _, _, body) => {

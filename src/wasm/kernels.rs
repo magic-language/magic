@@ -90,7 +90,7 @@ impl FuncEmitter<'_> {
                 "simd_movemask" => self.code.push(0xad),
                 "simd_any" => self.code.extend_from_slice(&[0x45, 0x45]),
                 "simd_all" => {
-                    emit_i32_const(&mut self.code, (1 << lanes) - 1);
+                    emit_i32_const(&mut self.code, (((1u64 << lanes) - 1) as u32) as i32);
                     self.code.push(0x46);
                 }
                 _ => unreachable!(),
@@ -145,6 +145,7 @@ impl FuncEmitter<'_> {
             _ => {
                 let lhs = self.kernel_arg(&args[0]);
                 let rhs = self.kernel_arg(&args[1]);
+                let third = matches!(name, "simd_fma").then(|| self.kernel_arg(&args[2]));
                 let comparison = matches!(name, "simd_eq" | "simd_lt");
                 let dst = if comparison {
                     emit_i32_const(&mut self.code, 0);
@@ -155,6 +156,7 @@ impl FuncEmitter<'_> {
                 let vt = scalar_val_type(&lane);
                 let a = self.alloc_wasm_local(vt);
                 let b = self.alloc_wasm_local(vt);
+                let c = self.alloc_wasm_local(vt);
                 let result = self.alloc_wasm_local(vt);
                 for i in 0..lanes {
                     if let Some(dst) = dst {
@@ -165,7 +167,12 @@ impl FuncEmitter<'_> {
                         emit_load_scalar_at(&mut self.code, &lane, i * width);
                         emit_local_tee(&mut self.code, local);
                     }
-                    self.emit_lane_op(name, &lane, a, b, result);
+                    if let Some(third) = third {
+                        emit_local_get(&mut self.code, third);
+                        emit_load_scalar_at(&mut self.code, &lane, i * width);
+                        emit_local_tee(&mut self.code, c);
+                    }
+                    self.emit_lane_op(name, &lane, a, b, c, result);
                     if dst.is_some() {
                         emit_store_scalar_at(&mut self.code, &lane, i * width);
                     } else {
@@ -180,7 +187,7 @@ impl FuncEmitter<'_> {
         }
     }
 
-    fn emit_lane_op(&mut self, name: &str, lane: &Type, a: u32, b: u32, result: u32) {
+    fn emit_lane_op(&mut self, name: &str, lane: &Type, a: u32, b: u32, c: u32, result: u32) {
         let vt = scalar_val_type(lane);
         let (eq, lt) = match vt {
             ValType::I32 => (0x46, 0x49),
@@ -193,6 +200,30 @@ impl FuncEmitter<'_> {
         match name {
             "simd_eq" => self.code.push(eq),
             "simd_lt" => self.code.push(lt),
+            "simd_fma" => {
+                emit_local_set(&mut self.code, c);
+                emit_local_set(&mut self.code, b);
+                emit_local_set(&mut self.code, a);
+                for local in [a, b, c] {
+                    emit_local_get(&mut self.code, local);
+                    if vt == ValType::F32 {
+                        self.code.push(0xbb);
+                    }
+                }
+                self.library_call(if vt == ValType::F32 { "math_fma32" } else { "math_fma64" });
+                if vt == ValType::F32 {
+                    self.code.push(0xb6);
+                }
+                emit_local_tee(&mut self.code, result);
+                if vt == ValType::F32 {
+                    emit_f32_const(&mut self.code, f32::from_bits(0x7fc0_0000));
+                } else {
+                    emit_f64_const(&mut self.code, f64::from_bits(0x7ff8_0000_0000_0000));
+                }
+                emit_local_get(&mut self.code, result);
+                emit_local_get(&mut self.code, result);
+                self.code.extend_from_slice(&[eq, 0x1b]);
+            }
             _ if float => {
                 let opcode = match name {
                     "simd_add" => 0x92,

@@ -353,9 +353,10 @@ pub fn subst_stmt(stmt: &Stmt, map: &HashMap<String, Type>) -> Stmt {
             expr: subst_expr(expr, map),
             body: body.iter().map(|s| subst_stmt(s, map)).collect(),
         },
-        StmtKind::For(v, it, b) => StmtKind::For(
+        StmtKind::For(v, it, invs, b) => StmtKind::For(
             v.clone(),
             subst_expr(it, map),
+            invs.iter().map(|i| subst_expr(i, map)).collect(),
             b.iter().map(|s| subst_stmt(s, map)).collect(),
         ),
         StmtKind::ForRange(v, start, end, inc, invs, b) => StmtKind::ForRange(
@@ -1222,9 +1223,10 @@ fn rewrite_stmts_concrete(
                     expr: rewrite_expr_concrete(expr, struct_targets, call_targets),
                     body: rewrite_stmts_concrete(body, struct_targets, call_targets),
                 },
-                StmtKind::For(v, it, b) => StmtKind::For(
+                StmtKind::For(v, it, invs, b) => StmtKind::For(
                     v.clone(),
                     rewrite_expr_concrete(it, struct_targets, call_targets),
+                    invs.iter().map(|i| rewrite_expr_concrete(i, struct_targets, call_targets)).collect(),
                     rewrite_stmts_concrete(b, struct_targets, call_targets),
                 ),
                 StmtKind::ForRange(v, start, end, inc, invs, b) => StmtKind::ForRange(

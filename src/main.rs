@@ -179,7 +179,7 @@ fn collect_loop_invariants<'a>(stmts: &'a [ast::Stmt], out: &mut Vec<&'a ast::Ex
             ast::StmtKind::Arena(b)
             | ast::StmtKind::Scope(b)
             | ast::StmtKind::Defer(b)
-            | ast::StmtKind::For(_, _, b)
+            | ast::StmtKind::For(_, _, _, b)
             | ast::StmtKind::WhileLet { body: b, .. }
             | ast::StmtKind::Lock { body: b, .. } => {
                 collect_loop_invariants(b, out);
@@ -205,7 +205,7 @@ fn uses_arena(stmts: &[ast::Stmt]) -> bool {
             }
             ast::StmtKind::While(_, _, b)
             | ast::StmtKind::WhileLet { body: b, .. }
-            | ast::StmtKind::For(_, _, b)
+            | ast::StmtKind::For(_, _, _, b)
             | ast::StmtKind::ForRange(_, _, _, _, _, b)
             | ast::StmtKind::Scope(b)
             | ast::StmtKind::Lock { body: b, .. } => {

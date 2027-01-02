@@ -497,8 +497,11 @@ fn count_calls_in_stmts(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
                 count_calls_in_expr(expr, counts);
                 count_calls_in_stmts(body, counts);
             }
-            StmtKind::For(_, it, b) => {
+            StmtKind::For(_, it, invs, b) => {
                 count_calls_in_expr(it, counts);
+                for inv in invs {
+                    count_calls_in_expr(inv, counts);
+                }
                 count_calls_in_stmts(b, counts);
             }
             StmtKind::ForRange(_, st, en, _, invs, b) => {
@@ -1299,7 +1302,7 @@ impl<'a> Analyzer<'a> {
             (Loc::SharedParam, _) | (_, Loc::SharedParam) => false,
             (Loc::Param(i, _), Loc::Param(j, _)) => i == j || (!self.exclusive.contains(i) && !self.exclusive.contains(j)),
             (Loc::Lock(_), Loc::Param(..) | Loc::Lock(_)) | (Loc::Param(..), Loc::Lock(_)) => true,
-            _ => left == right,
+            (l, r) => l == r,
         }))
     }
 
@@ -1316,7 +1319,7 @@ impl<'a> Analyzer<'a> {
         if !self.emit_diags {
             return;
         }
-        if params.iter().any(|param| param.access == ParamAccess::NoaliasReadonly) {
+        if params.iter().any(|param| param.access == ParamAccess::NoaliasReadonly || param.access == ParamAccess::NoaliasMut) {
             let locations: Vec<_> = actual_exprs.iter().zip(actual_vals).enumerate().map(|(index, ((expr, _), val))| {
                 let mut locations = self.expand_val_locs(val);
                 if params.get(index).is_some_and(|p| p.is_mut) {
@@ -1328,7 +1331,7 @@ impl<'a> Analyzer<'a> {
                 locations
             }).collect();
             for (i, param) in params.iter().enumerate() {
-                if param.access != ParamAccess::NoaliasReadonly {
+                if param.access != ParamAccess::NoaliasReadonly && param.access != ParamAccess::NoaliasMut {
                     continue;
                 }
                 let Some(locs) = locations.get(i) else { continue };
@@ -1608,7 +1611,7 @@ impl<'a> Analyzer<'a> {
 
         let checked_readers: Vec<_> = if self.emit_diags {
             callee.params.iter().zip(&call_vals)
-                .filter(|(p, _)| p.access != ParamAccess::Legacy)
+                .filter(|(p, _)| matches!(p.access, ParamAccess::Readonly | ParamAccess::NoaliasReadonly))
                 .map(|(_, v)| self.expand_val_locs(v))
                 .collect()
         } else {
@@ -2461,7 +2464,7 @@ impl<'a> Analyzer<'a> {
 
     fn eval_loop_stmt(&mut self, stmt: &Stmt, env: &mut Env) {
         let for_iter = match &stmt.kind {
-            StmtKind::For(_, iter, _) => {
+            StmtKind::For(_, iter, _, _) => {
                 let ival = self.eval_expr(iter, env);
                 let ity = self.ap.type_info.expr_type(iter.id).clone();
                 let elem_ty = self
@@ -2577,7 +2580,7 @@ impl<'a> Analyzer<'a> {
                 }
                 flow
             }
-            StmtKind::For(var, _, body) => {
+            StmtKind::For(var, _, _, body) => {
                 let elem_val = for_iter
                     .map(|(ival, ety)| self.project_index(ival, ety))
                     .unwrap_or_default();
@@ -2987,8 +2990,8 @@ fn run_func_analysis(
         summaries,
         func_label,
         param_vars,
-        readonly: f.params.iter().enumerate().filter_map(|(i, p)| (p.access != ParamAccess::Legacy).then_some(i)).collect(),
-        exclusive: f.params.iter().enumerate().filter_map(|(i, p)| (p.access == ParamAccess::NoaliasReadonly).then_some(i)).collect(),
+        readonly: f.params.iter().enumerate().filter_map(|(i, p)| matches!(p.access, ParamAccess::Readonly | ParamAccess::NoaliasReadonly).then_some(i)).collect(),
+        exclusive: f.params.iter().enumerate().filter_map(|(i, p)| (p.access == ParamAccess::NoaliasReadonly || p.access == ParamAccess::NoaliasMut).then_some(i)).collect(),
         line: f.line,
         emit_diags,
         diags,

@@ -340,13 +340,14 @@ fn fmt_func_header(f: &FuncDef, impl_target: Option<&str>) -> String {
             if p.is_move {
                 prefix.push_str("move ");
             }
-            if p.is_mut {
+            if p.is_mut && p.access != ParamAccess::NoaliasMut {
                 prefix.push_str("mut ");
             }
             match p.access {
                 ParamAccess::Legacy => {}
                 ParamAccess::Readonly => prefix.push_str("readonly "),
                 ParamAccess::NoaliasReadonly => prefix.push_str("noalias readonly "),
+                ParamAccess::NoaliasMut => prefix.push_str("noalias mut "),
             }
             if p.name == "self" && impl_target.is_some() {
                 format!("{prefix}self")
@@ -721,9 +722,14 @@ fn fmt_stmts(stmts: &[Stmt], indent: usize, outer_close: usize, ctx: &mut FmtCtx
                 fmt_stmts(body, indent + 4, close_line, ctx, out);
                 ctx.write_close(&pad, indent, close_line, !same_next && close_line < outer_close, out);
             }
-            StmtKind::For(var, iter, body) => {
+            StmtKind::For(var, iter, invs, body) => {
                 let (open_line, close_line) = ctx.take_span(s.line).unwrap_or((s.line, s.line));
                 ctx.write_open(&format!("{pad}for {var} in {} {{", fmt_expr(iter, 0, false)), open_line, close_line, out);
+                let ip = " ".repeat(indent + 4);
+                for inv in invs {
+                    ctx.emit_before(inv.line, indent + 4, out);
+                    ctx.write_line(&format!("{ip}invariant {}", fmt_expr(inv, 0, false)), inv.line, inv.line < close_line, out);
+                }
                 fmt_stmts(body, indent + 4, close_line, ctx, out);
                 ctx.write_close(&pad, indent, close_line, !same_next && close_line < outer_close, out);
             }

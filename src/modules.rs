@@ -1081,10 +1081,13 @@ fn rewrite_stmts(
                 }
                 rewrite_stmts(body, &mut bl, type_params, pfx, own, aliases);
             }
-            StmtKind::For(var, iter, b) => {
+            StmtKind::For(var, iter, invs, b) => {
                 rewrite_expr(iter, locals, type_params, pfx, own, aliases);
                 let mut bl = locals.clone();
                 bl.insert(var.clone());
+                for inv in invs {
+                    rewrite_expr(inv, &bl, type_params, pfx, own, aliases);
+                }
                 rewrite_stmts(b, &mut bl, type_params, pfx, own, aliases);
             }
             StmtKind::ForRange(var, start, end, _, invs, b) => {

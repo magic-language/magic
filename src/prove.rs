@@ -1,14 +1,14 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::rc::Rc;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use crate::ast::*;
 use crate::check::TypeInfo;
@@ -42,6 +42,11 @@ fn collect_val_watches(label: &str, val: &SymVal, out: &mut Vec<WatchTarget>) {
         SymVal::Array { len, .. } => out.push(WatchTarget {
             label: format!("{label}.len()"),
             expr: len.clone(),
+            sort: WatchSort::Int,
+        }),
+        SymVal::FixedArray { len, .. } => out.push(WatchTarget {
+            label: format!("{label}.len()"),
+            expr: len.to_string(),
             sort: WatchSort::Int,
         }),
         SymVal::Str { len, .. } => out.push(WatchTarget {
@@ -491,7 +496,7 @@ impl SymArrayData {
 
     fn store(&self, idx: &str, val: &SymVal) -> Result<Self, String> {
         match (self, val) {
-            (SymArrayData::Int(d, k), SymVal::Int(v, _)) => {
+            (SymArrayData::Int(d, k), SymVal::Int(v, vk)) if *k == *vk => {
                 Ok(SymArrayData::Int(format!("(store {d} {idx} {v})"), *k))
             }
             (SymArrayData::Bool(d), SymVal::Bool(v)) => {
@@ -518,8 +523,8 @@ impl SymArrayData {
 
     fn ite(cond: &str, a: &Self, b: &Self) -> Result<Self, String> {
         match (a, b) {
-            (SymArrayData::Int(da, k), SymArrayData::Int(db, _)) => {
-                Ok(SymArrayData::Int(format!("(ite {cond} {da} {db})"), *k))
+            (SymArrayData::Int(da, ka), SymArrayData::Int(db, kb)) if *ka == *kb => {
+                Ok(SymArrayData::Int(format!("(ite {cond} {da} {db})"), *ka))
             }
             (SymArrayData::Bool(da), SymArrayData::Bool(db)) => {
                 Ok(SymArrayData::Bool(format!("(ite {cond} {da} {db})")))
@@ -583,6 +588,11 @@ enum SymVal {
         elem_ty: Type,
         origins: BTreeSet<AliasOrigin>,
     },
+    FixedArray {
+        data: SymArrayData,
+        len: usize,
+        elem_ty: Type,
+    },
     Enum {
         ty: Type,
         tag: String,
@@ -603,6 +613,7 @@ impl SymVal {
             SymVal::Int(s, _) | SymVal::Bool(s) => Ok(s),
             SymVal::Struct(n, _) => Err(format!("expected scalar, got struct {n}")),
             SymVal::Array { .. } => Err("expected scalar, got slice".into()),
+            SymVal::FixedArray { .. } => Err("expected scalar, got fixed array".into()),
             SymVal::Enum { ty, .. } => Err(format!("expected scalar, got {}", ty.display())),
             SymVal::Tuple(_) => Err("expected scalar, got tuple".into()),
             SymVal::Str { .. } => Err("expected scalar, got str".into()),
@@ -623,6 +634,7 @@ impl SymVal {
             SymVal::Bool(_) => Type::Bool,
             SymVal::Struct(n, _) => Type::Struct(n.clone()),
             SymVal::Array { elem_ty, .. } => Type::List(Box::new(elem_ty.clone())),
+            SymVal::FixedArray { elem_ty, len, .. } => Type::Array(Box::new(elem_ty.clone()), *len),
             SymVal::Enum { ty, .. } => ty.clone(),
             SymVal::Tuple(elems) => Type::Tuple(elems.iter().map(SymVal::to_type).collect()),
             SymVal::Str { .. } => Type::Str,
@@ -670,6 +682,14 @@ impl SymVal {
                     origins,
                 })
             }
+            (
+                SymVal::FixedArray { data: da, len: la, elem_ty: ta },
+                SymVal::FixedArray { data: db, len: lb, elem_ty: tb },
+            ) if la == lb && ta == tb => Ok(SymVal::FixedArray {
+                data: SymArrayData::ite(cond, da, db)?,
+                len: *la,
+                elem_ty: ta.clone(),
+            }),
             (
                 SymVal::Enum { ty: ta, tag: tag_a, payloads: pa },
                 SymVal::Enum { tag: tag_b, payloads: pb, .. },
@@ -754,6 +774,19 @@ impl SymVal {
                 let elem_eq = da.select(&qvar).eq_expr(&db.select(&qvar), depth + 1)?;
                 Ok(format!(
                     "(and (= {la} {lb}) (forall (({qvar} Int)) (=> (and (>= {qvar} 0) (< {qvar} {la})) {elem_eq})))"
+                ))
+            }
+            (
+                SymVal::FixedArray { data: da, len: la, .. },
+                SymVal::FixedArray { data: db, len: lb, .. },
+            ) => {
+                if la != lb {
+                    return Ok("false".into());
+                }
+                let qvar = format!("$eq_i_{depth}");
+                let elem_eq = da.select(&qvar).eq_expr(&db.select(&qvar), depth + 1)?;
+                Ok(format!(
+                    "(forall (({qvar} Int)) (=> (and (>= {qvar} 0) (< {qvar} {la})) {elem_eq}))"
                 ))
             }
             (
@@ -1151,6 +1184,7 @@ struct ProveCtx<'a> {
     site_occ_counter: HashMap<(usize, usize, ProofOp), u32>,
     obligations: Vec<(String, String)>,
     returns: Vec<ReturnPath>,
+    arena_slots: HashMap<usize, String>,
     fresh_id: usize,
     inline_calls: Vec<String>,
     req_calls: Vec<String>,
@@ -1159,6 +1193,7 @@ struct ProveCtx<'a> {
     declared_syms: HashSet<String>,
     assumed_contracts: BTreeSet<String>,
     array_mutations: Vec<(Type, BTreeSet<AliasOrigin>)>,
+    array_len_mutations: Vec<(Type, BTreeSet<AliasOrigin>)>,
     quantifier_depth: usize,
     entry_snapshot: Option<Box<SymEnv>>,
     defer_write_invariants: bool,
@@ -1169,6 +1204,12 @@ impl<'a> ProveCtx<'a> {
         let mut slots = Vec::new();
         collect_array_slots(value, &mut Vec::new(), &mut slots);
         self.array_mutations.extend(slots.into_iter().map(|(_, ty, origins)| (ty.clone(), origins.clone())));
+    }
+
+    fn record_array_len_mutations(&mut self, value: &SymVal) {
+        let mut slots = Vec::new();
+        collect_array_slots(value, &mut Vec::new(), &mut slots);
+        self.array_len_mutations.extend(slots.into_iter().map(|(_, ty, origins)| (ty.clone(), origins.clone())));
     }
 
     fn array_mutated_since(&self, mark: usize, value: &SymVal) -> bool {
@@ -1343,7 +1384,56 @@ impl<'a> ProveCtx<'a> {
         }
     }
 
+    fn arena_id_of(origins: &BTreeSet<AliasOrigin>, slots: &HashMap<usize, String>) -> Option<usize> {
+        origins.iter().find_map(|o| match o {
+            AliasOrigin::Fresh(id) if slots.contains_key(id) => Some(*id),
+            _ => None,
+        })
+    }
+
+    fn exact_arena_slot(origins: &BTreeSet<AliasOrigin>, slots: &HashMap<usize, String>) -> Option<usize> {
+        if origins.len() != 1 {
+            return None;
+        }
+        match origins.iter().next() {
+            Some(AliasOrigin::Fresh(id)) if slots.contains_key(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn declare_arena_list(&mut self, prefix: &str, elem_ty: &Type, cap: String) -> Result<SymVal, String> {
+        let id = self.next_id();
+        let data = self.declare_array_data(prefix, "0", elem_ty)?;
+        self.arena_slots.insert(id, cap);
+        let mut origins = BTreeSet::new();
+        origins.insert(AliasOrigin::Fresh(id));
+        Ok(SymVal::Array { data, len: "0".into(), elem_ty: elem_ty.clone(), origins })
+    }
+
+    fn havoc_arena_slot(&mut self, prefix: &str, elem_ty: &Type, cap: &str) -> Result<(SymArrayData, String), String> {
+        let len = self.unique_const(format!("{prefix}$alen"));
+        self.decls.push(format!("(declare-const {len} Int)"));
+        self.bounds.push(format!(
+            "(assert (and (>= {len} 0) (<= {len} {}) (=> (>= {cap} 0) (<= {len} {cap}))))",
+            smt_int(i64::MAX as i128)
+        ));
+        let data = self.declare_array_data(prefix, &len, elem_ty)?;
+        Ok((data, len))
+    }
+
     fn declare_sym(&mut self, prefix: &str, ty: &Type, _watch: bool) -> SymVal {
+        if let Type::Array(inner, len) = ty {
+            if *len > 0 && *len <= 65536 {
+                if let Ok(data) = self.declare_array_data(prefix, &len.to_string(), inner) {
+                    return SymVal::FixedArray {
+                        data,
+                        len: *len,
+                        elem_ty: inner.as_ref().clone(),
+                    };
+                }
+            }
+            return SymVal::Opaque(ty.clone());
+        }
         if let Some(kind) = IntKind::from_type(ty) {
             let sym = self.unique_const(prefix.to_string());
             let (lo, hi) = kind.bounds();
@@ -1530,12 +1620,148 @@ struct LoopModInfo {
     writes_collection: bool,
 }
 
+fn is_scalar_copy_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::F32
+            | Type::F64
+            | Type::Bool
+            | Type::Str
+            | Type::Void
+            | Type::Simd(..)
+            | Type::Mask(_)
+            | Type::Idx(_)
+            | Type::Id(_)
+    )
+}
+
+fn expr_outer_roots(
+    expr: &Expr,
+    type_info: &TypeInfo,
+    shadowed: &HashSet<String>,
+    local_aliases: &HashMap<String, HashSet<String>>,
+    out: &mut HashSet<String>,
+) {
+    if is_scalar_copy_type(type_info.expr_type(expr.id)) {
+        return;
+    }
+    match &expr.kind {
+        ExprKind::Var(name) => {
+            if shadowed.contains(name) {
+                if let Some(roots) = local_aliases.get(name) {
+                    out.extend(roots.iter().cloned());
+                }
+            } else {
+                out.insert(name.clone());
+            }
+        }
+        ExprKind::Field(base, _) | ExprKind::Unary(_, base) | ExprKind::Try(base) | ExprKind::Old(base) => {
+            expr_outer_roots(base, type_info, shadowed, local_aliases, out);
+        }
+        ExprKind::Index(base, idx) | ExprKind::Binary(_, base, idx) | ExprKind::Pipe(base, idx) => {
+            expr_outer_roots(base, type_info, shadowed, local_aliases, out);
+            expr_outer_roots(idx, type_info, shadowed, local_aliases, out);
+        }
+        ExprKind::Slice(base, start, end) => {
+            expr_outer_roots(base, type_info, shadowed, local_aliases, out);
+            if let Some(s) = start {
+                expr_outer_roots(s, type_info, shadowed, local_aliases, out);
+            }
+            if let Some(e) = end {
+                expr_outer_roots(e, type_info, shadowed, local_aliases, out);
+            }
+        }
+        ExprKind::If(c, t, e) => {
+            expr_outer_roots(c, type_info, shadowed, local_aliases, out);
+            expr_outer_roots(t, type_info, shadowed, local_aliases, out);
+            if let Some(el) = e {
+                expr_outer_roots(el, type_info, shadowed, local_aliases, out);
+            }
+        }
+        ExprKind::Match(scrut, arms) => {
+            expr_outer_roots(scrut, type_info, shadowed, local_aliases, out);
+            for arm in arms {
+                if let Some(v) = &arm.value {
+                    expr_outer_roots(v, type_info, shadowed, local_aliases, out);
+                }
+            }
+        }
+        ExprKind::Call(_, _, args) => {
+            for a in args {
+                expr_outer_roots(&a.expr, type_info, shadowed, local_aliases, out);
+            }
+        }
+        ExprKind::MethodCall(base, _, args) => {
+            expr_outer_roots(base, type_info, shadowed, local_aliases, out);
+            for a in args {
+                expr_outer_roots(&a.expr, type_info, shadowed, local_aliases, out);
+            }
+        }
+        ExprKind::ListLit(items, _) | ExprKind::TupleLit(items) => {
+            for it in items {
+                expr_outer_roots(it, type_info, shadowed, local_aliases, out);
+            }
+        }
+        ExprKind::StructLit(_, _, fs) => {
+            for (_, v) in fs {
+                expr_outer_roots(v, type_info, shadowed, local_aliases, out);
+            }
+        }
+        ExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                expr_outer_roots(k, type_info, shadowed, local_aliases, out);
+                expr_outer_roots(v, type_info, shadowed, local_aliases, out);
+            }
+        }
+        ExprKind::Lock { mutex, value, .. } => {
+            expr_outer_roots(mutex, type_info, shadowed, local_aliases, out);
+            if let Some(v) = value {
+                expr_outer_roots(v, type_info, shadowed, local_aliases, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mark_mutated_root(
+    root: &str,
+    whole: bool,
+    shadowed: &HashSet<String>,
+    local_aliases: &HashMap<String, HashSet<String>>,
+    out: &mut LoopModInfo,
+) {
+    if !shadowed.contains(root) {
+        if whole {
+            out.whole.insert(root.to_string());
+        } else {
+            out.indices_only.insert(root.to_string());
+        }
+    } else if let Some(roots) = local_aliases.get(root) {
+        for r in roots {
+            if whole {
+                out.whole.insert(r.clone());
+            } else {
+                out.indices_only.insert(r.clone());
+            }
+        }
+    }
+}
+
 fn collect_call_effects(
     name: &str,
     receiver: Option<&Expr>,
     args: &[CallArg],
     funcs: &HashMap<&str, &FuncDef>,
     shadowed: &HashSet<String>,
+    local_aliases: &HashMap<String, HashSet<String>>,
     out: &mut LoopModInfo,
 ) {
     let callee = funcs.get(name);
@@ -1552,13 +1778,19 @@ fn collect_call_effects(
         if !whole_var || param.is_none() {
             out.writes_collection = true;
         }
-        if let Some(root) = root_var_of_expr(expr).filter(|root| !shadowed.contains(root)) {
-            out.whole.insert(root.clone());
-            if whole_var || matches!(expr.kind, ExprKind::Field(..)) {
-                if param.is_some() {
-                    out.mut_call_args.push((root, name.to_string(), idx));
-                } else {
-                    out.rebinds.insert(root);
+        if let Some(root) = root_var_of_expr(expr) {
+            if !shadowed.contains(&root) {
+                out.whole.insert(root.clone());
+                if whole_var || matches!(expr.kind, ExprKind::Field(..)) {
+                    if param.is_some() {
+                        out.mut_call_args.push((root, name.to_string(), idx));
+                    } else {
+                        out.rebinds.insert(root);
+                    }
+                }
+            } else if let Some(roots) = local_aliases.get(&root) {
+                for r in roots {
+                    out.whole.insert(r.clone());
                 }
             }
         }
@@ -1570,34 +1802,35 @@ fn collect_modified_in_expr(
     funcs: &HashMap<&str, &FuncDef>,
     type_info: &TypeInfo,
     shadowed: &HashSet<String>,
+    local_aliases: &HashMap<String, HashSet<String>>,
     out: &mut LoopModInfo,
 ) {
     match &expr.kind {
         ExprKind::MethodCall(base, method, args) => {
             if let Some(res) = type_info.method_targets.get(&expr.id) {
-                collect_call_effects(&res.func_name, res.has_self.then_some(base), args, funcs, shadowed, out);
+                collect_call_effects(&res.func_name, res.has_self.then_some(base), args, funcs, shadowed, local_aliases, out);
             } else {
-                if matches!(method.as_str(), "push" | "pop" | "sort" | "sort_by") {
+                if matches!(method.as_str(), "push" | "pop" | "extend" | "sort" | "sort_by") {
                     out.writes_collection = true;
-                    if let Some(root) = root_var_of_expr(base).filter(|root| !shadowed.contains(root)) {
-                        out.whole.insert(root);
+                    if let Some(root) = root_var_of_expr(base) {
+                        mark_mutated_root(&root, true, shadowed, local_aliases, out);
                     }
                 }
-                collect_call_effects("", None, args, funcs, shadowed, out);
+                collect_call_effects("", None, args, funcs, shadowed, local_aliases, out);
             }
-            collect_modified_in_expr(base, funcs, type_info, shadowed, out);
+            collect_modified_in_expr(base, funcs, type_info, shadowed, local_aliases, out);
             for a in args {
-                collect_modified_in_expr(&a.expr, funcs, type_info, shadowed, out);
+                collect_modified_in_expr(&a.expr, funcs, type_info, shadowed, local_aliases, out);
             }
         }
         ExprKind::Call(name, _, args) => {
-            collect_call_effects(name, None, args, funcs, shadowed, out);
+            collect_call_effects(name, None, args, funcs, shadowed, local_aliases, out);
             for a in args {
-                collect_modified_in_expr(&a.expr, funcs, type_info, shadowed, out);
+                collect_modified_in_expr(&a.expr, funcs, type_info, shadowed, local_aliases, out);
             }
         }
         ExprKind::Field(b, _) | ExprKind::Unary(_, b) | ExprKind::Try(b) | ExprKind::Old(b) => {
-            collect_modified_in_expr(b, funcs, type_info, shadowed, out);
+            collect_modified_in_expr(b, funcs, type_info, shadowed, local_aliases, out);
         }
         ExprKind::Pipe(a, b) => {
             let target = match &b.kind {
@@ -1608,97 +1841,109 @@ fn collect_modified_in_expr(
             if let Some((name, args)) = target {
                 if type_info.pipe_as_method.contains(&expr.id) {
                     if let Some(res) = type_info.method_targets.get(&expr.id) {
-                        collect_call_effects(&res.func_name, res.has_self.then_some(a), args, funcs, shadowed, out);
+                        collect_call_effects(&res.func_name, res.has_self.then_some(a), args, funcs, shadowed, local_aliases, out);
                     } else {
-                        if matches!(name, "push" | "pop" | "sort" | "sort_by") {
+                        if matches!(name, "push" | "pop" | "extend" | "sort" | "sort_by") {
                             out.writes_collection = true;
-                            if let Some(root) = root_var_of_expr(a).filter(|root| !shadowed.contains(root)) {
-                                out.whole.insert(root);
+                            if let Some(root) = root_var_of_expr(a) {
+                                mark_mutated_root(&root, true, shadowed, local_aliases, out);
                             }
                         }
-                        collect_call_effects("", None, args, funcs, shadowed, out);
+                        collect_call_effects("", None, args, funcs, shadowed, local_aliases, out);
                     }
                 } else {
-                    collect_call_effects(name, Some(a), args, funcs, shadowed, out);
+                    collect_call_effects(name, Some(a), args, funcs, shadowed, local_aliases, out);
                 }
-                collect_modified_in_expr(a, funcs, type_info, shadowed, out);
+                collect_modified_in_expr(a, funcs, type_info, shadowed, local_aliases, out);
                 for arg in args {
-                    collect_modified_in_expr(&arg.expr, funcs, type_info, shadowed, out);
+                    collect_modified_in_expr(&arg.expr, funcs, type_info, shadowed, local_aliases, out);
                 }
             } else {
                 out.writes_collection = true;
             }
         }
         ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
-            collect_modified_in_expr(a, funcs, type_info, shadowed, out);
-            collect_modified_in_expr(b, funcs, type_info, shadowed, out);
+            collect_modified_in_expr(a, funcs, type_info, shadowed, local_aliases, out);
+            collect_modified_in_expr(b, funcs, type_info, shadowed, local_aliases, out);
         }
         ExprKind::If(c, t, e) => {
-            collect_modified_in_expr(c, funcs, type_info, shadowed, out);
-            collect_modified_in_expr(t, funcs, type_info, shadowed, out);
+            collect_modified_in_expr(c, funcs, type_info, shadowed, local_aliases, out);
+            collect_modified_in_expr(t, funcs, type_info, shadowed, local_aliases, out);
             if let Some(el) = e {
-                collect_modified_in_expr(el, funcs, type_info, shadowed, out);
+                collect_modified_in_expr(el, funcs, type_info, shadowed, local_aliases, out);
             }
         }
         ExprKind::Match(scrut, arms) => {
-            collect_modified_in_expr(scrut, funcs, type_info, shadowed, out);
+            collect_modified_in_expr(scrut, funcs, type_info, shadowed, local_aliases, out);
+            let mut scrut_roots = HashSet::new();
+            expr_outer_roots(scrut, type_info, shadowed, local_aliases, &mut scrut_roots);
             for arm in arms {
                 let mut arm_shadowed = shadowed.clone();
+                let mut arm_aliases = local_aliases.clone();
                 if let Pattern::Variant(_, _, binds) = &arm.pattern {
                     for b in binds {
                         if b != "_" {
                             arm_shadowed.insert(b.clone());
+                            if !scrut_roots.is_empty() {
+                                arm_aliases.insert(b.clone(), scrut_roots.clone());
+                            } else {
+                                arm_aliases.remove(b);
+                            }
                         }
                     }
                 }
-                collect_modified_vars(&arm.stmts, funcs, type_info, &arm_shadowed, out);
+                collect_modified_vars_inner(&arm.stmts, funcs, type_info, &arm_shadowed, &arm_aliases, out);
                 if let Some(v) = &arm.value {
-                    collect_modified_in_expr(v, funcs, type_info, &arm_shadowed, out);
+                    collect_modified_in_expr(v, funcs, type_info, &arm_shadowed, &arm_aliases, out);
                 }
             }
         }
         ExprKind::Lock { mutex, binding, stmts, value, .. } => {
-            collect_modified_in_expr(mutex, funcs, type_info, shadowed, out);
+            collect_modified_in_expr(mutex, funcs, type_info, shadowed, local_aliases, out);
             let mut lock_shadowed = shadowed.clone();
+            let mut lock_aliases = local_aliases.clone();
             lock_shadowed.insert(binding.clone());
-            collect_modified_vars(stmts, funcs, type_info, &lock_shadowed, out);
+            lock_aliases.remove(binding);
+            collect_modified_vars_inner(stmts, funcs, type_info, &lock_shadowed, &lock_aliases, out);
             if let Some(v) = value {
-                collect_modified_in_expr(v, funcs, type_info, &lock_shadowed, out);
+                collect_modified_in_expr(v, funcs, type_info, &lock_shadowed, &lock_aliases, out);
             }
         }
         ExprKind::ListLit(items, _) | ExprKind::TupleLit(items) => {
             for it in items {
-                collect_modified_in_expr(it, funcs, type_info, shadowed, out);
+                collect_modified_in_expr(it, funcs, type_info, shadowed, local_aliases, out);
             }
         }
         ExprKind::StructLit(_, _, fs) => {
             for (_, v) in fs {
-                collect_modified_in_expr(v, funcs, type_info, shadowed, out);
+                collect_modified_in_expr(v, funcs, type_info, shadowed, local_aliases, out);
             }
         }
         ExprKind::Interp(parts) => {
             for part in parts {
                 if let InterpPart::Expr(sub) = part {
-                    collect_modified_in_expr(sub, funcs, type_info, shadowed, out);
+                    collect_modified_in_expr(sub, funcs, type_info, shadowed, local_aliases, out);
                 }
             }
         }
         ExprKind::Quantifier { var, start, end, body, .. } => {
-            collect_modified_in_expr(start, funcs, type_info, shadowed, out);
-            collect_modified_in_expr(end, funcs, type_info, shadowed, out);
+            collect_modified_in_expr(start, funcs, type_info, shadowed, local_aliases, out);
+            collect_modified_in_expr(end, funcs, type_info, shadowed, local_aliases, out);
             let mut inner = shadowed.clone();
+            let mut inner_aliases = local_aliases.clone();
             inner.insert(var.clone());
-            collect_modified_in_expr(body, funcs, type_info, &inner, out);
+            inner_aliases.remove(var);
+            collect_modified_in_expr(body, funcs, type_info, &inner, &inner_aliases, out);
         }
         ExprKind::Slice(base, start, end) => {
             for e in std::iter::once(base).chain(start).chain(end) {
-                collect_modified_in_expr(e, funcs, type_info, shadowed, out);
+                collect_modified_in_expr(e, funcs, type_info, shadowed, local_aliases, out);
             }
         }
         ExprKind::MapLit(entries) => {
             for (key, value) in entries {
-                collect_modified_in_expr(key, funcs, type_info, shadowed, out);
-                collect_modified_in_expr(value, funcs, type_info, shadowed, out);
+                collect_modified_in_expr(key, funcs, type_info, shadowed, local_aliases, out);
+                collect_modified_in_expr(value, funcs, type_info, shadowed, local_aliases, out);
             }
         }
         _ => {}
@@ -1712,73 +1957,111 @@ fn collect_modified_vars(
     outer_shadowed: &HashSet<String>,
     out: &mut LoopModInfo,
 ) {
+    collect_modified_vars_inner(stmts, funcs, type_info, outer_shadowed, &HashMap::new(), out);
+}
+
+fn collect_modified_vars_inner(
+    stmts: &[Stmt],
+    funcs: &HashMap<&str, &FuncDef>,
+    type_info: &TypeInfo,
+    outer_shadowed: &HashSet<String>,
+    outer_aliases: &HashMap<String, HashSet<String>>,
+    out: &mut LoopModInfo,
+) {
     let mut shadowed = outer_shadowed.clone();
+    let mut local_aliases = outer_aliases.clone();
     for s in stmts {
         match &s.kind {
             StmtKind::Let(name, _, _, e) => {
-                collect_modified_in_expr(e, funcs, type_info, &shadowed, out);
+                collect_modified_in_expr(e, funcs, type_info, &shadowed, &local_aliases, out);
+                let mut roots = HashSet::new();
+                expr_outer_roots(e, type_info, &shadowed, &local_aliases, &mut roots);
                 shadowed.insert(name.clone());
+                if !roots.is_empty() {
+                    local_aliases.insert(name.clone(), roots);
+                } else {
+                    local_aliases.remove(name);
+                }
             }
             StmtKind::LetTuple(binds, _, e) => {
-                collect_modified_in_expr(e, funcs, type_info, &shadowed, out);
+                collect_modified_in_expr(e, funcs, type_info, &shadowed, &local_aliases, out);
+                let mut roots = HashSet::new();
+                expr_outer_roots(e, type_info, &shadowed, &local_aliases, &mut roots);
                 for b in binds {
                     if b.name != "_" {
                         shadowed.insert(b.name.clone());
+                        if !roots.is_empty() {
+                            local_aliases.insert(b.name.clone(), roots.clone());
+                        } else {
+                            local_aliases.remove(&b.name);
+                        }
                     }
                 }
             }
             StmtKind::Assert(e) | StmtKind::Expr(e) => {
-                collect_modified_in_expr(e, funcs, type_info, &shadowed, out);
+                collect_modified_in_expr(e, funcs, type_info, &shadowed, &local_aliases, out);
             }
             StmtKind::Return(Some(e)) => {
-                collect_modified_in_expr(e, funcs, type_info, &shadowed, out);
+                collect_modified_in_expr(e, funcs, type_info, &shadowed, &local_aliases, out);
             }
             StmtKind::Assign(name, e) => {
                 if !shadowed.contains(name) {
                     out.rebinds.insert(name.clone());
                     out.whole.insert(name.clone());
+                } else {
+                    let mut roots = HashSet::new();
+                    expr_outer_roots(e, type_info, &shadowed, &local_aliases, &mut roots);
+                    if !roots.is_empty() {
+                        local_aliases.entry(name.clone()).or_default().extend(roots);
+                    }
                 }
-                collect_modified_in_expr(e, funcs, type_info, &shadowed, out);
+                collect_modified_in_expr(e, funcs, type_info, &shadowed, &local_aliases, out);
             }
             StmtKind::FieldAssign(base, field, val) => {
                 out.writes_collection = true;
                 if let ExprKind::Var(root) = &base.kind {
                     if !shadowed.contains(root) {
                         out.fields.entry(root.clone()).or_default().insert(field.clone());
+                    } else if let Some(roots) = local_aliases.get(root) {
+                        for r in roots {
+                            out.whole.insert(r.clone());
+                        }
                     }
                 } else if let Some(root) = root_var_of_expr(base) {
                     if !shadowed.contains(&root) {
                         out.rebinds.insert(root.clone());
                         out.whole.insert(root);
+                    } else if let Some(roots) = local_aliases.get(&root) {
+                        for r in roots {
+                            out.whole.insert(r.clone());
+                        }
                     }
                 }
-                collect_modified_in_expr(base, funcs, type_info, &shadowed, out);
-                collect_modified_in_expr(val, funcs, type_info, &shadowed, out);
+                collect_modified_in_expr(base, funcs, type_info, &shadowed, &local_aliases, out);
+                collect_modified_in_expr(val, funcs, type_info, &shadowed, &local_aliases, out);
             }
             StmtKind::IndexAssign(base, idx, val) => {
                 out.writes_collection = true;
                 if let ExprKind::Var(root) = &base.kind {
-                    if !shadowed.contains(root) {
-                        out.indices_only.insert(root.clone());
-                    }
+                    mark_mutated_root(root, false, &shadowed, &local_aliases, out);
                 } else if let ExprKind::Field(inner, field) = &base.kind {
                     if let ExprKind::Var(root) = &inner.kind {
                         if !shadowed.contains(root) {
                             out.field_indices_only.entry(root.clone()).or_default().insert(field.clone());
+                        } else if let Some(roots) = local_aliases.get(root) {
+                            for r in roots {
+                                out.whole.insert(r.clone());
+                            }
                         }
                     } else if let Some(root) = root_var_of_expr(base) {
-                        if !shadowed.contains(&root) {
-                            out.whole.insert(root);
-                        }
+                        mark_mutated_root(&root, true, &shadowed, &local_aliases, out);
                     }
                 } else if let Some(root) = root_var_of_expr(base) {
-                    if !shadowed.contains(&root) {
-                        out.whole.insert(root);
-                    }
+                    mark_mutated_root(&root, true, &shadowed, &local_aliases, out);
                 }
-                collect_modified_in_expr(base, funcs, type_info, &shadowed, out);
-                collect_modified_in_expr(idx, funcs, type_info, &shadowed, out);
-                collect_modified_in_expr(val, funcs, type_info, &shadowed, out);
+                collect_modified_in_expr(base, funcs, type_info, &shadowed, &local_aliases, out);
+                collect_modified_in_expr(idx, funcs, type_info, &shadowed, &local_aliases, out);
+                collect_modified_in_expr(val, funcs, type_info, &shadowed, &local_aliases, out);
             }
             StmtKind::CompoundAssign(target, _, val) => {
                 match target {
@@ -1793,108 +2076,208 @@ fn collect_modified_vars(
                         if let ExprKind::Var(root) = &base.kind {
                             if !shadowed.contains(root) {
                                 out.fields.entry(root.clone()).or_default().insert(field.clone());
+                            } else if let Some(roots) = local_aliases.get(root) {
+                                for r in roots {
+                                    out.whole.insert(r.clone());
+                                }
                             }
                         } else if let Some(root) = root_var_of_expr(base) {
                             if !shadowed.contains(&root) {
                                 out.rebinds.insert(root.clone());
                                 out.whole.insert(root);
+                            } else if let Some(roots) = local_aliases.get(&root) {
+                                for r in roots {
+                                    out.whole.insert(r.clone());
+                                }
                             }
                         }
-                        collect_modified_in_expr(base, funcs, type_info, &shadowed, out);
+                        collect_modified_in_expr(base, funcs, type_info, &shadowed, &local_aliases, out);
                     }
                     CompoundTarget::Index(base, idx) => {
                         out.writes_collection = true;
                         if let ExprKind::Var(root) = &base.kind {
-                            if !shadowed.contains(root) {
-                                out.indices_only.insert(root.clone());
-                            }
+                            mark_mutated_root(root, false, &shadowed, &local_aliases, out);
                         } else if let ExprKind::Field(inner, field) = &base.kind {
                             if let ExprKind::Var(root) = &inner.kind {
                                 if !shadowed.contains(root) {
                                     out.field_indices_only.entry(root.clone()).or_default().insert(field.clone());
+                                } else if let Some(roots) = local_aliases.get(root) {
+                                    for r in roots {
+                                        out.whole.insert(r.clone());
+                                    }
                                 }
                             } else if let Some(root) = root_var_of_expr(base) {
-                                if !shadowed.contains(&root) {
-                                    out.whole.insert(root);
-                                }
+                                mark_mutated_root(&root, true, &shadowed, &local_aliases, out);
                             }
                         } else if let Some(root) = root_var_of_expr(base) {
-                            if !shadowed.contains(&root) {
-                                out.whole.insert(root);
-                            }
+                            mark_mutated_root(&root, true, &shadowed, &local_aliases, out);
                         }
-                        collect_modified_in_expr(base, funcs, type_info, &shadowed, out);
-                        collect_modified_in_expr(idx, funcs, type_info, &shadowed, out);
+                        collect_modified_in_expr(base, funcs, type_info, &shadowed, &local_aliases, out);
+                        collect_modified_in_expr(idx, funcs, type_info, &shadowed, &local_aliases, out);
                     }
                 }
-                collect_modified_in_expr(val, funcs, type_info, &shadowed, out);
+                collect_modified_in_expr(val, funcs, type_info, &shadowed, &local_aliases, out);
             }
             StmtKind::If(c, t, e) => {
-                collect_modified_in_expr(c, funcs, type_info, &shadowed, out);
-                collect_modified_vars(t, funcs, type_info, &shadowed, out);
-                collect_modified_vars(e, funcs, type_info, &shadowed, out);
+                collect_modified_in_expr(c, funcs, type_info, &shadowed, &local_aliases, out);
+                collect_modified_vars_inner(t, funcs, type_info, &shadowed, &local_aliases, out);
+                collect_modified_vars_inner(e, funcs, type_info, &shadowed, &local_aliases, out);
             }
             StmtKind::While(c, _, b) => {
-                collect_modified_in_expr(c, funcs, type_info, &shadowed, out);
-                collect_modified_vars(b, funcs, type_info, &shadowed, out);
+                collect_modified_in_expr(c, funcs, type_info, &shadowed, &local_aliases, out);
+                collect_modified_vars_inner(b, funcs, type_info, &shadowed, &local_aliases, out);
             }
             StmtKind::WhileLet { pat, expr, body } => {
-                collect_modified_in_expr(expr, funcs, type_info, &shadowed, out);
+                collect_modified_in_expr(expr, funcs, type_info, &shadowed, &local_aliases, out);
+                let mut scrut_roots = HashSet::new();
+                expr_outer_roots(expr, type_info, &shadowed, &local_aliases, &mut scrut_roots);
                 let mut inner = shadowed.clone();
+                let mut inner_aliases = local_aliases.clone();
                 if let Pattern::Variant(_, _, binds) = pat {
                     for b in binds {
                         if b != "_" {
                             inner.insert(b.clone());
+                            if !scrut_roots.is_empty() {
+                                inner_aliases.insert(b.clone(), scrut_roots.clone());
+                            } else {
+                                inner_aliases.remove(b);
+                            }
                         }
                     }
                 }
-                collect_modified_vars(body, funcs, type_info, &inner, out);
+                collect_modified_vars_inner(body, funcs, type_info, &inner, &inner_aliases, out);
             }
-            StmtKind::For(var, it, b) => {
-                collect_modified_in_expr(it, funcs, type_info, &shadowed, out);
+            StmtKind::For(var, it, invs, b) => {
+                collect_modified_in_expr(it, funcs, type_info, &shadowed, &local_aliases, out);
+                let mut it_roots = HashSet::new();
+                expr_outer_roots(it, type_info, &shadowed, &local_aliases, &mut it_roots);
                 let mut inner = shadowed.clone();
+                let mut inner_aliases = local_aliases.clone();
                 inner.insert(var.clone());
-                collect_modified_vars(b, funcs, type_info, &inner, out);
+                if !it_roots.is_empty() {
+                    inner_aliases.insert(var.clone(), it_roots);
+                } else {
+                    inner_aliases.remove(var);
+                }
+                for inv in invs {
+                    collect_modified_in_expr(inv, funcs, type_info, &inner, &inner_aliases, out);
+                }
+                collect_modified_vars_inner(b, funcs, type_info, &inner, &inner_aliases, out);
             }
             StmtKind::ForRange(var, st, en, _, _, b) => {
-                collect_modified_in_expr(st, funcs, type_info, &shadowed, out);
-                collect_modified_in_expr(en, funcs, type_info, &shadowed, out);
+                collect_modified_in_expr(st, funcs, type_info, &shadowed, &local_aliases, out);
+                collect_modified_in_expr(en, funcs, type_info, &shadowed, &local_aliases, out);
                 let mut inner = shadowed.clone();
+                let mut inner_aliases = local_aliases.clone();
                 inner.insert(var.clone());
-                collect_modified_vars(b, funcs, type_info, &inner, out);
+                inner_aliases.remove(var);
+                collect_modified_vars_inner(b, funcs, type_info, &inner, &inner_aliases, out);
             }
             StmtKind::Spawn(name, args) => {
-                collect_call_effects(name, None, args, funcs, &shadowed, out);
+                collect_call_effects(name, None, args, funcs, &shadowed, &local_aliases, out);
                 for arg in args {
-                    collect_modified_in_expr(&arg.expr, funcs, type_info, &shadowed, out);
+                    collect_modified_in_expr(&arg.expr, funcs, type_info, &shadowed, &local_aliases, out);
                 }
             }
-            StmtKind::Arena(b) | StmtKind::Scope(b) | StmtKind::Defer(b) => {
-                collect_modified_vars(b, funcs, type_info, &shadowed, out);
+            StmtKind::Arena(b) | StmtKind::Scope(b) | StmtKind::Defer(b) | StmtKind::Block(b) => {
+                collect_modified_vars_inner(b, funcs, type_info, &shadowed, &local_aliases, out);
+            }
+            StmtKind::Handle(_, provider, b) => {
+                collect_modified_in_expr(provider, funcs, type_info, &shadowed, &local_aliases, out);
+                collect_modified_vars_inner(b, funcs, type_info, &shadowed, &local_aliases, out);
             }
             StmtKind::Lock { mutex, binding, body, .. } => {
-                collect_modified_in_expr(mutex, funcs, type_info, &shadowed, out);
+                collect_modified_in_expr(mutex, funcs, type_info, &shadowed, &local_aliases, out);
                 let mut inner = shadowed.clone();
+                let mut inner_aliases = local_aliases.clone();
                 inner.insert(binding.clone());
-                collect_modified_vars(body, funcs, type_info, &inner, out);
+                inner_aliases.remove(binding);
+                collect_modified_vars_inner(body, funcs, type_info, &inner, &inner_aliases, out);
             }
             StmtKind::Match(scrut, arms) => {
-                collect_modified_in_expr(scrut, funcs, type_info, &shadowed, out);
+                collect_modified_in_expr(scrut, funcs, type_info, &shadowed, &local_aliases, out);
+                let mut scrut_roots = HashSet::new();
+                expr_outer_roots(scrut, type_info, &shadowed, &local_aliases, &mut scrut_roots);
                 for arm in arms {
                     let mut arm_shadowed = shadowed.clone();
+                    let mut arm_aliases = local_aliases.clone();
                     if let Pattern::Variant(_, _, binds) = &arm.pattern {
                         for b in binds {
                             if b != "_" {
                                 arm_shadowed.insert(b.clone());
+                                if !scrut_roots.is_empty() {
+                                    arm_aliases.insert(b.clone(), scrut_roots.clone());
+                                } else {
+                                    arm_aliases.remove(b);
+                                }
                             }
                         }
                     }
-                    collect_modified_vars(&arm.body, funcs, type_info, &arm_shadowed, out);
+                    collect_modified_vars_inner(&arm.body, funcs, type_info, &arm_shadowed, &arm_aliases, out);
                 }
             }
             _ => {}
         }
     }
+}
+
+fn check_loop_mutations_covered(
+    arr_mark: usize,
+    len_mark: usize,
+    pre_env: &SymEnv,
+    _modified: &[String],
+    mods: &LoopModInfo,
+    synced_slots: &BTreeMap<usize, Type>,
+    ctx: &ProveCtx,
+    line: usize,
+) -> Result<(), String> {
+    if ctx.array_mutations.len() == arr_mark && ctx.array_len_mutations.len() == len_mark {
+        return Ok(());
+    }
+    for frame in &pre_env.frames {
+        for (name, val) in frame {
+            let mut slots = Vec::new();
+            collect_array_slots(val, &mut Vec::new(), &mut slots);
+            for (path, ty, origins) in slots {
+                let slot_synced = origins.len() == 1
+                    && origins
+                        .iter()
+                        .all(|o| matches!(o, AliasOrigin::Fresh(id) if synced_slots.contains_key(id)));
+                let field_whole = matches!(
+                    path.first(),
+                    Some(AccessSeg::Field(f)) if mods.fields.get(name).is_some_and(|fs| fs.contains(f))
+                );
+                let field_idx = path.len() == 1
+                    && matches!(
+                        path.first(),
+                        Some(AccessSeg::Field(f)) if mods.field_indices_only.get(name).is_some_and(|fs| fs.contains(f))
+                    );
+                let len_covered = mods.whole.contains(name) || field_whole || slot_synced;
+                let data_covered = len_covered || mods.indices_only.contains(name) || field_idx;
+                if !len_covered
+                    && ctx.array_len_mutations.len() != len_mark
+                    && ctx.array_len_mutations[len_mark..]
+                        .iter()
+                        .any(|(other_ty, other_origins)| origins_may_alias(origins, ty, other_origins, other_ty))
+                {
+                    return Err(format!(
+                        "proof_unsupported: loop at line {line} resizes `{name}` through an untracked alias"
+                    ));
+                }
+                if !data_covered
+                    && ctx.array_mutations.len() != arr_mark
+                    && ctx.array_mutations[arr_mark..]
+                        .iter()
+                        .any(|(other_ty, other_origins)| origins_may_alias(origins, ty, other_origins, other_ty))
+                {
+                    return Err(format!(
+                        "proof_unsupported: loop at line {line} mutates `{name}` through an untracked alias"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn fn_modifications(func: &FuncDef, ctx: &ProveCtx) -> LoopModInfo {
@@ -1940,6 +2323,156 @@ fn fn_mutates_collections(func: &FuncDef, ctx: &ProveCtx, visited: &mut HashSet<
     })
 }
 
+fn val_all_arena_id_exact(val: &SymVal, id: usize, in_inv_struct: bool, ctx: &ProveCtx) -> bool {
+    match val {
+        SymVal::Array { origins, .. } => {
+            if origins.contains(&AliasOrigin::Fresh(id)) {
+                !in_inv_struct && origins.len() == 1
+            } else {
+                true
+            }
+        }
+        SymVal::Struct(sname, fields) => {
+            let has_inv = in_inv_struct
+                || ctx.structs.get(sname.as_str()).is_some_and(|sd| !sd.invariants.is_empty());
+            fields.values().all(|fv| val_all_arena_id_exact(fv, id, has_inv, ctx))
+        }
+        SymVal::Tuple(elems) => elems.iter().all(|ev| val_all_arena_id_exact(ev, id, in_inv_struct, ctx)),
+        SymVal::Enum { payloads, .. } => payloads
+            .iter()
+            .all(|p| p.iter().all(|fv| val_all_arena_id_exact(fv, id, in_inv_struct, ctx))),
+        _ => true,
+    }
+}
+
+fn can_sync_arena_slot(env: &SymEnv, id: usize, ctx: &ProveCtx) -> bool {
+    env.frames
+        .iter()
+        .all(|frame| frame.values().all(|v| val_all_arena_id_exact(v, id, false, ctx)))
+}
+
+fn sync_arena_slot_in_val(val: &mut SymVal, id: usize, new_data: &SymArrayData, new_len: &str) {
+    match val {
+        SymVal::Array { data, len, origins, .. } => {
+            if origins.len() == 1 && origins.contains(&AliasOrigin::Fresh(id)) {
+                *data = new_data.clone();
+                *len = new_len.to_string();
+            }
+        }
+        SymVal::Struct(_, fields) => {
+            for fv in fields.values_mut() {
+                sync_arena_slot_in_val(fv, id, new_data, new_len);
+            }
+        }
+        SymVal::Tuple(elems) => {
+            for ev in elems {
+                sync_arena_slot_in_val(ev, id, new_data, new_len);
+            }
+        }
+        SymVal::Enum { payloads, .. } => {
+            for p in payloads {
+                for fv in p {
+                    sync_arena_slot_in_val(fv, id, new_data, new_len);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sync_arena_slot_in_env(env: &mut SymEnv, id: usize, new_data: &SymArrayData, new_len: &str) {
+    for frame in &mut env.frames {
+        for val in frame.values_mut() {
+            sync_arena_slot_in_val(val, id, new_data, new_len);
+        }
+    }
+}
+
+fn val_uses_any_arena_slot(val: &SymVal, slot_ids: &BTreeMap<usize, Type>) -> bool {
+    match val {
+        SymVal::Array { origins, .. } => origins.iter().any(|o| match o {
+            AliasOrigin::Fresh(id) => slot_ids.contains_key(id),
+            _ => false,
+        }),
+        SymVal::Struct(_, fields) => fields.values().any(|fv| val_uses_any_arena_slot(fv, slot_ids)),
+        SymVal::Tuple(elems) => elems.iter().any(|ev| val_uses_any_arena_slot(ev, slot_ids)),
+        SymVal::Enum { payloads, .. } => payloads
+            .iter()
+            .any(|p| p.iter().any(|fv| val_uses_any_arena_slot(fv, slot_ids))),
+        _ => false,
+    }
+}
+
+fn havoc_loop_env(
+    tag_prefix: &str,
+    modified: &[String],
+    mods: &LoopModInfo,
+    base_env: &SymEnv,
+    target_env: &mut SymEnv,
+    ctx: &mut ProveCtx,
+) -> Result<BTreeMap<usize, Type>, String> {
+    let mut synced_slots: BTreeMap<usize, Type> = BTreeMap::new();
+    for v in modified {
+        if !mods.rebinds.contains(v) {
+            if let Some(SymVal::Array { elem_ty, origins, .. }) = base_env.get(v) {
+                if let Some(slot_id) = ProveCtx::exact_arena_slot(origins, &ctx.arena_slots) {
+                    if can_sync_arena_slot(base_env, slot_id, ctx) {
+                        synced_slots.entry(slot_id).or_insert_with(|| elem_ty.clone());
+                    }
+                }
+            }
+        }
+    }
+    for (&slot_id, elem_ty) in &synced_slots {
+        let cap = ctx.arena_slots.get(&slot_id).cloned().unwrap_or_else(|| "0".to_string());
+        let mut origins = BTreeSet::new();
+        origins.insert(AliasOrigin::Fresh(slot_id));
+        ctx.array_mutations.push((elem_ty.clone(), origins));
+        let (fresh_data, fresh_len) =
+            ctx.havoc_arena_slot(&format!("{tag_prefix}$slot${slot_id}"), elem_ty, &cap)?;
+        sync_arena_slot_in_env(target_env, slot_id, &fresh_data, &fresh_len);
+    }
+    for v in modified {
+        if !mods.rebinds.contains(v) {
+            if let Some(SymVal::Array { origins, .. }) = base_env.get(v) {
+                if ProveCtx::exact_arena_slot(origins, &ctx.arena_slots)
+                    .is_some_and(|id| synced_slots.contains_key(&id))
+                {
+                    continue;
+                }
+            }
+        }
+        let cur = target_env.get(v).unwrap().clone();
+        let fresh = havoc_var(tag_prefix, v, &cur, mods, base_env, ctx)?;
+        target_env.assign(v, fresh)?;
+    }
+    Ok(synced_slots)
+}
+
+fn merge_loop_exit_env(
+    env: &mut SymEnv,
+    pre_env: &SymEnv,
+    exit_env: &SymEnv,
+    non_empty: &str,
+    modified: &[String],
+    synced_slots: &BTreeMap<usize, Type>,
+) -> Result<(), String> {
+    let mod_set: HashSet<&str> = modified.iter().map(String::as_str).collect();
+    for i in 0..env.frames.len().min(pre_env.frames.len()).min(exit_env.frames.len()) {
+        let keys: Vec<String> = pre_env.frames[i].keys().cloned().collect();
+        for k in keys {
+            let pre_v = &pre_env.frames[i][&k];
+            if mod_set.contains(k.as_str()) || val_uses_any_arena_slot(pre_v, synced_slots) {
+                if let Some(exit_v) = exit_env.frames[i].get(&k) {
+                    let merged = SymVal::ite(non_empty, exit_v, pre_v)?;
+                    env.frames[i].insert(k, merged);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn havoc_var(
     tag_prefix: &str,
     name: &str,
@@ -1965,6 +2498,14 @@ fn havoc_var(
                 origins: origins.clone(),
             });
         }
+        if let SymVal::FixedArray { len, elem_ty, .. } = cur {
+            let new_data = ctx.declare_array_data(&format!("{tag_prefix}$v${name}"), &len.to_string(), elem_ty)?;
+            return Ok(SymVal::FixedArray {
+                data: new_data,
+                len: *len,
+                elem_ty: elem_ty.clone(),
+            });
+        }
         let ty = cur.to_type();
         let mut fresh = ctx.declare_sym(&format!("{tag_prefix}$v${name}"), &ty, true);
         preserve_array_origins(&mut fresh, cur);
@@ -1986,6 +2527,16 @@ fn havoc_var(
                                 len: len.clone(),
                                 elem_ty: elem_ty.clone(),
                                 origins: origins.clone(),
+                            },
+                        );
+                    } else if let Some(SymVal::FixedArray { len, elem_ty, .. }) = cur_fields.get(fname) {
+                        let new_data = ctx.declare_array_data(&format!("{tag_prefix}$v${name}$f${fname}"), &len.to_string(), elem_ty)?;
+                        next_fields.insert(
+                            fname.clone(),
+                            SymVal::FixedArray {
+                                data: new_data,
+                                len: *len,
+                                elem_ty: elem_ty.clone(),
                             },
                         );
                     }
@@ -2071,8 +2622,8 @@ fn has_loop_invariants(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            StmtKind::For(_, iter, body) => {
-                if expr_has_loop_invariants(iter) || has_loop_invariants(body) {
+            StmtKind::For(_, iter, invs, body) => {
+                if !invs.is_empty() || expr_has_loop_invariants(iter) || has_loop_invariants(body) {
                     return true;
                 }
             }
@@ -2375,8 +2926,9 @@ fn stmt_has_local_invariant_work(
             expr_has_local_invariant_work(expr, structs, enums, type_info)
                 || body_has_local_invariant_work(body, structs, enums, type_info)
         }
-        StmtKind::For(_, iter, body) => {
-            expr_has_local_invariant_work(iter, structs, enums, type_info)
+        StmtKind::For(_, iter, invariants, body) => {
+            !invariants.is_empty()
+                || expr_has_local_invariant_work(iter, structs, enums, type_info)
                 || body_has_local_invariant_work(body, structs, enums, type_info)
         }
         StmtKind::ForRange(_, start, end, _, invariants, body) => {
@@ -2562,6 +3114,25 @@ fn collect_value_invariants(
                 }
             }
         }
+        SymVal::FixedArray { data, len, elem_ty } => {
+            if type_has_struct_invariant(elem_ty, ctx.structs, ctx.enums) {
+                let qid = ctx.next_id();
+                let idx_var = format!("$ai_{qid}");
+                let elem = data.select(&idx_var);
+                let elem_guard = format!("(and (>= {idx_var} 0) (< {idx_var} {len}))");
+                let mut sub = Vec::new();
+                collect_value_invariants(&elem, &elem_guard, ctx, &mut sub)?;
+                for (desc, formula) in sub {
+                    let wrapped = format!("(forall (({idx_var} Int)) {formula})");
+                    let final_formula = if guard == "true" {
+                        wrapped
+                    } else {
+                        format!("(=> {guard} {wrapped})")
+                    };
+                    out.push((desc, final_formula));
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -2629,6 +3200,8 @@ fn check_lval_aliasing(
                     check_array_mutation_aliasing(env, target_frame, root, &prefix, elem_ty, origins, *line)?;
                     ctx.array_mutations.push((elem_ty.clone(), origins.clone()));
                     node = data.select(idx_smt);
+                } else if let SymVal::FixedArray { data, .. } = &node {
+                    node = data.select(idx_smt);
                 } else {
                     break;
                 }
@@ -2662,7 +3235,7 @@ fn check_lval_mutated_struct_invariants(
                 cur = cur.field(fname)?;
             }
             LvalStep::Index(idx_smt, ..) => {
-                if let SymVal::Array { data, .. } = cur {
+                if let SymVal::Array { data, .. } | SymVal::FixedArray { data, .. } = cur {
                     cur = data.select(idx_smt);
                 } else {
                     return Ok(());
@@ -2737,6 +3310,32 @@ fn update_symval_steps(
                     origins: origins.clone(),
                 })
             }
+            SymVal::FixedArray { data, len, elem_ty } => {
+                if record_overflow {
+                    let site = if rest.is_empty() && *site_expr_id > 0 && *site_stmt_ptr > 0 {
+                        ctx.make_site(*site_stmt_ptr, *site_expr_id, *line, ProofOp::SliceSet, 64, true)
+                    } else {
+                        None
+                    };
+                    ctx.push_site_obligation(
+                        format!("slice index bounds check at line {line}: {desc}"),
+                        format!("(=> {path_cond} (and (>= {idx_smt} 0) (< {idx_smt} {len})))"),
+                        site,
+                    );
+                }
+                let updated_elem = if rest.is_empty() {
+                    new_val
+                } else {
+                    let old_elem = data.select(idx_smt);
+                    update_symval_steps(&old_elem, rest, new_val, ctx, path_cond, record_overflow)?
+                };
+                let new_data = data.store(idx_smt, &updated_elem)?;
+                Ok(SymVal::FixedArray {
+                    data: new_data,
+                    len: *len,
+                    elem_ty: elem_ty.clone(),
+                })
+            }
             _ => Err(format!("index assignment at line {line} on unsupported value")),
         },
     }
@@ -2754,6 +3353,16 @@ fn read_index(
 ) -> Result<SymVal, String> {
     match base {
         SymVal::Array { data, len, .. } => {
+            if record_overflow {
+                ctx.push_site_obligation(
+                    format!("slice index bounds check at line {line}: {desc}"),
+                    format!("(=> {path_cond} (and (>= {index} 0) (< {index} {len})))"),
+                    site,
+                );
+            }
+            Ok(data.select(index))
+        }
+        SymVal::FixedArray { data, len, .. } => {
             if record_overflow {
                 ctx.push_site_obligation(
                     format!("slice index bounds check at line {line}: {desc}"),
@@ -2833,6 +3442,20 @@ fn write_resolved_lval(
         .get_with_frame(root)
         .map(|(fi, v)| (fi, v.clone()))
         .ok_or_else(|| format!("unknown var {root} in proof"))?;
+    if let [LvalStep::Index(..)] = steps {
+        if let SymVal::Array { origins, .. } = &cur {
+            if let Some(slot_id) = ProveCtx::exact_arena_slot(origins, &ctx.arena_slots) {
+                if can_sync_arena_slot(env, slot_id, ctx) {
+                    ctx.record_array_mutations(&cur);
+                    let updated = update_symval_steps(&cur, steps, new_val, ctx, path_cond, record_overflow)?;
+                    if let SymVal::Array { data, len, .. } = updated {
+                        sync_arena_slot_in_env(env, slot_id, &data, &len);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
     check_lval_aliasing(env, target_frame, root, &cur, steps, ctx)?;
     let rebind = replaces_target && (steps.is_empty()
         || matches!(steps.last(), Some(LvalStep::Field(_)))
@@ -2866,6 +3489,8 @@ fn check_mut_arg_aliasing_resolved(
             LvalStep::Index(idx_smt, ..) => {
                 if let SymVal::Array { data, elem_ty, origins, .. } = &node {
                     check_array_mutation_aliasing(env, target_frame, root, &prefix, elem_ty, origins, line)?;
+                    node = data.select(idx_smt);
+                } else if let SymVal::FixedArray { data, .. } = &node {
                     node = data.select(idx_smt);
                 } else {
                     return Ok(());
@@ -3295,6 +3920,18 @@ fn eval_binary(
                 BinOp::Implies => format!("(=> {ls} {rs})"),
                 _ => unreachable!(),
             };
+            let smt = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod)
+                && smt.len() > 96
+                && ctx.quantifier_depth == 0
+                && !smt.contains('$')
+            {
+                let sym = ctx.unique_const("e".into());
+                ctx.decls.push(format!("(declare-const {sym} Int)"));
+                ctx.bounds.push(format!("(assert (= {sym} {smt}))"));
+                sym
+            } else {
+                smt
+            };
             if record_overflow && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
                 let (lo, hi) = kind.bounds();
                 let check = format!(
@@ -3457,22 +4094,55 @@ fn eval_expr(
             };
             read_index(b, &is, expr.line, &expr.fmt_clean(), ctx, path_cond, record_overflow, site)
         }
-        ExprKind::ListLit(items, _) => {
+        ExprKind::ListLit(items, repeat) => {
             let list_ty = ctx.type_info.expr_type(expr.id).clone();
-            let elem_ty = match list_ty {
-                Type::List(inner) => inner.as_ref().clone(),
-                _ => Type::I64,
-            };
-            let len_str = items.len().to_string();
-            let lid = ctx.next_id();
-            let mut data = ctx.declare_array_data(&format!("$list_{lid}"), &len_str, &elem_ty)?;
-            let vals = eval_captured_exprs(items, env, old_env, ctx, path_cond, in_spec, record_overflow, "later list element")?;
-            for (i, value) in vals.iter().enumerate() {
-                data = data.store(&i.to_string(), value)?;
+            match list_ty {
+                Type::Array(inner, count) => {
+                    let elem_ty = inner.as_ref().clone();
+                    if count == 0 || count > 65536 {
+                        return Err(format!("fixed array length {count} exceeds the proof bound"));
+                    }
+                    if let Some(rep_count) = *repeat {
+                        if rep_count != count || items.len() != 1 {
+                            return Err(format!("fixed array repeat literal at line {} cannot be modeled", expr.line));
+                        }
+                        let v = eval_expr(&items[0], env, old_env, ctx, path_cond, in_spec, record_overflow)?;
+                        if v.to_type() != elem_ty {
+                            return Err(format!("fixed array repeat element type mismatch at line {}", expr.line));
+                        }
+                        let data = SymArrayData::from_const(&v)?;
+                        return Ok(SymVal::FixedArray { data, len: count, elem_ty });
+                    }
+                    if items.len() != count {
+                        return Err(format!("fixed array literal has {} elements, expected {count}", items.len()));
+                    }
+                    let len_str = count.to_string();
+                    let lid = ctx.next_id();
+                    let mut data = ctx.declare_array_data(&format!("$arr_{lid}"), &len_str, &elem_ty)?;
+                    let vals = eval_captured_exprs(items, env, old_env, ctx, path_cond, in_spec, record_overflow, "later array element")?;
+                    for (i, value) in vals.iter().enumerate() {
+                        data = data.store(&i.to_string(), value)?;
+                    }
+                    Ok(SymVal::FixedArray { data, len: count, elem_ty })
+                }
+                Type::List(inner) => {
+                    if repeat.is_some() {
+                        return Err(format!("repeat list literal at line {} cannot be modeled", expr.line));
+                    }
+                    let elem_ty = inner.as_ref().clone();
+                    let len_str = items.len().to_string();
+                    let lid = ctx.next_id();
+                    let mut data = ctx.declare_array_data(&format!("$list_{lid}"), &len_str, &elem_ty)?;
+                    let vals = eval_captured_exprs(items, env, old_env, ctx, path_cond, in_spec, record_overflow, "later list element")?;
+                    for (i, value) in vals.iter().enumerate() {
+                        data = data.store(&i.to_string(), value)?;
+                    }
+                    let mut origins = BTreeSet::new();
+                    origins.insert(AliasOrigin::Fresh(lid));
+                    Ok(SymVal::Array { data, len: len_str, elem_ty, origins })
+                }
+                _ => Err(format!("list literal at line {} cannot be modeled", expr.line)),
             }
-            let mut origins = BTreeSet::new();
-            origins.insert(AliasOrigin::Fresh(lid));
-            Ok(SymVal::Array { data, len: len_str, elem_ty, origins })
         }
         ExprKind::TupleLit(items) => {
             let vals = eval_captured_exprs(items, env, old_env, ctx, path_cond, in_spec, record_overflow, "later tuple element")?;
@@ -3515,7 +4185,7 @@ fn eval_expr(
             let mut body_mods = LoopModInfo::default();
             let mut body_shadowed = HashSet::new();
             body_shadowed.insert(var.clone());
-            collect_modified_in_expr(body, ctx.funcs, ctx.type_info, &body_shadowed, &mut body_mods);
+            collect_modified_in_expr(body, ctx.funcs, ctx.type_info, &body_shadowed, &HashMap::new(), &mut body_mods);
             if !body_mods.whole.is_empty()
                 || !body_mods.rebinds.is_empty()
                 || !body_mods.mut_call_args.is_empty()
@@ -3656,13 +4326,31 @@ fn eval_expr(
                 }
             }
             if let ExprKind::Var(ename) = &base.kind {
-                if ename == "arena" && (method == "slice" || method == "alloc") {
-                    if args.len() != 2 {
-                        return Err("proof_unsupported: arena allocation".into());
+                if ename == "arena" && method == "list" {
+                    if in_spec {
+                        return Err(format!("proof_unsupported: arena allocation in specification at line {}", expr.line));
                     }
-                    let len_v = eval_expr(&args[0].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
+                    if args.len() != 1 {
+                        return Err("proof_unsupported: arena.list arity".into());
+                    }
+                    let cap_v = eval_expr(&args[0].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
+                    let cap = cap_v.as_scalar()?.to_string();
+                    ctx.set_watches(env);
+                    ctx.push_obligation(
+                        format!("arena capacity check at line {}: {}", expr.line, expr.fmt_clean()),
+                        format!("(=> {path_cond} (>= {cap} 0))"),
+                    );
+                    let elem_ty = match ctx.type_info.expr_type(expr.id).clone() {
+                        Type::List(inner) => inner.as_ref().clone(),
+                        _ => return Err(format!("arena.list at line {} has unsupported type", expr.line)),
+                    };
+                    let lid = ctx.next_id();
+                    return ctx.declare_arena_list(&format!("$arena{lid}"), &elem_ty, cap);
+                }
+                if ename == "arena" && method == "slice" {
+                    let ls_v = eval_expr(&args[0].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
+                    let ls = ls_v.as_scalar()?.to_string();
                     let init_v = eval_expr(&args[1].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
-                    let ls = len_v.as_scalar()?.to_string();
                     if record_overflow {
                         ctx.push_obligation(
                             format!("slice length non-negative check at line {}: {}", expr.line, expr.fmt_clean()),
@@ -3670,12 +4358,15 @@ fn eval_expr(
                         );
                     }
                     let elem_ty = init_v.to_type();
+                    if IntKind::from_type(&elem_ty).is_none() {
+                        return Err(format!("arena slice element type {} is not supported in Z3 proofs", elem_ty.display()));
+                    }
                     let data = SymArrayData::from_const(&init_v)?;
                     let mut origins = BTreeSet::new();
                     origins.insert(AliasOrigin::Fresh(ctx.next_id()));
                     return Ok(SymVal::Array { data, len: ls, elem_ty, origins });
                 }
-                if ename == "arena" && method == "list" {
+                if ename == "arena" && method == "alloc" {
                     return Err("proof_unsupported: arena allocation".into());
                 }
                 if ename == "Option" {
@@ -3727,12 +4418,58 @@ fn eval_expr(
                         return Err("proof_unsupported: push argument rebinds target collection".into());
                     }
                     ctx.check_captured_unmutated(mark, &captured, "push argument")?;
+                    let exact_slot = ProveCtx::exact_arena_slot(&origins, &ctx.arena_slots);
+                    if exact_slot.is_none() && ProveCtx::arena_id_of(&origins, &ctx.arena_slots).is_some() {
+                        return Err(format!("proof_unsupported: push to ambiguously aliased arena list at line {}", expr.line));
+                    }
+                    let synced_slot = exact_slot.filter(|&id| can_sync_arena_slot(env, id, ctx));
+                    if let Some(slot_id) = synced_slot {
+                        if !steps.is_empty() {
+                            let (target_frame, cur) = env
+                                .get_with_frame(&root)
+                                .map(|(fi, v)| (fi, v.clone()))
+                                .ok_or_else(|| format!("unknown var {root} in proof"))?;
+                            check_lval_aliasing(env, target_frame, &root, &cur, &steps, ctx)?;
+                        }
+                        ctx.record_array_mutations(&captured);
+                        ctx.record_array_len_mutations(&captured);
+                        ctx.set_watches(env);
+                        if record_overflow {
+                            ctx.push_obligation(
+                                format!("slice length bound check at line {}: {}", expr.line, expr.fmt_clean()),
+                                format!("(=> {path_cond} (< {len} {}))", smt_int(i64::MAX as i128)),
+                            );
+                        }
+                        let cap = ctx.arena_slots.get(&slot_id).cloned().unwrap_or_else(|| "0".to_string());
+                        ctx.push_obligation(
+                            format!("arena capacity check at line {}: {}", expr.line, expr.fmt_clean()),
+                            format!("(=> {path_cond} (< {len} {cap}))"),
+                        );
+                        let new_data = data.store(&len, &v)?;
+                        let new_len = format!("(+ {len} 1)");
+                        sync_arena_slot_in_env(env, slot_id, &new_data, &new_len);
+                        if record_overflow && !ctx.defer_write_invariants && steps.iter().any(|s| matches!(s, LvalStep::Field(_))) {
+                            if let Some(updated_root) = env.get(&root).cloned() {
+                                check_lval_mutated_struct_invariants(&updated_root, &steps, base.line, ctx, path_cond)?;
+                            }
+                        }
+                        return Ok(SymVal::Int("0".into(), IntKind::I64));
+                    }
                     check_mut_arg_aliasing_resolved(&root, &steps, env, expr.line)?;
                     ctx.record_array_mutations(&captured);
+                    ctx.record_array_len_mutations(&captured);
                     if record_overflow {
                         ctx.push_obligation(
                             format!("slice length bound check at line {}: {}", expr.line, expr.fmt_clean()),
                             format!("(=> {path_cond} (< {len} {}))", smt_int(i64::MAX as i128)),
+                        );
+                    }
+                    if let Some(slot_id) = exact_slot {
+                        ctx.set_watches(env);
+                        let cap = ctx.arena_slots.get(&slot_id).cloned().unwrap_or_else(|| "0".to_string());
+                        ctx.push_obligation(
+                            format!("arena capacity check at line {}: {}", expr.line, expr.fmt_clean()),
+                            format!("(=> {path_cond} (< {len} {cap}))"),
                         );
                     }
                     let new_data = data.store(&len, &v)?;
@@ -3746,8 +4483,12 @@ fn eval_expr(
             let mark = ctx.array_mutations.len();
             match (b, method.as_str()) {
                 (SymVal::Array { len, .. }, "len") => Ok(SymVal::Int(len, IntKind::I64)),
+                (SymVal::FixedArray { len, .. }, "len") => Ok(SymVal::Int(len.to_string(), IntKind::I64)),
                 (SymVal::Str { len, .. }, "len") => Ok(SymVal::Int(len, IntKind::I64)),
                 (SymVal::Array { len, .. }, "is_empty") => Ok(SymVal::Bool(format!("(= {len} 0)"))),
+                (SymVal::FixedArray { len, .. }, "is_empty") => {
+                    Ok(SymVal::Bool(if len == 0 { "true".into() } else { "false".into() }))
+                }
                 (SymVal::Str { len, .. }, "is_empty") => Ok(SymVal::Bool(format!("(= {len} 0)"))),
                 (v @ SymVal::Str { .. }, "slice") => {
                     let lo_v = eval_expr(&args[0].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
@@ -3809,6 +4550,7 @@ fn eval_expr(
                 let a = eval_expr(&args[0].expr, env, old_env, ctx, path_cond, in_spec, record_overflow)?;
                 match a {
                     SymVal::Array { len, .. } => return Ok(SymVal::Int(len, IntKind::I64)),
+                    SymVal::FixedArray { len, .. } => return Ok(SymVal::Int(len.to_string(), IntKind::I64)),
                     SymVal::Str { len, .. } => return Ok(SymVal::Int(len, IntKind::I64)),
                     _ => {}
                 }
@@ -3931,6 +4673,7 @@ fn eval_expr(
                 Some(v) => v,
                 None => match &b {
                     SymVal::Array { len, .. } => SymVal::Int(len.clone(), IntKind::I64),
+                    SymVal::FixedArray { len, .. } => SymVal::Int(len.to_string(), IntKind::I64),
                     SymVal::Str { len, .. } => SymVal::Int(len.clone(), IntKind::I64),
                     _ => SymVal::Int("0".into(), IntKind::I64),
                 },
@@ -3940,8 +4683,10 @@ fn eval_expr(
             }
             let lo = lo_v.as_scalar()?.to_string();
             let hi = hi_v.as_scalar()?.to_string();
-            let SymVal::Array { data, len, elem_ty, .. } = b else {
-                return Err(format!("slice range on unsupported value at line {}", expr.line));
+            let (data, len, elem_ty) = match b {
+                SymVal::Array { data, len, elem_ty, .. } => (data, len, elem_ty),
+                SymVal::FixedArray { data, len, elem_ty } => (data, len.to_string(), elem_ty),
+                _ => return Err(format!("slice range on unsupported value at line {}", expr.line)),
             };
             if record_overflow {
                 ctx.push_obligation(
@@ -4132,6 +4877,587 @@ fn match_pattern(
             _ => Err(format!("variant pattern `{vname}` on non-enum value")),
         },
     }
+}
+
+fn expr_mentions_var(expr: &Expr, target: &str) -> bool {
+    match &expr.kind {
+        ExprKind::Var(name) => name == target,
+        ExprKind::Unary(_, e) | ExprKind::Field(e, _) | ExprKind::Try(e) | ExprKind::Old(e) => {
+            expr_mentions_var(e, target)
+        }
+        ExprKind::Binary(_, l, r) | ExprKind::Pipe(l, r) | ExprKind::Index(l, r) => {
+            expr_mentions_var(l, target) || expr_mentions_var(r, target)
+        }
+        ExprKind::If(c, t, e) => {
+            expr_mentions_var(c, target)
+                || expr_mentions_var(t, target)
+                || e.as_ref().is_some_and(|x| expr_mentions_var(x, target))
+        }
+        ExprKind::Slice(b, lo, hi) => {
+            expr_mentions_var(b, target)
+                || lo.as_ref().is_some_and(|e| expr_mentions_var(e, target))
+                || hi.as_ref().is_some_and(|e| expr_mentions_var(e, target))
+        }
+        ExprKind::Call(_, _, args) => args.iter().any(|a| expr_mentions_var(&a.expr, target)),
+        ExprKind::MethodCall(b, _, args) => {
+            expr_mentions_var(b, target) || args.iter().any(|a| expr_mentions_var(&a.expr, target))
+        }
+        ExprKind::StructLit(_, _, fields) => fields.iter().any(|(_, v)| expr_mentions_var(v, target)),
+        ExprKind::ListLit(items, _) | ExprKind::TupleLit(items) => {
+            items.iter().any(|e| expr_mentions_var(e, target))
+        }
+        ExprKind::MapLit(pairs) => pairs
+            .iter()
+            .any(|(k, v)| expr_mentions_var(k, target) || expr_mentions_var(v, target)),
+        ExprKind::Interp(parts) => parts.iter().any(|p| match p {
+            InterpPart::Expr(e) => expr_mentions_var(e, target),
+            InterpPart::Text(_) => false,
+        }),
+        ExprKind::Quantifier { var, start, end, body, .. } => {
+            expr_mentions_var(start, target)
+                || expr_mentions_var(end, target)
+                || (var != target && expr_mentions_var(body, target))
+        }
+        ExprKind::Lambda(params, body) => {
+            !params.iter().any(|p| p == target) && expr_mentions_var(body, target)
+        }
+        ExprKind::Match(scrut, arms) => {
+            expr_mentions_var(scrut, target)
+                || arms.iter().any(|arm| {
+                    let shadowed = matches!(
+                        &arm.pattern,
+                        Pattern::Variant(_, _, binds) if binds.iter().any(|b| b == target)
+                    );
+                    if shadowed {
+                        false
+                    } else {
+                        stmts_mention_var(&arm.stmts, target)
+                            || arm.value.as_ref().is_some_and(|v| expr_mentions_var(v, target))
+                    }
+                })
+        }
+        ExprKind::Lock { mutex, binding, stmts, value, .. } => {
+            expr_mentions_var(mutex, target)
+                || (binding != target
+                    && (stmts_mention_var(stmts, target)
+                        || value.as_ref().is_some_and(|v| expr_mentions_var(v, target))))
+        }
+        _ => false,
+    }
+}
+
+fn stmts_mention_var(stmts: &[Stmt], target: &str) -> bool {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Let(n, _, _, e) | StmtKind::ScopedLet(n, _, _, e) => {
+                if expr_mentions_var(e, target) {
+                    return true;
+                }
+                if n == target {
+                    return false;
+                }
+            }
+            StmtKind::LetTuple(binds, _, e) => {
+                if expr_mentions_var(e, target) {
+                    return true;
+                }
+                if binds.iter().any(|b| b.name == target) {
+                    return false;
+                }
+            }
+            StmtKind::Assign(n, e) => {
+                if n == target || expr_mentions_var(e, target) {
+                    return true;
+                }
+            }
+            StmtKind::FieldAssign(b, _, v) => {
+                if expr_mentions_var(b, target) || expr_mentions_var(v, target) {
+                    return true;
+                }
+            }
+            StmtKind::IndexAssign(b, i, v) => {
+                if expr_mentions_var(b, target)
+                    || expr_mentions_var(i, target)
+                    || expr_mentions_var(v, target)
+                {
+                    return true;
+                }
+            }
+            StmtKind::CompoundAssign(t, _, rhs) => {
+                let hit = match t {
+                    CompoundTarget::Var(n) => n == target,
+                    CompoundTarget::Field(b, _) => expr_mentions_var(b, target),
+                    CompoundTarget::Index(b, i) => {
+                        expr_mentions_var(b, target) || expr_mentions_var(i, target)
+                    }
+                };
+                if hit || expr_mentions_var(rhs, target) {
+                    return true;
+                }
+            }
+            StmtKind::Expr(e) | StmtKind::Assert(e) | StmtKind::Return(Some(e)) => {
+                if expr_mentions_var(e, target) {
+                    return true;
+                }
+            }
+            StmtKind::If(c, t, e) => {
+                if expr_mentions_var(c, target)
+                    || stmts_mention_var(t, target)
+                    || stmts_mention_var(e, target)
+                {
+                    return true;
+                }
+            }
+            StmtKind::While(c, invs, b) => {
+                if expr_mentions_var(c, target)
+                    || invs.iter().any(|i| expr_mentions_var(i, target))
+                    || stmts_mention_var(b, target)
+                {
+                    return true;
+                }
+            }
+            StmtKind::ForRange(v, s, e, _, invs, b) => {
+                if expr_mentions_var(s, target)
+                    || expr_mentions_var(e, target)
+                    || (v != target
+                        && (invs.iter().any(|i| expr_mentions_var(i, target))
+                            || stmts_mention_var(b, target)))
+                {
+                    return true;
+                }
+            }
+            StmtKind::For(v, it, invs, b) => {
+                if expr_mentions_var(it, target)
+                    || (v != target
+                        && (invs.iter().any(|i| expr_mentions_var(i, target))
+                            || stmts_mention_var(b, target)))
+                {
+                    return true;
+                }
+            }
+            StmtKind::Match(s, arms) => {
+                if expr_mentions_var(s, target)
+                    || arms.iter().any(|a| {
+                        let shadowed = matches!(
+                            &a.pattern,
+                            Pattern::Variant(_, _, binds) if binds.iter().any(|b| b == target)
+                        );
+                        !shadowed && stmts_mention_var(&a.body, target)
+                    })
+                {
+                    return true;
+                }
+            }
+            StmtKind::Arena(b) | StmtKind::Block(b) | StmtKind::Scope(b) | StmtKind::Defer(b) => {
+                if stmts_mention_var(b, target) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expr_writes_var_inner(expr: &Expr, target: &str) -> bool {
+    match &expr.kind {
+        ExprKind::Unary(_, e) | ExprKind::Field(e, _) | ExprKind::Try(e) | ExprKind::Old(e) => {
+            expr_writes_var_inner(e, target)
+        }
+        ExprKind::Binary(_, l, r) | ExprKind::Pipe(l, r) | ExprKind::Index(l, r) => {
+            expr_writes_var_inner(l, target) || expr_writes_var_inner(r, target)
+        }
+        ExprKind::If(c, t, e) => {
+            expr_writes_var_inner(c, target)
+                || expr_writes_var_inner(t, target)
+                || e.as_ref().is_some_and(|x| expr_writes_var_inner(x, target))
+        }
+        ExprKind::Slice(b, lo, hi) => {
+            expr_writes_var_inner(b, target)
+                || lo.as_ref().is_some_and(|e| expr_writes_var_inner(e, target))
+                || hi.as_ref().is_some_and(|e| expr_writes_var_inner(e, target))
+        }
+        ExprKind::Call(_, _, args) => args.iter().any(|a| expr_writes_var_inner(&a.expr, target)),
+        ExprKind::MethodCall(b, _, args) => {
+            expr_writes_var_inner(b, target)
+                || args.iter().any(|a| expr_writes_var_inner(&a.expr, target))
+        }
+        ExprKind::StructLit(_, _, fields) => fields.iter().any(|(_, v)| expr_writes_var_inner(v, target)),
+        ExprKind::ListLit(items, _) | ExprKind::TupleLit(items) => {
+            items.iter().any(|e| expr_writes_var_inner(e, target))
+        }
+        ExprKind::MapLit(pairs) => pairs
+            .iter()
+            .any(|(k, v)| expr_writes_var_inner(k, target) || expr_writes_var_inner(v, target)),
+        ExprKind::Interp(parts) => parts.iter().any(|p| match p {
+            InterpPart::Expr(e) => expr_writes_var_inner(e, target),
+            InterpPart::Text(_) => false,
+        }),
+        ExprKind::Match(scrut, arms) => {
+            expr_writes_var_inner(scrut, target)
+                || arms.iter().any(|arm| {
+                    let shadowed = matches!(
+                        &arm.pattern,
+                        Pattern::Variant(_, _, binds) if binds.iter().any(|b| b == target)
+                    );
+                    if shadowed {
+                        false
+                    } else {
+                        stmts_write_var(&arm.stmts, target)
+                            || arm.value.as_ref().is_some_and(|v| expr_writes_var_inner(v, target))
+                    }
+                })
+        }
+        ExprKind::Lock { mutex, binding, stmts, value, .. } => {
+            expr_writes_var_inner(mutex, target)
+                || (binding != target
+                    && (stmts_write_var(stmts, target)
+                        || value.as_ref().is_some_and(|v| expr_writes_var_inner(v, target))))
+        }
+        _ => false,
+    }
+}
+
+fn stmts_write_var(stmts: &[Stmt], target: &str) -> bool {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Let(n, _, _, e) | StmtKind::ScopedLet(n, _, _, e) => {
+                if expr_writes_var_inner(e, target) {
+                    return true;
+                }
+                if n == target {
+                    return false;
+                }
+            }
+            StmtKind::LetTuple(binds, _, e) => {
+                if expr_writes_var_inner(e, target) {
+                    return true;
+                }
+                if binds.iter().any(|b| b.name == target) {
+                    return false;
+                }
+            }
+            StmtKind::Assign(n, e) => {
+                if n == target || expr_writes_var_inner(e, target) {
+                    return true;
+                }
+            }
+            StmtKind::CompoundAssign(CompoundTarget::Var(n), _, rhs) => {
+                if n == target || expr_writes_var_inner(rhs, target) {
+                    return true;
+                }
+            }
+            StmtKind::CompoundAssign(_, _, rhs) => {
+                if expr_writes_var_inner(rhs, target) {
+                    return true;
+                }
+            }
+            StmtKind::FieldAssign(b, _, v) => {
+                if root_var_of_expr(b).as_deref() == Some(target)
+                    || expr_writes_var_inner(b, target)
+                    || expr_writes_var_inner(v, target)
+                {
+                    return true;
+                }
+            }
+            StmtKind::IndexAssign(b, i, v) => {
+                if root_var_of_expr(b).as_deref() == Some(target)
+                    || expr_writes_var_inner(b, target)
+                    || expr_writes_var_inner(i, target)
+                    || expr_writes_var_inner(v, target)
+                {
+                    return true;
+                }
+            }
+            StmtKind::Expr(e) | StmtKind::Assert(e) | StmtKind::Return(Some(e)) => {
+                if expr_writes_var_inner(e, target) {
+                    return true;
+                }
+            }
+            StmtKind::If(c, t, e) => {
+                if expr_writes_var_inner(c, target)
+                    || stmts_write_var(t, target)
+                    || stmts_write_var(e, target)
+                {
+                    return true;
+                }
+            }
+            StmtKind::While(c, _, b) => {
+                if expr_writes_var_inner(c, target) || stmts_write_var(b, target) {
+                    return true;
+                }
+            }
+            StmtKind::ForRange(v, s, e, _, _, b) => {
+                if expr_writes_var_inner(s, target)
+                    || expr_writes_var_inner(e, target)
+                    || (v != target && stmts_write_var(b, target))
+                {
+                    return true;
+                }
+            }
+            StmtKind::For(v, it, _, b) => {
+                if expr_writes_var_inner(it, target) || (v != target && stmts_write_var(b, target)) {
+                    return true;
+                }
+            }
+            StmtKind::WhileLet { pat, expr, body } => {
+                let shadowed = matches!(pat, Pattern::Variant(_, _, binds) if binds.iter().any(|b| b == target));
+                if expr_writes_var_inner(expr, target) || (!shadowed && stmts_write_var(body, target)) {
+                    return true;
+                }
+            }
+            StmtKind::Match(s, arms) => {
+                if expr_writes_var_inner(s, target)
+                    || arms.iter().any(|a| {
+                        let shadowed = matches!(
+                            &a.pattern,
+                            Pattern::Variant(_, _, binds) if binds.iter().any(|b| b == target)
+                        );
+                        !shadowed && stmts_write_var(&a.body, target)
+                    })
+                {
+                    return true;
+                }
+            }
+            StmtKind::Arena(b) | StmtKind::Block(b) | StmtKind::Scope(b) | StmtKind::Defer(b) => {
+                if stmts_write_var(b, target) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_var_plus_one(expr: &Expr, name: &str) -> bool {
+    let ExprKind::Binary(BinOp::Add, l, r) = &expr.kind else {
+        return false;
+    };
+    (matches!(&l.kind, ExprKind::Var(v) if v == name) && eval_const_int(r) == Some(1))
+        || (matches!(&r.kind, ExprKind::Var(v) if v == name) && eval_const_int(l) == Some(1))
+}
+
+fn step_delta_of_var(stmts: &[Stmt], name: &str) -> Option<(i64, bool)> {
+    let mut delta = 0i64;
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Let(n, _, _, e) => {
+                if expr_writes_var_inner(e, name) {
+                    return None;
+                }
+                if n == name {
+                    break;
+                }
+            }
+            StmtKind::LetTuple(binds, _, e) => {
+                if expr_writes_var_inner(e, name) {
+                    return None;
+                }
+                if binds.iter().any(|b| b.name == name) {
+                    break;
+                }
+            }
+            StmtKind::Assign(n, rhs) => {
+                if expr_writes_var_inner(rhs, name) {
+                    return None;
+                }
+                if n == name {
+                    if is_var_plus_one(rhs, name) {
+                        delta = delta.checked_add(1)?;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            StmtKind::CompoundAssign(target, op, rhs) => {
+                if expr_writes_var_inner(rhs, name) {
+                    return None;
+                }
+                match target {
+                    CompoundTarget::Var(n) if n == name => {
+                        if *op == BinOp::Add && eval_const_int(rhs) == Some(1) {
+                            delta = delta.checked_add(1)?;
+                        } else {
+                            return None;
+                        }
+                    }
+                    CompoundTarget::Field(b, _) => {
+                        if root_var_of_expr(b).as_deref() == Some(name) || expr_writes_var_inner(b, name) {
+                            return None;
+                        }
+                    }
+                    CompoundTarget::Index(b, i) => {
+                        if root_var_of_expr(b).as_deref() == Some(name)
+                            || expr_writes_var_inner(b, name)
+                            || expr_writes_var_inner(i, name)
+                        {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            StmtKind::FieldAssign(b, _, v) => {
+                if root_var_of_expr(b).as_deref() == Some(name)
+                    || expr_writes_var_inner(b, name)
+                    || expr_writes_var_inner(v, name)
+                {
+                    return None;
+                }
+            }
+            StmtKind::IndexAssign(b, i, v) => {
+                if root_var_of_expr(b).as_deref() == Some(name)
+                    || expr_writes_var_inner(b, name)
+                    || expr_writes_var_inner(i, name)
+                    || expr_writes_var_inner(v, name)
+                {
+                    return None;
+                }
+            }
+            StmtKind::Assert(e) | StmtKind::Expr(e) => {
+                if expr_writes_var_inner(e, name) {
+                    return None;
+                }
+            }
+            StmtKind::Return(opt) => {
+                if opt.as_ref().is_some_and(|e| expr_writes_var_inner(e, name)) {
+                    return None;
+                }
+                return Some((delta, true));
+            }
+            StmtKind::If(c, then_b, else_b) => {
+                if expr_writes_var_inner(c, name) {
+                    return None;
+                }
+                let (dt, tt) = step_delta_of_var(then_b, name)?;
+                let (de, te) = step_delta_of_var(else_b, name)?;
+                if tt && te {
+                    return Some((delta, true));
+                } else if tt {
+                    delta = delta.checked_add(de)?;
+                } else if te {
+                    delta = delta.checked_add(dt)?;
+                } else if dt == de {
+                    delta = delta.checked_add(dt)?;
+                } else {
+                    return None;
+                }
+            }
+            StmtKind::Match(s, arms) => {
+                if expr_writes_var_inner(s, name) {
+                    return None;
+                }
+                let mut branch_delta: Option<i64> = None;
+                for arm in arms {
+                    let shadowed = matches!(
+                        &arm.pattern,
+                        Pattern::Variant(_, _, binds) if binds.iter().any(|b| b == name)
+                    );
+                    let (da, ta) = if shadowed {
+                        (0, false)
+                    } else {
+                        step_delta_of_var(&arm.body, name)?
+                    };
+                    if !ta {
+                        if let Some(prev) = branch_delta {
+                            if prev != da {
+                                return None;
+                            }
+                        } else {
+                            branch_delta = Some(da);
+                        }
+                    }
+                }
+                if let Some(d) = branch_delta {
+                    delta = delta.checked_add(d)?;
+                } else {
+                    return Some((delta, true));
+                }
+            }
+            StmtKind::Arena(b) | StmtKind::Block(b) => {
+                let (db, tb) = step_delta_of_var(b, name)?;
+                delta = delta.checked_add(db)?;
+                if tb {
+                    return Some((delta, true));
+                }
+            }
+            StmtKind::While(c, _, b) => {
+                if expr_writes_var_inner(c, name) || stmts_write_var(b, name) {
+                    return None;
+                }
+            }
+            StmtKind::ForRange(v, s, e, _, _, b) => {
+                if expr_writes_var_inner(s, name)
+                    || expr_writes_var_inner(e, name)
+                    || (v != name && stmts_write_var(b, name))
+                {
+                    return None;
+                }
+            }
+            StmtKind::For(v, it, _, b) => {
+                if expr_writes_var_inner(it, name) || (v != name && stmts_write_var(b, name)) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some((delta, false))
+}
+
+fn for_loop_mutates_iter(
+    iter: &Expr,
+    iter_val: &SymVal,
+    mods: &LoopModInfo,
+    env: &SymEnv,
+) -> bool {
+    if let Some(root) = root_var_of_expr(iter) {
+        if mods.rebinds.contains(&root)
+            || mods.whole.contains(&root)
+            || mods.indices_only.contains(&root)
+            || mods.fields.contains_key(&root)
+            || mods.field_indices_only.contains_key(&root)
+        {
+            return true;
+        }
+    }
+    if let SymVal::Array { elem_ty, origins, .. } = iter_val {
+        if mods.writes_collection {
+            let mut touched: BTreeSet<&str> = BTreeSet::new();
+            for s in &mods.whole {
+                touched.insert(s.as_str());
+            }
+            for s in &mods.indices_only {
+                touched.insert(s.as_str());
+            }
+            for s in &mods.rebinds {
+                touched.insert(s.as_str());
+            }
+            for s in mods.fields.keys() {
+                touched.insert(s.as_str());
+            }
+            for s in mods.field_indices_only.keys() {
+                touched.insert(s.as_str());
+            }
+            for (a, _, _) in &mods.mut_call_args {
+                touched.insert(a.as_str());
+            }
+            for name in touched {
+                if let Some(val) = env.get(name) {
+                    let mut slots = Vec::new();
+                    collect_array_slots(val, &mut Vec::new(), &mut slots);
+                    if slots
+                        .iter()
+                        .any(|(_, sty, sorigins)| origins_may_alias(origins, elem_ty, sorigins, sty))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn eval_block(
@@ -4403,7 +5729,7 @@ fn eval_block_scoped(
 
                 let mut mods = LoopModInfo::default();
                 collect_modified_vars(body, ctx.funcs, ctx.type_info, &HashSet::new(), &mut mods);
-                collect_modified_in_expr(cond, ctx.funcs, ctx.type_info, &HashSet::new(), &mut mods);
+                collect_modified_in_expr(cond, ctx.funcs, ctx.type_info, &HashSet::new(), &HashMap::new(), &mut mods);
                 let mut mod_names: BTreeSet<String> = BTreeSet::new();
                 mod_names.extend(mods.whole.iter().cloned());
                 mod_names.extend(mods.indices_only.iter().cloned());
@@ -4413,11 +5739,7 @@ fn eval_block_scoped(
                 let loop_id = ctx.next_id();
 
                 let mut step_env = env.clone();
-                for v in &modified {
-                    let cur = env.get(v).unwrap().clone();
-                    let fresh = havoc_var(&format!("$loop_{loop_id}"), v, &cur, &mods, env, ctx)?;
-                    step_env.assign(v, fresh)?;
-                }
+                let step_synced = havoc_loop_env(&format!("$loop_{loop_id}"), &modified, &mods, env, &mut step_env, ctx)?;
                 let mut step_pc = path_cond.clone();
                 for inv in invariants {
                     let mut inv_env = step_env.clone();
@@ -4426,6 +5748,8 @@ fn eval_block_scoped(
                     step_pc = conjoin(&step_pc, &is);
                 }
                 ctx.set_watches(&step_env);
+                let arr_mark = ctx.array_mutations.len();
+                let len_mark = ctx.array_len_mutations.len();
                 let cond_step_val = eval_expr(cond, &mut step_env, None, ctx, &mut step_pc, false, record_overflow)?;
                 let cond_step_smt = cond_step_val.as_scalar()?.to_string();
                 step_pc = conjoin(&step_pc, &cond_step_smt);
@@ -4436,6 +5760,7 @@ fn eval_block_scoped(
                 step_env.pop_frame();
                 let loop_returns = std::mem::replace(&mut ctx.returns, saved_returns);
                 ctx.returns.extend(loop_returns);
+                check_loop_mutations_covered(arr_mark, len_mark, env, &modified, &mods, &step_synced, ctx, stmt.line)?;
 
                 if !step_term {
                     ctx.set_watches(&step_env);
@@ -4459,11 +5784,7 @@ fn eval_block_scoped(
                 }
 
                 let pre_env = env.clone();
-                for v in &modified {
-                    let cur = pre_env.get(v).unwrap().clone();
-                    let exit_fresh = havoc_var(&format!("$exit_{loop_id}"), v, &cur, &mods, &pre_env, ctx)?;
-                    env.assign(v, exit_fresh)?;
-                }
+                havoc_loop_env(&format!("$exit_{loop_id}"), &modified, &mods, &pre_env, env, ctx)?;
                 for inv in invariants {
                     let mut inv_env = env.clone();
                     let iv = eval_expr(inv, &mut inv_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, false)?;
@@ -4563,11 +5884,7 @@ fn eval_block_scoped(
                 let loop_id = ctx.next_id();
 
                 let mut step_env = env.clone();
-                for v in &modified {
-                    let cur = env.get(v).unwrap().clone();
-                    let fresh = havoc_var(&format!("$for_{loop_id}"), v, &cur, &mods, env, ctx)?;
-                    step_env.assign(v, fresh)?;
-                }
+                let step_synced = havoc_loop_env(&format!("$for_{loop_id}"), &modified, &mods, env, &mut step_env, ctx)?;
                 let step_var = ctx.declare_sym(&format!("$for${loop_id}$b${var}"), &elem_kind.to_type(), true);
                 let step_var_s = step_var.as_scalar()?.to_string();
                 step_env.push_frame();
@@ -4581,12 +5898,15 @@ fn eval_block_scoped(
                     step_pc = conjoin(&step_pc, &is);
                 }
 
+                let arr_mark = ctx.array_mutations.len();
+                let len_mark = ctx.array_len_mutations.len();
                 let saved_returns = std::mem::take(&mut ctx.returns);
                 step_env.push_frame();
                 let step_term = eval_block(body, &mut step_env, ctx, &mut step_pc, record_overflow)?;
                 step_env.pop_frame();
                 let loop_returns = std::mem::replace(&mut ctx.returns, saved_returns);
                 ctx.returns.extend(loop_returns);
+                check_loop_mutations_covered(arr_mark, len_mark, env, &modified, &mods, &step_synced, ctx, stmt.line)?;
 
                 if !step_term {
                     ctx.set_watches(&step_env);
@@ -4611,13 +5931,9 @@ fn eval_block_scoped(
                 }
 
                 let pre_env = env.clone();
-                let mut exit_inv_env = env.clone();
-                for v in &modified {
-                    let pre_v = pre_env.get(v).unwrap().clone();
-                    let exit_fresh = havoc_var(&format!("$forexit_{loop_id}"), v, &pre_v, &mods, &pre_env, ctx)?;
-                    exit_inv_env.assign(v, exit_fresh.clone())?;
-                    env.assign(v, SymVal::ite(&non_empty, &exit_fresh, &pre_v)?)?;
-                }
+                let mut exit_inv_env = pre_env.clone();
+                let synced = havoc_loop_env(&format!("$forexit_{loop_id}"), &modified, &mods, &pre_env, &mut exit_inv_env, ctx)?;
+                merge_loop_exit_env(env, &pre_env, &exit_inv_env, &non_empty, &modified, &synced)?;
                 exit_inv_env.push_frame();
                 exit_inv_env.declare(var.clone(), SymVal::Int(end_bound, elem_kind));
                 for inv in invariants {
@@ -4627,8 +5943,193 @@ fn eval_block_scoped(
                     *path_cond = conjoin(path_cond, &format!("(=> {non_empty} {is})"));
                 }
             }
-            StmtKind::For(_, _, _) => {
-                return Err(format!("for-in collection loop at line {} is not symbolically proved yet (use `for i in 0..xs.len()` with `invariant`)", stmt.line));
+            StmtKind::For(var, iter, invariants, body) => {
+                if ctx.quantifier_depth > 0 {
+                    return Err(format!("proof_unsupported: loop inside quantified call at line {}", stmt.line));
+                }
+                let iter_val = eval_expr(iter, env, None, ctx, path_cond, false, record_overflow)?;
+                let (iter_data, iter_len) = match &iter_val {
+                    SymVal::Array { data, len, .. } => (data.clone(), len.clone()),
+                    SymVal::FixedArray { data, len, .. } => (data.clone(), len.to_string()),
+                    _ => {
+                        return Err(format!(
+                            "for-in collection loop at line {} over unsupported iterable is not symbolically proved yet",
+                            stmt.line
+                        ));
+                    }
+                };
+
+                let mut mods = LoopModInfo::default();
+                let mut loop_shadowed = HashSet::new();
+                loop_shadowed.insert(var.clone());
+                collect_modified_vars(body, ctx.funcs, ctx.type_info, &loop_shadowed, &mut mods);
+                if for_loop_mutates_iter(iter, &iter_val, &mods, env) {
+                    return Err(format!(
+                        "for-in loop at line {} mutates iterated collection",
+                        stmt.line
+                    ));
+                }
+
+                let mut mod_names: BTreeSet<String> = BTreeSet::new();
+                mod_names.extend(mods.whole.iter().cloned());
+                mod_names.extend(mods.indices_only.iter().cloned());
+                mod_names.extend(mods.fields.keys().cloned());
+                mod_names.extend(mods.field_indices_only.keys().cloned());
+                let modified: Vec<String> = mod_names
+                    .into_iter()
+                    .filter(|k| k != var && env.contains_key(k))
+                    .collect();
+
+                let mut counters: Vec<String> = Vec::new();
+                for v in &modified {
+                    if mods.mut_call_args.iter().any(|(arg, _, _)| arg == v) {
+                        continue;
+                    }
+                    if let Some(SymVal::Int(init_s, _)) = env.get(v) {
+                        if init_s == "0" && step_delta_of_var(body, v) == Some((1, false)) {
+                            counters.push(v.clone());
+                        }
+                    }
+                }
+
+                let entry_old = ctx.entry_snapshot.clone();
+                let non_empty = format!("(< 0 {iter_len})");
+                let mut dummy_pc = "true".to_string();
+
+                let mut base_env = env.clone();
+                base_env.push_frame();
+                if var != "_" {
+                    base_env.declare(var.clone(), iter_data.select("0"));
+                }
+                for inv in invariants {
+                    let uses_item = var != "_" && expr_mentions_var(inv, var);
+                    let base_guard = if uses_item {
+                        ctx.set_watches(&base_env);
+                        conjoin(path_cond, &non_empty)
+                    } else {
+                        ctx.set_watches(env);
+                        path_cond.clone()
+                    };
+                    let mut inv_env = if uses_item { base_env.clone() } else { env.clone() };
+                    let inv_mark = ctx.safety_mark();
+                    let iv = eval_expr(inv, &mut inv_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, true)?;
+                    let inv_safety = ctx.capture_safety(inv_mark);
+                    record_trap_checks(
+                        ctx,
+                        format!("for-loop invariant base case trap check at line {}: {}", inv.line, inv.fmt_clean()),
+                        &base_guard,
+                        inv_safety,
+                    );
+                    let is = iv.as_scalar()?.to_string();
+                    ctx.push_obligation(
+                        format!("for-loop invariant base case at line {}: {}", inv.line, inv.fmt_clean()),
+                        format!("(=> {base_guard} {is})"),
+                    );
+                }
+
+                let loop_id = ctx.next_id();
+                let mut step_env = env.clone();
+                let step_synced = havoc_loop_env(&format!("$foreach_{loop_id}"), &modified, &mods, env, &mut step_env, ctx)?;
+                let step_idx = ctx.declare_sym(&format!("$foreach${loop_id}$idx"), &Type::I64, false);
+                let step_idx_s = step_idx.as_scalar()?.to_string();
+                step_env.push_frame();
+                if var != "_" {
+                    step_env.declare(var.clone(), iter_data.select(&step_idx_s));
+                }
+
+                let mut step_pc = conjoin(path_cond, &format!("(and (<= 0 {step_idx_s}) (< {step_idx_s} {iter_len}))"));
+                for cname in &counters {
+                    let c_step_s = step_env.get(cname).unwrap().as_scalar()?.to_string();
+                    step_pc = conjoin(&step_pc, &format!("(= {c_step_s} {step_idx_s})"));
+                }
+                for inv in invariants {
+                    let mut inv_env = step_env.clone();
+                    let iv = eval_expr(inv, &mut inv_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, false)?;
+                    let is = iv.as_scalar()?.to_string();
+                    step_pc = conjoin(&step_pc, &is);
+                }
+
+                let arr_mark = ctx.array_mutations.len();
+                let len_mark = ctx.array_len_mutations.len();
+                let saved_returns = std::mem::take(&mut ctx.returns);
+                step_env.push_frame();
+                let step_term = eval_block(body, &mut step_env, ctx, &mut step_pc, record_overflow)?;
+                step_env.pop_frame();
+                let loop_returns = std::mem::replace(&mut ctx.returns, saved_returns);
+                ctx.returns.extend(loop_returns);
+                if ctx.array_mutated_since(arr_mark, &iter_val) {
+                    return Err(format!(
+                        "for-in loop at line {} mutates iterated collection",
+                        stmt.line
+                    ));
+                }
+                check_loop_mutations_covered(arr_mark, len_mark, env, &modified, &mods, &step_synced, ctx, stmt.line)?;
+
+                if !step_term {
+                    ctx.set_watches(&step_env);
+                    let next_idx = format!("(+ {step_idx_s} 1)");
+                    for cname in &counters {
+                        let c_after = step_env.get(cname).unwrap().as_scalar()?.to_string();
+                        ctx.push_obligation(
+                            format!("for-loop counter inductive step at line {}: {cname}", stmt.line),
+                            format!("(=> {step_pc} (= {c_after} {next_idx}))"),
+                        );
+                    }
+                    let cont_pc = conjoin(&step_pc, &format!("(< {next_idx} {iter_len})"));
+                    let mut next_item_env = step_env.clone();
+                    if var != "_" {
+                        next_item_env.declare(var.clone(), iter_data.select(&next_idx));
+                    }
+                    for inv in invariants {
+                        let uses_item = var != "_" && expr_mentions_var(inv, var);
+                        let inv_guard = if uses_item { &cont_pc } else { &step_pc };
+                        let mut inv_env = if uses_item { next_item_env.clone() } else { step_env.clone() };
+                        ctx.set_watches(&inv_env);
+                        let inv_mark = ctx.safety_mark();
+                        let iv = eval_expr(inv, &mut inv_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, true)?;
+                        let inv_safety = ctx.capture_safety(inv_mark);
+                        record_trap_checks(
+                            ctx,
+                            format!("for-loop invariant inductive step trap check at line {}: {}", inv.line, inv.fmt_clean()),
+                            inv_guard,
+                            inv_safety,
+                        );
+                        let is = iv.as_scalar()?.to_string();
+                        ctx.push_obligation(
+                            format!("for-loop invariant inductive step at line {}: {}", inv.line, inv.fmt_clean()),
+                            format!("(=> {inv_guard} {is})"),
+                        );
+                    }
+                }
+
+                if step_term {
+                    *path_cond = conjoin(path_cond, &format!("(not {non_empty})"));
+                } else {
+                    let pre_env = env.clone();
+                    let mut exit_inv_env = pre_env.clone();
+                    let synced = havoc_loop_env(
+                        &format!("$foreachexit_{loop_id}"),
+                        &modified,
+                        &mods,
+                        &pre_env,
+                        &mut exit_inv_env,
+                        ctx,
+                    )?;
+                    merge_loop_exit_env(env, &pre_env, &exit_inv_env, &non_empty, &modified, &synced)?;
+                    for cname in &counters {
+                        let c_exit_s = exit_inv_env.get(cname).unwrap().as_scalar()?.to_string();
+                        *path_cond = conjoin(path_cond, &format!("(=> {non_empty} (= {c_exit_s} {iter_len}))"));
+                    }
+                    for inv in invariants {
+                        if var != "_" && expr_mentions_var(inv, var) {
+                            continue;
+                        }
+                        let mut inv_env = exit_inv_env.clone();
+                        let iv = eval_expr(inv, &mut inv_env, entry_old.as_deref(), ctx, &mut dummy_pc, true, false)?;
+                        let is = iv.as_scalar()?.to_string();
+                        *path_cond = conjoin(path_cond, &format!("(=> {non_empty} {is})"));
+                    }
+                }
             }
             StmtKind::Match(scrut, arms) => {
                 let sv = eval_expr(scrut, env, None, ctx, path_cond, false, record_overflow)?;
@@ -4731,7 +6232,862 @@ struct Z3Session {
     rx: Receiver<Result<String, String>>,
     timeout_ms: u64,
     query_seq: u64,
+    logic: &'static str,
     broken: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProveLogic {
+    Lia,
+    All,
+}
+
+impl ProveLogic {
+    fn label(self) -> &'static str {
+        match self {
+            ProveLogic::Lia => "QF_LIA",
+            ProveLogic::All => "ALL",
+        }
+    }
+}
+
+fn logic_is_lia(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if matches!(b, b'"' | b'|' | b'.') {
+            return false;
+        }
+        if b.is_ascii_whitespace() || b == b'(' || b == b')' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'(' && bytes[i] != b')' {
+            if matches!(bytes[i], b'"' | b'|' | b'.') {
+                return false;
+            }
+            i += 1;
+        }
+        let tok = &text[start..i];
+        if matches!(
+            tok,
+            "forall"
+                | "exists"
+                | "select"
+                | "store"
+                | "BitVec"
+                | "Array"
+                | "String"
+                | "Real"
+                | "IntInt"
+                | "to_int"
+                | "to_real"
+                | "abs"
+                | "div"
+                | "mod"
+                | "concat"
+                | "ite"
+                | "lambda"
+        ) || tok.starts_with("bv")
+            || tok.contains("IntInt")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_smt_symbols<'a>(s: &'a str, out: &mut HashSet<&'a str>) {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b == b'(' || b == b')' {
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'|' {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i] != b'|' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            out.insert(&s[start..i]);
+            continue;
+        }
+        let start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'(' | b')' | b'"' | b'|')
+        {
+            i += 1;
+        }
+        out.insert(&s[start..i]);
+    }
+}
+
+fn decl_symbol(line: &str) -> Option<&str> {
+    let inner = line.trim().strip_prefix("(declare-const ")?.strip_suffix(')')?.trim();
+    let (name, _) = parse_sexp_token(inner, 0).ok()?;
+    (!name.is_empty() && !name.starts_with('(')).then_some(name)
+}
+
+fn int_decl_symbol(line: &str) -> Option<&str> {
+    let inner = line.trim().strip_prefix("(declare-const ")?.strip_suffix(')')?.trim();
+    let (name, pos) = parse_sexp_token(inner, 0).ok()?;
+    let sort = inner[pos..].trim();
+    (sort == "Int" && !name.is_empty() && !name.starts_with('(')).then_some(name)
+}
+
+fn prune_unused_decls(ctx: &mut ProveCtx, req_asserts: &[String]) {
+    if ctx.decls.is_empty() {
+        return;
+    }
+    let mut used: HashSet<&str> = HashSet::with_capacity(ctx.decls.len() * 2);
+    for part in ctx.bounds.iter().chain(req_asserts.iter()) {
+        collect_smt_symbols(part, &mut used);
+    }
+    for (_, formula) in &ctx.obligations {
+        collect_smt_symbols(formula, &mut used);
+    }
+    for watch in ctx.watched.iter().chain(ctx.current_watches.iter()) {
+        collect_smt_symbols(&watch.expr, &mut used);
+    }
+    for watches in ctx.obligation_watches.values() {
+        for watch in watches {
+            collect_smt_symbols(&watch.expr, &mut used);
+        }
+    }
+    ctx.decls.retain(|line| decl_symbol(line).is_none_or(|sym| used.contains(sym)));
+}
+
+fn classify_logic(ctx: &ProveCtx, req_asserts: &[String]) -> ProveLogic {
+    if ctx.quantifier_depth > 0 {
+        return ProveLogic::All;
+    }
+    let check_text = |t: &str| !logic_is_lia(t) || nonlinear_mul(t);
+    for t in ctx.decls.iter().chain(ctx.bounds.iter()).chain(req_asserts.iter()) {
+        if check_text(t) {
+            return ProveLogic::All;
+        }
+    }
+    for (_, f) in &ctx.obligations {
+        if check_text(f) {
+            return ProveLogic::All;
+        }
+    }
+    for w in ctx.watched.iter().chain(ctx.current_watches.iter()) {
+        if check_text(&w.expr) {
+            return ProveLogic::All;
+        }
+    }
+    for ws in ctx.obligation_watches.values() {
+        for w in ws {
+            if check_text(&w.expr) {
+                return ProveLogic::All;
+            }
+        }
+    }
+    ProveLogic::Lia
+}
+
+fn nonlinear_mul(t: &str) -> bool {
+    let bytes = t.as_bytes();
+    if !bytes.contains(&b'*') {
+        return false;
+    }
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if bytes[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < len && bytes[j] == b'*' && (j + 1 >= len || bytes[j + 1].is_ascii_whitespace() || bytes[j + 1] == b'(') {
+            let mut rest = t[j + 1..].trim_start();
+            let mut nonconst = 0usize;
+            while !rest.is_empty() && !rest.starts_with(')') {
+                let Ok((tok, next)) = parse_sexp_token(rest, 0) else {
+                    break;
+                };
+                if !is_const_int(tok) {
+                    nonconst += 1;
+                    if nonconst >= 2 {
+                        return true;
+                    }
+                }
+                rest = rest[next..].trim_start();
+            }
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn is_const_int(t: &str) -> bool {
+    parse_smt_int(t).is_some()
+}
+
+fn sexp_end(t: &str) -> Option<usize> {
+    parse_sexp_token(t, 0).ok().map(|(_, n)| n)
+}
+
+fn parse_smt_int(t: &str) -> Option<i128> {
+    let t = t.trim();
+    if let Ok(n) = t.parse::<i128>() {
+        return Some(n);
+    }
+    if let Some(d) = t.strip_prefix("(- ") {
+        let inner = d.strip_suffix(')')?.trim();
+        let n = inner.parse::<i128>().ok()?;
+        return n.checked_neg();
+    }
+    None
+}
+
+fn split_sexp_args(inner: &str) -> Option<Vec<&str>> {
+    let mut args = Vec::new();
+    let mut rest = inner.trim_start();
+    while !rest.is_empty() {
+        let (tok, next) = parse_sexp_token(rest, 0).ok()?;
+        args.push(tok);
+        rest = rest[next..].trim_start();
+    }
+    Some(args)
+}
+
+fn parse_sexp_call(t: &str) -> Option<(&str, &str)> {
+    let t = t.trim();
+    if !t.starts_with('(') || !t.ends_with(')') {
+        return None;
+    }
+    if sexp_end(t)? != t.len() {
+        return None;
+    }
+    let inner = t[1..t.len() - 1].trim();
+    let (op, pos) = parse_sexp_token(inner, 0).ok()?;
+    Some((op, inner[pos..].trim_start()))
+}
+
+fn eval_ground_int(t: &str) -> Option<i128> {
+    let t = t.trim();
+    if let Some(n) = parse_smt_int(t) {
+        return Some(n);
+    }
+    let (op, rest) = parse_sexp_call(t)?;
+    let args = split_sexp_args(rest)?;
+    match op {
+        "+" => {
+            let mut acc = 0i128;
+            for a in args {
+                acc = acc.checked_add(eval_ground_int(a)?)?;
+            }
+            Some(acc)
+        }
+        "-" => {
+            if args.is_empty() {
+                return None;
+            }
+            let first = eval_ground_int(args[0])?;
+            if args.len() == 1 {
+                return first.checked_neg();
+            }
+            let mut acc = first;
+            for a in &args[1..] {
+                acc = acc.checked_sub(eval_ground_int(a)?)?;
+            }
+            Some(acc)
+        }
+        "*" => {
+            let mut acc = 1i128;
+            for a in args {
+                acc = acc.checked_mul(eval_ground_int(a)?)?;
+            }
+            Some(acc)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AffExpr {
+    constant: i128,
+    terms: Vec<(usize, i128)>,
+}
+
+impl AffExpr {
+    fn from_const(c: i128) -> Self {
+        Self { constant: c, terms: Vec::new() }
+    }
+
+    fn from_var(v: usize) -> Self {
+        Self { constant: 0, terms: vec![(v, 1)] }
+    }
+
+    fn add_scaled(&mut self, other: &Self, sign: i128) -> Option<()> {
+        let dc = other.constant.checked_mul(sign)?;
+        self.constant = self.constant.checked_add(dc)?;
+        for &(v, c) in &other.terms {
+            let sc = c.checked_mul(sign)?;
+            if sc == 0 {
+                continue;
+            }
+            match self.terms.binary_search_by_key(&v, |&(id, _)| id) {
+                Ok(pos) => {
+                    let nv = self.terms[pos].1.checked_add(sc)?;
+                    if nv == 0 {
+                        self.terms.remove(pos);
+                    } else {
+                        self.terms[pos].1 = nv;
+                    }
+                }
+                Err(pos) => {
+                    self.terms.insert(pos, (v, sc));
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn neg(&self) -> Option<Self> {
+        let constant = self.constant.checked_neg()?;
+        let mut terms = Vec::with_capacity(self.terms.len());
+        for &(v, c) in &self.terms {
+            terms.push((v, c.checked_neg()?));
+        }
+        Some(Self { constant, terms })
+    }
+
+    fn add_const(&self, delta: i128) -> Option<Self> {
+        Some(Self {
+            constant: self.constant.checked_add(delta)?,
+            terms: self.terms.clone(),
+        })
+    }
+}
+
+fn parse_aff(t: &str, var_map: &HashMap<&str, usize>) -> Option<AffExpr> {
+    let t = t.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(n) = parse_smt_int(t) {
+        return Some(AffExpr::from_const(n));
+    }
+    if let Some(&id) = var_map.get(t) {
+        return Some(AffExpr::from_var(id));
+    }
+    let (op, rest) = parse_sexp_call(t)?;
+    match op {
+        "+" => {
+            let args = split_sexp_args(rest)?;
+            let mut acc = AffExpr::from_const(0);
+            for a in args {
+                let sub = parse_aff(a, var_map)?;
+                acc.add_scaled(&sub, 1)?;
+            }
+            Some(acc)
+        }
+        "-" => {
+            let args = split_sexp_args(rest)?;
+            if args.is_empty() {
+                return None;
+            }
+            let first = parse_aff(args[0], var_map)?;
+            if args.len() == 1 {
+                return first.neg();
+            }
+            let mut acc = first;
+            for a in &args[1..] {
+                let sub = parse_aff(a, var_map)?;
+                acc.add_scaled(&sub, -1)?;
+            }
+            Some(acc)
+        }
+        "ite" => {
+            let args = split_sexp_args(rest)?;
+            if args.len() == 3 {
+                let a = parse_aff(args[1], var_map)?;
+                let b = parse_aff(args[2], var_map)?;
+                if a == b {
+                    return Some(a);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct DiffGraph {
+    n: usize,
+    dist: Vec<Option<i128>>,
+    unsat: bool,
+}
+
+impl DiffGraph {
+    fn new(n: usize) -> Self {
+        let mut dist = vec![None; n * n];
+        for i in 0..n {
+            dist[i * n + i] = Some(0);
+        }
+        Self { n, dist, unsat: false }
+    }
+
+    fn hi(&self, v: usize) -> Option<i128> {
+        self.dist[v * self.n]
+    }
+
+    fn lo(&self, v: usize) -> Option<i128> {
+        self.dist[v].and_then(i128::checked_neg)
+    }
+
+    fn add_edge(&mut self, u: usize, v: usize, c: i128) {
+        if self.unsat {
+            return;
+        }
+        let n = self.n;
+        if let Some(cur) = self.dist[u * n + v] {
+            if cur <= c {
+                return;
+            }
+        }
+        if u == v {
+            if c < 0 {
+                self.unsat = true;
+            }
+            return;
+        }
+        if let Some(back) = self.dist[v * n + u] {
+            if let Some(cycle) = back.checked_add(c) {
+                if cycle < 0 {
+                    self.unsat = true;
+                    return;
+                }
+            }
+        }
+        self.dist[u * n + v] = Some(c);
+        for a in 0..n {
+            let Some(dau) = self.dist[a * n + u] else { continue };
+            let Some(dauc) = dau.checked_add(c) else { continue };
+            for b in 0..n {
+                let Some(dvb) = self.dist[v * n + b] else { continue };
+                let Some(cand) = dauc.checked_add(dvb) else { continue };
+                let slot = &mut self.dist[a * n + b];
+                if slot.is_none_or(|cur| cand < cur) {
+                    *slot = Some(cand);
+                    if a == b && cand < 0 {
+                        self.unsat = true;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn add_aff_le_zero(&mut self, aff: &AffExpr) {
+        if self.unsat {
+            return;
+        }
+        match aff.terms.as_slice() {
+            [] => {
+                if aff.constant > 0 {
+                    self.unsat = true;
+                }
+            }
+            [(v, coeff)] => {
+                let Some(neg_c) = aff.constant.checked_neg() else { return };
+                if *coeff > 0 {
+                    let bound = neg_c.div_euclid(*coeff);
+                    self.add_edge(*v, 0, bound);
+                } else if *coeff < 0 {
+                    let Some(m) = coeff.checked_neg() else { return };
+                    let bound = neg_c.div_euclid(m);
+                    self.add_edge(0, *v, bound);
+                }
+            }
+            [(u, 1), (v, -1)] => {
+                if let Some(neg_c) = aff.constant.checked_neg() {
+                    self.add_edge(*u, *v, neg_c);
+                }
+            }
+            [(u, -1), (v, 1)] => {
+                if let Some(neg_c) = aff.constant.checked_neg() {
+                    self.add_edge(*v, *u, neg_c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assume_assert(&mut self, line: &str, var_map: &HashMap<&str, usize>) {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("(assert ") else { return };
+        let Some(body) = rest.strip_suffix(')') else { return };
+        let body = body.trim();
+        if sexp_end(body) != Some(body.len()) {
+            return;
+        }
+        self.assume(body, true, var_map);
+    }
+
+    fn assume(&mut self, formula: &str, pos: bool, var_map: &HashMap<&str, usize>) {
+        if self.unsat {
+            return;
+        }
+        let t = formula.trim();
+        if t == "true" {
+            if !pos {
+                self.unsat = true;
+            }
+            return;
+        }
+        if t == "false" {
+            if pos {
+                self.unsat = true;
+            }
+            return;
+        }
+        let Some((op, rest)) = parse_sexp_call(t) else { return };
+        let Some(args) = split_sexp_args(rest) else { return };
+        match op {
+            "not" if args.len() == 1 => {
+                self.assume(args[0], !pos, var_map);
+            }
+            "and" if pos => {
+                for a in args {
+                    self.assume(a, true, var_map);
+                }
+            }
+            "or" if !pos => {
+                for a in args {
+                    self.assume(a, false, var_map);
+                }
+            }
+            "<=" | "<" | ">=" | ">" | "=" if args.len() == 2 => {
+                if !pos && op == "=" {
+                    return;
+                }
+                let eff = if pos {
+                    op
+                } else {
+                    match op {
+                        "<=" => ">",
+                        "<" => ">=",
+                        ">=" => "<",
+                        ">" => "<=",
+                        _ => return,
+                    }
+                };
+                let Some(mut diff) = parse_aff(args[0], var_map) else { return };
+                let Some(rhs) = parse_aff(args[1], var_map) else { return };
+                if diff.add_scaled(&rhs, -1).is_none() {
+                    return;
+                }
+                match eff {
+                    "<=" => self.add_aff_le_zero(&diff),
+                    "<" => {
+                        if let Some(d1) = diff.add_const(1) {
+                            self.add_aff_le_zero(&d1);
+                        }
+                    }
+                    ">=" => {
+                        if let Some(neg) = diff.neg() {
+                            self.add_aff_le_zero(&neg);
+                        }
+                    }
+                    ">" => {
+                        if let Some(neg) = diff.neg().and_then(|d| d.add_const(1)) {
+                            self.add_aff_le_zero(&neg);
+                        }
+                    }
+                    "=" => {
+                        self.add_aff_le_zero(&diff);
+                        if let Some(neg) = diff.neg() {
+                            self.add_aff_le_zero(&neg);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn proves_le_zero(&self, aff: &AffExpr) -> bool {
+        if self.unsat {
+            return true;
+        }
+        if aff.terms.is_empty() {
+            return aff.constant <= 0;
+        }
+        if let [(u, 1), (v, -1)] = aff.terms.as_slice() {
+            if let (Some(d), Some(neg_c)) = (self.dist[*u * self.n + *v], aff.constant.checked_neg()) {
+                if d <= neg_c {
+                    return true;
+                }
+            }
+        } else if let [(u, -1), (v, 1)] = aff.terms.as_slice() {
+            if let (Some(d), Some(neg_c)) = (self.dist[*v * self.n + *u], aff.constant.checked_neg()) {
+                if d <= neg_c {
+                    return true;
+                }
+            }
+        }
+        let mut ub = aff.constant;
+        for &(v, coeff) in &aff.terms {
+            let bound = if coeff > 0 { self.hi(v) } else { self.lo(v) };
+            let Some(b) = bound else { return false };
+            let Some(prod) = coeff.checked_mul(b) else { return false };
+            let Some(next) = ub.checked_add(prod) else { return false };
+            ub = next;
+        }
+        ub <= 0
+    }
+}
+
+fn proves_cmp(
+    op: &str,
+    lhs: &str,
+    rhs: &str,
+    graph: &DiffGraph,
+    var_map: &HashMap<&str, usize>,
+    use_relational: bool,
+    depth: u8,
+) -> bool {
+    if graph.unsat {
+        return true;
+    }
+    let lt = lhs.trim();
+    let rt = rhs.trim();
+    if op == "=" && !lt.is_empty() && lt == rt {
+        return true;
+    }
+    if depth > 0 {
+        if let Some(("ite", rest)) = parse_sexp_call(lt) {
+            if let Some(args) = split_sexp_args(rest) {
+                if args.len() == 3 {
+                    let mut gt = graph.clone();
+                    let mut ge = graph.clone();
+                    if use_relational {
+                        gt.assume(args[0], true, var_map);
+                        ge.assume(args[0], false, var_map);
+                    }
+                    return proves_cmp(op, args[1], rt, &gt, var_map, use_relational, depth - 1)
+                        && proves_cmp(op, args[2], rt, &ge, var_map, use_relational, depth - 1);
+                }
+            }
+        }
+        if let Some(("ite", rest)) = parse_sexp_call(rt) {
+            if let Some(args) = split_sexp_args(rest) {
+                if args.len() == 3 {
+                    let mut gt = graph.clone();
+                    let mut ge = graph.clone();
+                    if use_relational {
+                        gt.assume(args[0], true, var_map);
+                        ge.assume(args[0], false, var_map);
+                    }
+                    return proves_cmp(op, lt, args[1], &gt, var_map, use_relational, depth - 1)
+                        && proves_cmp(op, lt, args[2], &ge, var_map, use_relational, depth - 1);
+                }
+            }
+        }
+    }
+    if let (Some(a), Some(b)) = (eval_ground_int(lt), eval_ground_int(rt)) {
+        return match op {
+            "=" => a == b,
+            "<=" => a <= b,
+            "<" => a < b,
+            ">=" => a >= b,
+            ">" => a > b,
+            _ => false,
+        };
+    }
+    let Some(mut diff) = parse_aff(lt, var_map) else { return false };
+    let Some(ra) = parse_aff(rt, var_map) else { return false };
+    if diff.add_scaled(&ra, -1).is_none() {
+        return false;
+    }
+    match op {
+        "<=" => graph.proves_le_zero(&diff),
+        "<" => diff.add_const(1).is_some_and(|d| graph.proves_le_zero(&d)),
+        ">=" => diff.neg().is_some_and(|d| graph.proves_le_zero(&d)),
+        ">" => diff.neg().and_then(|d| d.add_const(1)).is_some_and(|d| graph.proves_le_zero(&d)),
+        "=" => graph.proves_le_zero(&diff) && diff.neg().is_some_and(|d| graph.proves_le_zero(&d)),
+        _ => false,
+    }
+}
+
+fn diff_proves(
+    formula: &str,
+    graph: &DiffGraph,
+    var_map: &HashMap<&str, usize>,
+    use_relational: bool,
+    depth: u8,
+) -> bool {
+    if graph.unsat {
+        return true;
+    }
+    let t = formula.trim();
+    if t == "true" {
+        return true;
+    }
+    if t == "false" {
+        return false;
+    }
+    let Some((op, rest)) = parse_sexp_call(t) else { return false };
+    let Some(args) = split_sexp_args(rest) else { return false };
+    match op {
+        "=>" if args.len() == 2 => {
+            let ant = args[0].trim();
+            if ant == "false" {
+                return true;
+            }
+            if ant == "true" || !use_relational {
+                return diff_proves(args[1], graph, var_map, use_relational, depth);
+            }
+            let mut sub = graph.clone();
+            sub.assume(ant, true, var_map);
+            diff_proves(args[1], &sub, var_map, use_relational, depth)
+        }
+        "and" => args.iter().all(|a| diff_proves(a, graph, var_map, use_relational, depth)),
+        "or" => args.iter().any(|a| diff_proves(a, graph, var_map, use_relational, depth)),
+        "not" if args.len() == 1 => {
+            let inner = args[0].trim();
+            if inner == "false" {
+                return true;
+            }
+            if inner == "true" {
+                return false;
+            }
+            let Some((iop, irest)) = parse_sexp_call(inner) else { return false };
+            let Some(iargs) = split_sexp_args(irest) else { return false };
+            match iop {
+                "not" if iargs.len() == 1 => diff_proves(iargs[0], graph, var_map, use_relational, depth),
+                "<=" if iargs.len() == 2 => proves_cmp(">", iargs[0], iargs[1], graph, var_map, use_relational, depth),
+                "<" if iargs.len() == 2 => proves_cmp(">=", iargs[0], iargs[1], graph, var_map, use_relational, depth),
+                ">=" if iargs.len() == 2 => proves_cmp("<", iargs[0], iargs[1], graph, var_map, use_relational, depth),
+                ">" if iargs.len() == 2 => proves_cmp("<=", iargs[0], iargs[1], graph, var_map, use_relational, depth),
+                "=" if iargs.len() == 2 => {
+                    proves_cmp("<", iargs[0], iargs[1], graph, var_map, use_relational, depth)
+                        || proves_cmp(">", iargs[0], iargs[1], graph, var_map, use_relational, depth)
+                }
+                _ => false,
+            }
+        }
+        "ite" if args.len() == 3 && depth > 0 => {
+            let mut gt = graph.clone();
+            let mut ge = graph.clone();
+            if use_relational {
+                gt.assume(args[0], true, var_map);
+                ge.assume(args[0], false, var_map);
+            }
+            diff_proves(args[1], &gt, var_map, use_relational, depth - 1)
+                && diff_proves(args[2], &ge, var_map, use_relational, depth - 1)
+        }
+        "=" | "<=" | "<" | ">=" | ">" if args.len() == 2 => {
+            proves_cmp(op, args[0], args[1], graph, var_map, use_relational, depth)
+        }
+        _ => false,
+    }
+}
+
+fn pre_discharge(ctx: &mut ProveCtx, req_asserts: &[String], collect_facts: bool) -> (usize, Vec<ProofSite>) {
+    if ctx.obligations.is_empty() {
+        return (0, Vec::new());
+    }
+    let mut var_names: Vec<String> = Vec::new();
+    for line in &ctx.decls {
+        if let Some(sym) = int_decl_symbol(line) {
+            var_names.push(sym.to_string());
+        }
+    }
+    const MAX_DIFF_VARS: usize = 64;
+    let use_graph = var_names.len() < MAX_DIFF_VARS;
+    let var_map: HashMap<&str, usize> = if use_graph {
+        var_names
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.as_str(), i + 1))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let use_relational = !collect_facts && use_graph && ctx.current_ret_ty != Type::Str;
+    let mut base_graph = DiffGraph::new(if use_graph { var_names.len() + 1 } else { 1 });
+    if use_graph {
+        for b in &ctx.bounds {
+            base_graph.assume_assert(b, &var_map);
+        }
+        if use_relational {
+            for r in req_asserts {
+                base_graph.assume_assert(r, &var_map);
+            }
+        }
+    }
+    let old = std::mem::take(&mut ctx.obligations);
+    let mut kept: Vec<(String, String)> = Vec::with_capacity(old.len());
+    let mut remap: HashMap<usize, usize> = HashMap::new();
+    let mut discharged = 0usize;
+    let mut discharged_sites: Vec<ProofSite> = Vec::new();
+    let sites = std::mem::take(&mut ctx.obligation_sites);
+    let mut kept_sites: HashMap<usize, ProofSite> = HashMap::new();
+    for (idx, (desc, formula)) in old.into_iter().enumerate() {
+        if formula.len() <= 8192
+            && !(collect_facts && sites.contains_key(&idx))
+            && diff_proves(&formula, &base_graph, &var_map, use_relational, 4)
+        {
+            discharged += 1;
+            if let Some(site) = sites.get(&idx) {
+                discharged_sites.push(site.clone());
+            }
+            continue;
+        }
+        remap.insert(idx, kept.len());
+        kept.push((desc, formula));
+    }
+    for (idx, site) in sites {
+        if let Some(&n) = remap.get(&idx) {
+            kept_sites.insert(n, site);
+        }
+    }
+    ctx.obligation_sites = kept_sites;
+    ctx.obligation_watches = std::mem::take(&mut ctx.obligation_watches)
+        .into_iter()
+        .filter_map(|(idx, w)| remap.get(&idx).map(|&n| (n, w)))
+        .collect();
+    ctx.obligations = kept;
+    (discharged, discharged_sites)
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<String>, String> {
@@ -4765,7 +7121,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Opt
 }
 
 impl Z3Session {
-    fn start() -> Result<Self, String> {
+    fn start(logic: &'static str) -> Result<Self, String> {
         let z3_bin = resolve_z3();
         let mut child = Command::new(&z3_bin)
             .arg("-in")
@@ -4806,10 +7162,52 @@ impl Z3Session {
             }
         });
         let timeout_ms = z3_timeout_ms();
-        let mut sess = Self { child, stdin, rx, timeout_ms, query_seq: 0, broken: false };
-        sess.send("(set-logic ALL)\n")?;
+        let mut sess = Self { child, stdin, rx, timeout_ms, query_seq: 0, logic, broken: false };
+        sess.send(&format!("(set-logic {logic})\n"))?;
         sess.send(&format!("(set-option :timeout {timeout_ms})\n"))?;
         Ok(sess)
+    }
+
+    fn send_negated_batch(&mut self, formulas: &[String]) -> Result<(), String> {
+        if formulas.len() == 1 {
+            self.send("(assert (not ")?;
+            self.send(&formulas[0])?;
+            self.send("))\n")?;
+        } else {
+            self.send("(assert (not (and ")?;
+            for f in formulas {
+                self.send(f)?;
+                self.send(" ")?;
+            }
+            self.send(")))\n")?;
+        }
+        Ok(())
+    }
+
+    fn check_batch(&mut self, formulas: &[String]) -> Result<String, String> {
+        if self.rx.try_recv().is_ok() {
+            self.broken = true;
+            return Err("z3 protocol error: unexpected buffered solver output".into());
+        }
+        self.query_seq += 1;
+        let status_sentinel = format!("__MAGIC_STATUS_{}_END__", self.query_seq);
+        self.send("(push 1)\n")?;
+        self.send_negated_batch(formulas)?;
+        self.send("(check-sat)\n(echo \"")?;
+        self.send(&status_sentinel)?;
+        self.send("\")\n")?;
+        self.flush()?;
+        let status = self.read_status_framed(&status_sentinel)?;
+        self.send("(pop 1)\n")?;
+        Ok(status)
+    }
+
+    fn read_statuses_framed(&mut self, sentinels: &[String]) -> Result<Vec<String>, String> {
+        let mut statuses = Vec::with_capacity(sentinels.len());
+        for s in sentinels {
+            statuses.push(self.read_status_framed(s)?);
+        }
+        Ok(statuses)
     }
 
     fn send(&mut self, s: &str) -> Result<(), String> {
@@ -5014,9 +7412,7 @@ impl Z3Session {
                 }
             }
         }
-        if status == "unsat" {
-            self.send("(pop 1)\n")?;
-        }
+        self.send("(pop 1)\n")?;
         Ok((status, model))
     }
 }
@@ -5038,7 +7434,7 @@ impl Drop for Z3Session {
                     if Instant::now() >= deadline {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(5));
+                    thread::sleep(Duration::from_micros(200));
                 }
                 Err(_) => break,
             }
@@ -5244,7 +7640,7 @@ fn fnv1a_hash(parts: &[&[String]], obligations: &[(String, String)]) -> u64 {
         *h = h.wrapping_mul(0x100000001b3);
     };
     mix(&mut h, env!("CARGO_PKG_VERSION"));
-    mix(&mut h, "v041-r3-astra-fixes");
+    mix(&mut h, "v050-s1a-pre-discharge");
     for group in parts {
         for item in *group {
             mix(&mut h, item);
@@ -5313,6 +7709,7 @@ fn prove_program_inner(prog: &Program, type_info: &TypeInfo, use_cache: bool, co
     let cache = if use_cache { load_cache() } else { HashMap::new() };
     let mut callers: HashMap<String, Vec<usize>> = HashMap::new();
     let mut pending: Vec<PendingProof> = Vec::new();
+    let mut facts = ProofFacts::empty();
 
     for (fname, f) in &all_funcs {
         if f.extern_c.is_some() {
@@ -5349,6 +7746,7 @@ fn prove_program_inner(prog: &Program, type_info: &TypeInfo, use_cache: bool, co
             site_occ_counter: HashMap::new(),
             obligations: Vec::new(),
             returns: Vec::new(),
+            arena_slots: HashMap::new(),
             fresh_id: 0,
             inline_calls: Vec::new(),
             req_calls: Vec::new(),
@@ -5357,6 +7755,7 @@ fn prove_program_inner(prog: &Program, type_info: &TypeInfo, use_cache: bool, co
             declared_syms: HashSet::new(),
             assumed_contracts: BTreeSet::new(),
             array_mutations: Vec::new(),
+            array_len_mutations: Vec::new(),
             quantifier_depth: 0,
             entry_snapshot: None,
             defer_write_invariants: false,
@@ -5546,22 +7945,30 @@ fn prove_program_inner(prog: &Program, type_info: &TypeInfo, use_cache: bool, co
             continue;
         }
 
-        for callee in ctx.assumed_contracts {
-            callers.entry(callee).or_default().push(results.len());
+        for callee in &ctx.assumed_contracts {
+            callers.entry(callee.clone()).or_default().push(results.len());
         }
+        let logic = classify_logic(&ctx, &req_asserts);
+        let (discharged, discharged_sites) = pre_discharge(&mut ctx, &req_asserts, collect_facts);
+        prune_unused_decls(&mut ctx, &req_asserts);
         let proof_hash = fnv1a_hash(&[&ctx.decls, &ctx.bounds, &req_asserts], &ctx.obligations);
-        let skip_cache_for_sites = collect_facts && !ctx.obligation_sites.is_empty();
+        let skip_cache_for_sites = collect_facts && (!ctx.obligation_sites.is_empty() || !discharged_sites.is_empty());
         let cached = !skip_cache_for_sites && use_cache && !ctx.obligations.is_empty() && cache.get(&proof_hash) == Some(&ctx.obligations.len());
         if ctx.obligations.is_empty() || cached {
             results.push(ProofResult {
                 func: fname.clone(),
-                obligations: ctx.obligations.len(),
+                obligations: ctx.obligations.len() + discharged,
                 passed: true,
                 cached,
                 failure_reason: None,
                 counterexample: Vec::new(),
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             });
+            if collect_facts {
+                for site in discharged_sites {
+                    facts.insert(site);
+                }
+            }
             continue;
         }
 
@@ -5572,13 +7979,15 @@ fn prove_program_inner(prog: &Program, type_info: &TypeInfo, use_cache: bool, co
         };
         pending.push(PendingProof {
             index: results.len(),
-            sess: checkout_session(),
+            logic: logic.label(),
             decls: ctx.decls,
             bounds: ctx.bounds,
             req_asserts,
             watched: ctx.watched,
             obligation_watches: ctx.obligation_watches,
             obligations: ctx.obligations,
+            discharged,
+            discharged_sites,
             hash: proof_hash,
             sites,
         });
@@ -5593,16 +8002,17 @@ fn prove_program_inner(prog: &Program, type_info: &TypeInfo, use_cache: bool, co
         });
     }
 
-    let pending_meta: Vec<(usize, u64, Vec<ProofSite>)> = pending
+    let pending_meta: Vec<(usize, u64, Vec<ProofSite>, Vec<ProofSite>, usize)> = pending
         .iter_mut()
-        .map(|item| (item.index, item.hash, std::mem::take(&mut item.sites)))
+        .map(|item| (item.index, item.hash, std::mem::take(&mut item.sites), std::mem::take(&mut item.discharged_sites), item.discharged))
         .collect();
     run_pending_jobs(&mut results, pending);
-    let mut new_proofs: Vec<(usize, u64)> = Vec::new();
+    let mut new_proofs: Vec<(usize, u64, usize)> = Vec::new();
     if use_cache {
-        for (index, hash, _) in &pending_meta {
-            if results[*index].passed && !new_proofs.iter().any(|(seen, _)| seen == index) {
-                new_proofs.push((*index, *hash));
+        for (index, hash, _, _, discharged) in &pending_meta {
+            if results[*index].passed && !new_proofs.iter().any(|(seen, _, _)| seen == index) {
+                let remaining = results[*index].obligations.saturating_sub(*discharged);
+                new_proofs.push((*index, *hash, remaining));
             }
         }
     }
@@ -5629,15 +8039,17 @@ fn prove_program_inner(prog: &Program, type_info: &TypeInfo, use_cache: bool, co
             }
         }
     }
-    new_proofs.retain(|(index, _)| results[*index].passed);
+    new_proofs.retain(|(index, _, _)| results[*index].passed);
     if !new_proofs.is_empty() {
-        append_proofs(new_proofs.into_iter().map(|(index, hash)| (hash, results[index].obligations)));
+        append_proofs(new_proofs.into_iter().map(|(_, hash, count)| (hash, count)));
     }
-    let mut facts = ProofFacts::empty();
     if collect_facts {
-        for (index, _, sites) in pending_meta {
-            if results[index].passed && !results[index].cached && results[index].obligations > 0 {
+        for (index, _, sites, discharged_sites, _) in pending_meta {
+            if results[index].passed && !results[index].cached {
                 for site in sites {
+                    facts.insert(site);
+                }
+                for site in discharged_sites {
                     facts.insert(site);
                 }
             }
@@ -5648,43 +8060,99 @@ fn prove_program_inner(prog: &Program, type_info: &TypeInfo, use_cache: bool, co
 
 struct PendingProof {
     index: usize,
-    sess: Option<Z3Session>,
+    logic: &'static str,
     decls: Vec<String>,
     bounds: Vec<String>,
     req_asserts: Vec<String>,
     watched: Vec<WatchTarget>,
     obligation_watches: HashMap<usize, Vec<WatchTarget>>,
     obligations: Vec<(String, String)>,
+    discharged: usize,
+    discharged_sites: Vec<ProofSite>,
     hash: u64,
     sites: Vec<ProofSite>,
 }
 
-fn prove_jobs(work: usize) -> usize {
+fn prove_jobs(work: usize, obligations: usize) -> usize {
     let available = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let default = available.clamp(1, 256);
     let requested = match std::env::var("MAGIC_PROVE_JOBS") {
         Ok(value) => value.trim().parse::<usize>().ok().filter(|&n| (1..=256).contains(&n)).unwrap_or(default),
-        Err(_) => default,
+        Err(_) => {
+            let scaled = obligations.max(1).div_ceil(2);
+            default.min(scaled.max(1))
+        }
     };
     requested.min(work.max(1))
 }
 
 fn run_pending_jobs(results: &mut [ProofResult], pending: Vec<PendingProof>) {
-    let jobs = prove_jobs(pending.len());
+    let total: usize = pending.iter().map(|p| p.obligations.len() + p.discharged).sum();
+    let jobs = prove_jobs(pending.len(), total);
     if jobs == 1 {
-        for mut item in pending {
-            let session = item.sess.take();
-            let outcome = run_pending_item(&item, session);
-            apply_job_outcome(&mut results[item.index], outcome);
+        let count = pending.len();
+        let mut idx = 0usize;
+        while idx < count {
+            if pending[idx].obligations.is_empty() {
+                let item = &pending[idx];
+                let outcome = finish_outcome_ms(item, None, Vec::new(), None, 0.0);
+                apply_job_outcome(&mut results[item.index], outcome);
+                idx += 1;
+                continue;
+            }
+            let logic = pending[idx].logic;
+            let mut end = idx + 1;
+            while end < count && pending[end].logic == logic && !pending[end].obligations.is_empty() {
+                end += 1;
+            }
+            if end == idx + 1 {
+                let item = &pending[idx];
+                let outcome = run_pending_item(item, None);
+                apply_job_outcome(&mut results[item.index], outcome);
+                idx += 1;
+                continue;
+            }
+            match run_batch_prepared(&pending[idx..end]) {
+                Some(outcomes) => {
+                    for (item, outcome) in pending[idx..end].iter().zip(outcomes) {
+                        apply_job_outcome(&mut results[item.index], outcome);
+                    }
+                }
+                None => {
+                    for item in &pending[idx..end] {
+                        let outcome = run_pending_item(item, None);
+                        apply_job_outcome(&mut results[item.index], outcome);
+                    }
+                }
+            }
+            idx = end;
         }
         return;
     }
     let items: Vec<Mutex<PendingProof>> = pending.into_iter().map(Mutex::new).collect();
     let count = items.len();
-    let workers: Vec<Mutex<Option<Z3Session>>> = (0..jobs).map(|_| Mutex::new(None)).collect();
-    for (slot, item) in workers.iter().zip(items.iter()) {
-        *slot.lock().unwrap() = item.lock().unwrap().sess.take();
-    }
+    let mut seeded: Vec<(Option<Z3Session>, Option<Z3Session>)> = (0..jobs).map(|_| (None, None)).collect();
+    SESSION_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        let mut remaining = Vec::new();
+        for sess in pool.drain(..) {
+            if sess.broken {
+                continue;
+            }
+            let slot = if sess.logic == "QF_LIA" {
+                seeded.iter_mut().find(|s| s.0.is_none()).map(|s| &mut s.0)
+            } else {
+                seeded.iter_mut().find(|s| s.1.is_none()).map(|s| &mut s.1)
+            };
+            if let Some(target) = slot {
+                *target = Some(sess);
+            } else {
+                remaining.push(sess);
+            }
+        }
+        *pool = remaining;
+    });
+    let workers: Vec<Mutex<(Option<Z3Session>, Option<Z3Session>)>> = seeded.into_iter().map(Mutex::new).collect();
     let next = AtomicUsize::new(0);
     let outcomes: Vec<Mutex<Option<PendingOutcome>>> = (0..count).map(|_| Mutex::new(None)).collect();
     thread::scope(|scope| {
@@ -5698,11 +8166,22 @@ fn run_pending_jobs(results: &mut [ProofResult], pending: Vec<PendingProof>) {
                     if idx >= count {
                         return;
                     }
-                    let session = slot.lock().unwrap().take();
                     let item = items[idx].lock().unwrap();
+                    let is_lia = item.logic == "QF_LIA";
+                    let session = {
+                        let mut guard = slot.lock().unwrap();
+                        if is_lia { guard.0.take() } else { guard.1.take() }
+                    };
                     let mut outcome = run_pending_item(&item, session);
                     drop(item);
-                    *slot.lock().unwrap() = outcome.keep_session.take();
+                    if let Some(kept) = outcome.keep_session.take() {
+                        let mut guard = slot.lock().unwrap();
+                        if kept.logic == "QF_LIA" {
+                            guard.0 = Some(kept);
+                        } else {
+                            guard.1 = Some(kept);
+                        }
+                    }
                     *outcomes[idx].lock().unwrap() = Some(outcome);
                 }
             });
@@ -5717,6 +8196,7 @@ fn run_pending_jobs(results: &mut [ProofResult], pending: Vec<PendingProof>) {
                             failure_reason: Some(format!("cannot start proof worker thread ({e})")),
                             counterexample: Vec::new(),
                             keep_session: None,
+                            ms: 0.0,
                         });
                     }
                 }
@@ -5724,14 +8204,30 @@ fn run_pending_jobs(results: &mut [ProofResult], pending: Vec<PendingProof>) {
             }
         }
     });
-    for slot in &workers {
-        if let Some(session) = slot.lock().unwrap().take() {
-            SESSION_POOL.with(|pool| pool.borrow_mut().push(session));
+    const MAX_POOLED_PER_LOGIC: usize = 8;
+    SESSION_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        let mut lia_count = pool.iter().filter(|s| s.logic == "QF_LIA").count();
+        let mut all_count = pool.iter().filter(|s| s.logic != "QF_LIA").count();
+        for slot in &workers {
+            let mut guard = slot.lock().unwrap();
+            if let Some(session) = guard.0.take() {
+                if !session.broken && lia_count < MAX_POOLED_PER_LOGIC {
+                    pool.push(session);
+                    lia_count += 1;
+                }
+            }
+            if let Some(session) = guard.1.take() {
+                if !session.broken && all_count < MAX_POOLED_PER_LOGIC {
+                    pool.push(session);
+                    all_count += 1;
+                }
+            }
         }
-    }
+    });
     for idx in 0..count {
         let index = items[idx].lock().unwrap().index;
-        let obligations = items[idx].lock().unwrap().obligations.len();
+        let obligations = { let it = items[idx].lock().unwrap(); it.obligations.len() + it.discharged };
         let outcome = outcomes[idx].lock().unwrap().take();
         match outcome {
             Some(outcome) => apply_job_outcome(&mut results[index], outcome),
@@ -5753,6 +8249,7 @@ struct PendingOutcome {
     failure_reason: Option<String>,
     counterexample: Vec<(String, String)>,
     keep_session: Option<Z3Session>,
+    ms: f64,
 }
 
 fn apply_job_outcome(result: &mut ProofResult, outcome: PendingOutcome) {
@@ -5761,105 +8258,195 @@ fn apply_job_outcome(result: &mut ProofResult, outcome: PendingOutcome) {
     result.cached = outcome.cached;
     result.failure_reason = outcome.failure_reason;
     result.counterexample = outcome.counterexample;
+    result.elapsed_ms += outcome.ms;
     if let Some(session) = outcome.keep_session {
-        SESSION_POOL.with(|pool| pool.borrow_mut().push(session));
+        if !session.broken {
+            SESSION_POOL.with(|pool| pool.borrow_mut().push(session));
+        }
     }
 }
 
-fn run_pending_item(item: &PendingProof, session: Option<Z3Session>) -> PendingOutcome {
-    let mut failed_reason = None;
-    let mut counterexample = Vec::new();
-    let mut setup_ok = true;
-    let mut session_broken = false;
-
-    let mut session = session.or_else(checkout_session);
-    if session.is_none() {
-        match Z3Session::start() {
-            Ok(s) => session = Some(s),
-            Err(e) => {
-                return PendingOutcome {
-                    obligations: item.obligations.len(),
-                    passed: false,
-                    cached: false,
-                    failure_reason: Some(e),
-                    counterexample: Vec::new(),
-                    keep_session: None,
-                };
-            }
-        }
-    }
-
-    let sess = session.as_mut().unwrap();
-    if let Err(e) = sess.send("(push 1)\n") {
-        failed_reason = Some(e);
-        setup_ok = false;
-        session_broken = true;
-    }
-    if setup_ok {
-        for line in item.decls.iter().chain(item.bounds.iter()).chain(item.req_asserts.iter()) {
-            if let Err(e) = sess.send(line).and_then(|_| sess.send("\n")) {
-                failed_reason = Some(e);
-                setup_ok = false;
-                session_broken = true;
-                break;
-            }
-        }
-    }
-
-    if setup_ok {
-        for (idx, (desc, formula)) in item.obligations.iter().enumerate() {
-            let active_watch = item.obligation_watches.get(&idx).map(|v| v.as_slice()).unwrap_or(&item.watched);
-            match sess.check_obligation(formula, active_watch) {
-                Ok((status, _model)) if status == "unsat" => {}
-                Ok((status, model)) if status == "unknown" => {
-                    failed_reason = Some(format!(
-                        "{desc} (z3: unknown — timed out after {}ms or undecidable quantifier; simplify invariants or raise MAGIC_Z3_TIMEOUT_MS)",
-                        sess.timeout_ms
-                    ));
-                    counterexample = model;
-                    session_broken = true;
-                    break;
-                }
-                Ok((status, model)) => {
-                    failed_reason = Some(format!("{desc} (z3: {status})"));
-                    counterexample = model;
-                    session_broken = true;
-                    break;
-                }
-                Err(e) => {
-                    failed_reason = Some(e);
-                    session_broken = true;
-                    break;
-                }
-            }
-        }
-        if !session_broken && sess.send("(pop 1)\n").is_err() {
-            session_broken = true;
-        }
-    }
-    if session_broken {
-        sess.broken = true;
-    }
-    if session_broken {
-        session = None;
-    }
-
+fn finish_outcome_ms(
+    item: &PendingProof,
+    failed_reason: Option<String>,
+    counterexample: Vec<(String, String)>,
+    session: Option<Z3Session>,
+    ms: f64,
+) -> PendingOutcome {
     PendingOutcome {
-        obligations: item.obligations.len(),
+        obligations: item.obligations.len() + item.discharged,
         passed: failed_reason.is_none(),
         cached: false,
         failure_reason: failed_reason,
         counterexample,
         keep_session: session,
+        ms,
     }
+}
+
+fn send_setup(sess: &mut Z3Session, item: &PendingProof) -> Result<(), String> {
+    sess.send("(push 1)\n")?;
+    for line in item.decls.iter().chain(item.bounds.iter()).chain(item.req_asserts.iter()) {
+        sess.send(line)?;
+        sess.send("\n")?;
+    }
+    Ok(())
+}
+
+fn run_pending_item(item: &PendingProof, session: Option<Z3Session>) -> PendingOutcome {
+    let started = std::time::Instant::now();
+    let mut session = session.filter(|s| !s.broken && s.logic == item.logic);
+    if session.is_none() {
+        session = checkout_session(item.logic);
+    }
+    if session.is_none() {
+        match Z3Session::start(item.logic) {
+            Ok(s) => session = Some(s),
+            Err(e) => return finish_outcome_ms(item, Some(e), Vec::new(), None, started.elapsed().as_secs_f64() * 1000.0),
+        }
+    }
+    let mut sess = session.take().unwrap();
+    if let Err(e) = send_setup(&mut sess, item) {
+        sess.broken = true;
+        return finish_outcome_ms(item, Some(e), Vec::new(), None, started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let (reason, cex, ok) = solve_item(&mut sess, item, true);
+    if sess.send("(pop 1)\n").is_err() || !ok {
+        sess.broken = true;
+    }
+    let keep = (!sess.broken).then_some(sess);
+    finish_outcome_ms(item, reason, cex, keep, started.elapsed().as_secs_f64() * 1000.0)
+}
+
+fn localize_item(sess: &mut Z3Session, item: &PendingProof, localized: bool) -> (Option<String>, Vec<(String, String)>, bool) {
+    let mut failed_reason = None;
+    let mut counterexample = Vec::new();
+    let mut protocol_ok = true;
+    for idx in 0..item.obligations.len() {
+        let formula = &item.obligations[idx].1;
+        let active_watch = item
+            .obligation_watches
+            .get(&idx)
+            .map(|v| v.as_slice())
+            .unwrap_or(&item.watched);
+        let watch = if localized { active_watch } else { &[] };
+        match sess.check_obligation(formula, watch) {
+            Ok((st, _m)) if st == "unsat" => {}
+            Ok((st, _m)) if st == "unknown" => {
+                if failed_reason.is_none() {
+                    failed_reason = Some(format!(
+                        "{} (z3: unknown: timed out after {}ms or undecidable quantifier; simplify invariants or raise MAGIC_Z3_TIMEOUT_MS)",
+                        item.obligations[idx].0, sess.timeout_ms
+                    ));
+                }
+                break;
+            }
+            Ok((st, model)) => {
+                if failed_reason.is_none() {
+                    failed_reason = Some(format!("{} (z3: {st})", item.obligations[idx].0));
+                    counterexample = model;
+                }
+                break;
+            }
+            Err(e) => {
+                failed_reason = Some(e);
+                protocol_ok = false;
+                break;
+            }
+        }
+    }
+    (failed_reason, counterexample, protocol_ok)
+}
+
+fn solve_item(sess: &mut Z3Session, item: &PendingProof, localized: bool) -> (Option<String>, Vec<(String, String)>, bool) {
+    let formulas: Vec<String> = item.obligations.iter().map(|(_, f)| f.clone()).collect();
+    match sess.check_batch(&formulas) {
+        Ok(status) if status == "unsat" => (None, Vec::new(), true),
+        Ok(status) if status == "sat" || status == "unknown" => {
+            localize_item(sess, item, localized)
+        }
+        Err(e) => (Some(e), Vec::new(), false),
+        Ok(other) => (Some(format!("z3 protocol error: unexpected batch status {other}")), Vec::new(), false),
+    }
+}
+
+fn run_batch_prepared(batch: &[PendingProof]) -> Option<Vec<PendingOutcome>> {
+    let logic = batch[0].logic;
+    let mut session = checkout_session(logic);
+    if session.is_none() {
+        session = Z3Session::start(logic).ok();
+    }
+    let mut sess = session?;
+    if sess.rx.try_recv().is_ok() {
+        sess.broken = true;
+        return None;
+    }
+    let batch_start = Instant::now();
+    let generation = sess.query_seq + 1;
+    let mut sentinels = Vec::with_capacity(batch.len());
+    for (i, item) in batch.iter().enumerate() {
+        sess.query_seq += 1;
+        let sentinel = format!("__MAGIC_STATUS_{generation}_B{i}_END__");
+        if send_setup(&mut sess, item).is_err() {
+            sess.broken = true;
+            return None;
+        }
+        let formulas: Vec<String> = item.obligations.iter().map(|(_, f)| f.clone()).collect();
+        if sess.send_negated_batch(&formulas).is_err()
+            || sess.send("(check-sat)\n(echo \"").is_err()
+            || sess.send(&sentinel).is_err()
+            || sess.send("\")\n(pop 1)\n").is_err()
+        {
+            sess.broken = true;
+            return None;
+        }
+        sentinels.push(sentinel);
+    }
+    if sess.flush().is_err() {
+        sess.broken = true;
+        return None;
+    }
+    let statuses = match sess.read_statuses_framed(&sentinels) {
+        Ok(s) => s,
+        Err(_) => {
+            sess.broken = true;
+            return None;
+        }
+    };
+    let batch_share_ms = batch_start.elapsed().as_secs_f64() * 1000.0 / (batch.len() as f64);
+    let mut outcomes = Vec::with_capacity(batch.len());
+    for (item, status) in batch.iter().zip(&statuses) {
+        if status == "unsat" {
+            outcomes.push(finish_outcome_ms(item, None, Vec::new(), None, batch_share_ms));
+        } else {
+            let replay_start = Instant::now();
+            if send_setup(&mut sess, item).is_err() {
+                sess.broken = true;
+                return None;
+            }
+            let (reason, cex, ok) = localize_item(&mut sess, item, true);
+            if sess.send("(pop 1)\n").is_err() || !ok {
+                sess.broken = true;
+                return None;
+            }
+            let total_ms = batch_share_ms + replay_start.elapsed().as_secs_f64() * 1000.0;
+            outcomes.push(finish_outcome_ms(item, reason, cex, None, total_ms));
+        }
+    }
+    SESSION_POOL.with(|pool| pool.borrow_mut().push(sess));
+    Some(outcomes)
 }
 
 thread_local! {
     static SESSION_POOL: std::cell::RefCell<Vec<Z3Session>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn checkout_session() -> Option<Z3Session> {
-    SESSION_POOL.with(|pool| pool.borrow_mut().pop())
+fn checkout_session(logic: &'static str) -> Option<Z3Session> {
+    SESSION_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        let pos = pool.iter().position(|s| !s.broken && s.logic == logic)?;
+        Some(pool.swap_remove(pos))
+    })
 }
 
 #[cfg(test)]
@@ -6312,7 +8899,7 @@ fn consume_second_overflow() -> u8 {
         let smt = slice_val("a0", "la0")
             .eq_expr(&slice_val("b0", "lb0"), 0)
             .expect("equality is expressible");
-        let mut sess = Z3Session::start().expect("z3 is available");
+        let mut sess = Z3Session::start("ALL").expect("z3 is available");
         sess.send("(declare-const a0 (Array Int Int))\n").unwrap();
         sess.send("(declare-const b0 (Array Int Int))\n").unwrap();
         sess.send("(declare-const la0 Int)\n").unwrap();
@@ -7063,12 +9650,12 @@ fn wrong() -> i64 {
         assert!(passed(&proofs, "count_fields"), "{proofs:?}");
         assert!(!passed(&proofs, "wrong"), "{proofs:?}");
 
-        let mut sess = Z3Session::start().expect("z3");
+        let mut sess = Z3Session::start("ALL").expect("z3");
         sess.send("(push 1)\n(declare-const dup Int)\n(declare-const dup Int)\n").unwrap();
         let err = sess.check_obligation("false", &[]).expect_err("z3 error must not pass as status");
         assert!(err.contains("z3 protocol error"), "{err}");
 
-        let mut sess2 = Z3Session::start().expect("z3");
+        let mut sess2 = Z3Session::start("ALL").expect("z3");
         sess2.send("(push 1)\n").unwrap();
         let merr = sess2
             .check_obligation(
@@ -7115,7 +9702,7 @@ fn wrong() -> i64 {
         assert_eq!(parse_model_strict("((x (- 5)))", x_int).unwrap(), vec![("x".to_string(), "-5".to_string())]);
         assert_eq!(parse_model_strict("((b false))", b_bool).unwrap(), vec![("b".to_string(), "false".to_string())]);
 
-        let mut sess3 = Z3Session::start().expect("z3");
+        let mut sess3 = Z3Session::start("ALL").expect("z3");
         sess3.send("(push 1)\n").unwrap();
         let (st1, _) = sess3.check_obligation("true", &[]).expect("first framed query");
         assert_eq!(st1, "unsat");
@@ -7604,5 +10191,57 @@ fn interp_false_ensures(n: i64) -> str {
         assert!(passed(&p_real, "interp_ok"), "{p_real:?}");
         assert!(!passed(&p_real, "interp_div0"), "{p_real:?}");
         assert!(!passed(&p_real, "interp_false_ensures"), "{p_real:?}");
+    }
+
+    #[test]
+    fn s1a_dag_sharing_timing_and_diff_soundness() {
+        let mut chain = String::from("fn dbl14_ok(x: i64) -> i64 {\n    requires x >= 0 and x <= 100\n    ensures result == 16384 * x\n    let mut y = x\n");
+        for _ in 0..14 {
+            chain.push_str("    y = y + y\n");
+        }
+        chain.push_str("    return y\n}\n");
+        let bad_chain = chain.replace("dbl14_ok", "dbl14_bad").replace("16384 * x", "16384 * x + 1");
+        let src = format!("{chain}{bad_chain}");
+        let t0 = Instant::now();
+        let proofs = prove_src(&src);
+        assert!(t0.elapsed() < Duration::from_secs(5), "dag sharing should keep 14x doubling fast");
+        assert!(passed(&proofs, "dbl14_ok"), "{proofs:?}");
+        assert!(!passed(&proofs, "dbl14_bad"), "{proofs:?}");
+        for p in &proofs {
+            assert!(p.elapsed_ms > 0.0 && p.elapsed_ms < 5000.0, "{p:?}");
+        }
+
+        let near = prove_src(r#"
+fn bad_sum(s: str, n: i64) -> i64 {
+    requires 0 <= n and n <= 200 and s.len() <= 500
+    ensures result <= 699
+    return s.len() + n
+}
+fn bad_idx(xs: [i64], i: i64) -> i64 {
+    requires 0 <= i and i < xs.len()
+    return xs[i + 1]
+}
+fn bad_ite(xs: [i64], start: i64, n: i64) -> i64 {
+    requires start >= 0 and start <= n and n < xs.len() and n <= 100
+    ensures 0 <= result and result <= n
+    let mut i = start
+    let mut sum = 0
+    while i < n {
+        invariant start <= i and i <= n
+        invariant 0 <= sum and sum <= i
+        if xs[i + 1] > xs[i] { sum += 2 }
+        i += 1
+    }
+    return sum
+}
+fn bad_overflow(x: i64) -> i64 {
+    requires x >= 0
+    return x + 1
+}
+"#);
+        assert!(!passed(&near, "bad_sum"), "{near:?}");
+        assert!(!passed(&near, "bad_idx"), "{near:?}");
+        assert!(!passed(&near, "bad_ite"), "{near:?}");
+        assert!(!passed(&near, "bad_overflow"), "{near:?}");
     }
 }

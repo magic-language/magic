@@ -100,8 +100,13 @@ fn emit_encode_body(c: &mut String, ctx: &CEmitCtx, ty: &CType) {
             c.push_str("        default: mg_panic(\"invalid enum tag\");\n    }\n");
         }
         CType::Option(inner) => {
-            let _ = writeln!(c, "    if (!v.is_some) {{ {} return; }}", literal("null"));
-            let _ = writeln!(c, "    mg_json_encode_{}(out, v.val, depth + 1);", inner.mangle());
+            if matches!(**inner, CType::ArenaRef(_)) {
+                let _ = writeln!(c, "    if (!v) {{ {} return; }}", literal("null"));
+                let _ = writeln!(c, "    mg_json_encode_{}(out, v, depth + 1);", inner.mangle());
+            } else {
+                let _ = writeln!(c, "    if (!v.is_some) {{ {} return; }}", literal("null"));
+                let _ = writeln!(c, "    mg_json_encode_{}(out, v.val, depth + 1);", inner.mangle());
+            }
         }
         CType::Slice(inner) => {
             let _ = writeln!(c, "    {}", literal("["));
@@ -124,8 +129,11 @@ fn emit_encode_body(c: &mut String, ctx: &CEmitCtx, ty: &CType) {
             let _ = writeln!(c, "        if (i) {}", literal(","));
             let _ = writeln!(c, "        mg_json_buf_push_escaped(out, {keys}.data[i]);");
             let _ = writeln!(c, "        {}", literal(":"));
-            let _ = writeln!(c, "        mg_opt_{vm} mg_mv = mg_map_get_{m}(v, {keys}.data[i]);");
-            let _ = writeln!(c, "        mg_json_encode_{vm}(out, mg_mv.val, depth + 1);");
+            let opt_ty = CType::Option(v.clone());
+            let opt_decl = opt_ty.c_decl();
+            let _ = writeln!(c, "        {opt_decl} mg_mv = mg_map_get_{m}(v, {keys}.data[i]);");
+            let val_expr = if matches!(**v, CType::ArenaRef(_)) { "mg_mv" } else { "mg_mv.val" };
+            let _ = writeln!(c, "        mg_json_encode_{vm}(out, {val_expr}, depth + 1);");
             if ctx.needs_rc(v) {
                 let _ = writeln!(c, "        mg_release_opt_{vm}(mg_mv);");
             }
@@ -214,6 +222,12 @@ fn emit_c_default(
             let CType::Option(inner) = ty else { return };
             let id = *uid;
             *uid += 1;
+            if matches!(&**inner, CType::ArenaRef(_)) {
+                let _ = writeln!(c, "        {} mg_dv_{id} = NULL;", inner.c_decl());
+                emit_c_default(c, ctx, inner, inner_def, &format!("mg_dv_{id}"), uid);
+                let _ = writeln!(c, "        {target} = mg_dv_{id};");
+                return;
+            }
             let _ = writeln!(c, "        {} mg_dv_{id} = {};", inner.c_decl(), inner.zero_expr());
             emit_c_default(c, ctx, inner, inner_def, &format!("mg_dv_{id}"), uid);
             let _ = writeln!(c, "        {target} = (mg_opt_{}){{ true, mg_dv_{id} }};", inner.mangle());
@@ -330,10 +344,17 @@ fn emit_decode_body(c: &mut String, ctx: &CEmitCtx, ty: &CType) {
             c.push_str("    return false;\n");
         }
         CType::Option(inner) => {
-            let _ = writeln!(c, "    if (yyjson_is_null(node)) {{ *out = {}; return true; }}", ty.zero_expr());
-            let _ = writeln!(c, "    {} val = {};", inner.c_decl(), inner.zero_expr());
-            let _ = writeln!(c, "    if (!mg_json_decode_{}(node, &val, jd, depth + 1)) return false;", inner.mangle());
-            let _ = writeln!(c, "    *out = (mg_opt_{}){{ true, val }}; return true;", inner.mangle());
+            if matches!(**inner, CType::ArenaRef(_)) {
+                let _ = writeln!(c, "    if (yyjson_is_null(node)) {{ *out = NULL; return true; }}");
+                let _ = writeln!(c, "    {} val = {};", inner.c_decl(), inner.zero_expr());
+                let _ = writeln!(c, "    if (!mg_json_decode_{}(node, &val, jd, depth + 1)) return false;", inner.mangle());
+                let _ = writeln!(c, "    *out = val; return true;");
+            } else {
+                let _ = writeln!(c, "    if (yyjson_is_null(node)) {{ *out = {}; return true; }}", ty.zero_expr());
+                let _ = writeln!(c, "    {} val = {};", inner.c_decl(), inner.zero_expr());
+                let _ = writeln!(c, "    if (!mg_json_decode_{}(node, &val, jd, depth + 1)) return false;", inner.mangle());
+                let _ = writeln!(c, "    *out = (mg_opt_{}){{ true, val }}; return true;", inner.mangle());
+            }
         }
         CType::Slice(inner) => {
             let im = inner.mangle();
@@ -445,6 +466,19 @@ fn emit_decode_body(c: &mut String, ctx: &CEmitCtx, ty: &CType) {
                         "        if (ok && !seen[{i}]) {{ mg_jdec_set_err(jd, \"missing required field\"); mg_jdec_prepend_field(jd, {wlit}, {wlen}u); ok = false; }}"
                     );
                 }
+            }
+            if let Some(ref inv_fn) = sd.json_inv_fn {
+                let inv_f = ctx.funcs[inv_fn.as_str()];
+                let arg = if ctx.borrows_struct(inv_f, inv_f.params[0].local) {
+                    "&res"
+                } else {
+                    "res"
+                };
+                let msg = fmt_c_str_lit_raw(&format!("invariant violated for {name}"));
+                let _ = writeln!(
+                    c,
+                    "        if (ok && !mg_fn_{inv_fn}({arg})) {{ mg_jdec_set_err(jd, {msg}); ok = false; }}"
+                );
             }
             c.push_str("    }\n");
             c.push_str("    if (!ok) {\n");

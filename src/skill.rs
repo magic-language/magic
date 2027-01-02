@@ -46,10 +46,10 @@ Use `import std/url`, `import std/router`, `import std/ws`, `import std/uuid` an
 
 `magic fmt`, `check [f] --json`, `test [p] [-k s] [--list] [--timeout-ms N] [--json]`, `inspect`, `add`/`remove`/`pkg check`. Build: `magic build --release|--dev|--lib|--wasm [f] [-o b] [--link m]`. `isolate f --fuel N --mem-kb K --allow io`. `fuzz "n"(x: i64 in lo..hi)`; `sim f`.
 
-Effects: `needs { ... }`. Contracts: `requires`/`ensures`/`invariant` (Z3; `--no-cache`; site-specific release check elision). SIMD: `u8x16`/`i64x4`/`f32x4`/`f64x2`/`Mask<N>`. Arenas: `arena { let r: ArenaRef<T> = arena.alloc(v); let xs: [T] = arena.list(cap) }`. `Table`/`Idx`, `Pool`/`Id`, `linear struct`.
+Effects: `needs { ... }`. Contracts: `requires`/`ensures`/`invariant` (Z3; `--no-cache`; site-specific release check elision). SIMD: `u8x16`/`u8x32`/`i64x4`/`f32x4`/`f32x8`/`f64x2`/`fma`/`Mask<N>`; `noalias readonly|mut`. Arenas: `arena { let r: ArenaRef<T> = arena.alloc(v); let xs: [T] = arena.list(cap) }`. `Table`/`Idx`, `Pool`/`Id`, `linear struct`.
 "##);
 
-pub const MAGIC_SKILL_FULL: &str = r##"# Magic (.mg) v0.4.2 - Canonical Language & Compiler Reference
+pub const MAGIC_SKILL_FULL: &str = r##"# Magic (.mg) v0.5.0 - Canonical Language & Compiler Reference
 
 ## Build a command-line tool
 

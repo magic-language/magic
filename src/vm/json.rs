@@ -584,6 +584,7 @@ fn encode_value(
         Type::List(inner) => {
             let elems = match val {
                 Val::List(items) => items.lock().unwrap().clone(),
+                Val::BoolList(items) => items.lock().unwrap().iter().copied().map(Val::Bool).collect(),
                 Val::ArenaList(list) => {
                     let len = list.len(arena);
                     let mut values = Vec::with_capacity(len);
@@ -767,8 +768,8 @@ fn decode_value(
     s: &[u8],
     pos: &mut usize,
     ty: &Type,
-    structs: &HashMap<String, Vec<VmJsonField>>,
-    enums: &HashMap<String, (usize, Vec<String>)>,
+    m: &Arc<BytecodeModule>,
+    allow_io: bool,
     rt: &mut RuntimeCtx,
     path: &mut String,
     depth: usize,
@@ -786,7 +787,7 @@ fn decode_value(
                 *pos += 4;
                 return Ok(Ok(Val::None));
             }
-            match decode_value(s, pos, inner, structs, enums, rt, path, depth + 1)? {
+            match decode_value(s, pos, inner, m, allow_io, rt, path, depth + 1)? {
                 Ok(v) => Ok(Ok(Val::Some(Box::new(v)))),
                 Err(e) => Ok(Err(e)),
             }
@@ -823,7 +824,7 @@ fn decode_value(
             Ok(Ok(Val::Str(out.into())))
         }
         Type::Enum(name) => {
-            let Some((ei, variants)) = enums.get(name.as_str()) else {
+            let Some((ei, variants)) = m.json_enums.get(name.as_str()) else {
                 return Ok(Err(fmt_path_err(path, "unknown enum")));
             };
             if s[*pos] != b'"' {
@@ -960,7 +961,7 @@ fn decode_value(
                     let idx = items.len();
                     let mark = path.len();
                     let _ = std::fmt::Write::write_fmt(path, format_args!("[{idx}]"));
-                    let res = decode_value(s, pos, inner, structs, enums, rt, path, depth + 1)?;
+                    let res = decode_value(s, pos, inner, m, allow_io, rt, path, depth + 1)?;
                     path.truncate(mark);
                     let elem = match res {
                         Ok(v) => v,
@@ -1015,7 +1016,7 @@ fn decode_value(
                         path.push('.');
                     }
                     path.push_str(&kbuf);
-                    let res = decode_value(s, pos, vty, structs, enums, rt, path, depth + 1)?;
+                    let res = decode_value(s, pos, vty, m, allow_io, rt, path, depth + 1)?;
                     path.truncate(mark);
                     let val = match res {
                         Ok(v) => v,
@@ -1040,7 +1041,7 @@ fn decode_value(
             Ok(Ok(Val::Map(Arc::new(Mutex::new(map)))))
         }
         Type::Struct(name) => {
-            let Some(defs) = structs.get(name.as_str()) else {
+            let Some(defs) = m.json_structs.get(name.as_str()) else {
                 return Ok(Err(fmt_path_err(path, "unknown struct")));
             };
             if s[*pos] != b'{' {
@@ -1074,7 +1075,7 @@ fn decode_value(
                             path.push('.');
                         }
                         path.push_str(&defs[idx].wire_name);
-                        let res = decode_value(s, pos, &defs[idx].ty, structs, enums, rt, path, depth + 1)?;
+                        let res = decode_value(s, pos, &defs[idx].ty, m, allow_io, rt, path, depth + 1)?;
                         path.truncate(mark);
                         let val = match res {
                             Ok(v) => v,
@@ -1118,7 +1119,17 @@ fn decode_value(
                 }
             }
             let fields = rt.fields(values)?;
-            Ok(Ok(Val::Struct(fields)))
+            let val = Val::Struct(fields);
+            if let Some(&fi) = m.json_struct_invs.get(name.as_str()) {
+                let ok = super::exec_func_ctx(m, fi, &[val.clone()], allow_io, rt);
+                if let Some(trap) = rt.trap.take() {
+                    return Err(trap);
+                }
+                if !matches!(ok, Val::Bool(true)) {
+                    return Ok(Err(fmt_path_err(path, &format!("invariant violated for {name}"))));
+                }
+            }
+            Ok(Ok(val))
         }
         _ => Ok(Err(fmt_path_err(path, "unsupported type for json_decode"))),
     }
@@ -1127,14 +1138,14 @@ fn decode_value(
 pub(super) fn decode(
     input: &str,
     ty: &Type,
-    structs: &HashMap<String, Vec<VmJsonField>>,
-    enums: &HashMap<String, (usize, Vec<String>)>,
+    m: &Arc<BytecodeModule>,
+    allow_io: bool,
     rt: &mut RuntimeCtx,
 ) -> Result<Val, RuntimeTrap> {
     let s = input.as_bytes();
     let mut pos = 0;
     let mut path = String::new();
-    match decode_value(s, &mut pos, ty, structs, enums, rt, &mut path, 0)? {
+    match decode_value(s, &mut pos, ty, m, allow_io, rt, &mut path, 0)? {
         Ok(v) => {
             skip_ws(s, &mut pos);
             if pos != s.len() {

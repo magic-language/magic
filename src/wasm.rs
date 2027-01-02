@@ -3218,6 +3218,9 @@ impl<'a> FuncEmitter<'a> {
                         _ => 0x7e,
                     };
                     self.code.push(op);
+                    if expr.ty == Type::U8 {
+                        emit_narrow_int(&mut self.code, &expr.ty);
+                    }
                 }
                 "sin" => {
                     self.emit_expr(&args[0]);
@@ -3328,6 +3331,21 @@ impl<'a> FuncEmitter<'a> {
                     self.emit_expr(&args[0]);
                     self.emit_expr(&args[1]);
                     self.library_call("list_extend");
+                }
+                "fma" => {
+                    if expr.ty == Type::F32 {
+                        for a in args {
+                            self.emit_expr(a);
+                            self.code.push(0xbb);
+                        }
+                        self.library_call("math_fma32");
+                        self.code.push(0xb6);
+                    } else {
+                        for a in args {
+                            self.emit_expr(a);
+                        }
+                        self.library_call("math_fma64");
+                    }
                 }
                 "f32_to_bits" => {
                     self.emit_expr(&args[0]);
@@ -3943,7 +3961,7 @@ fn emit_wasm_bytes(
                     continue;
                 }
                 Helper::JsonDecode(ty) => {
-                    defined_funcs.push(json_codec::build_decode(&ty, structs, enums, &mut runtime, &mut types, fuel.is_some()));
+                    defined_funcs.push(json_codec::build_decode(&ty, structs, enums, &func_indices, &mut runtime, &mut types, fuel.is_some()));
                     continue;
                 }
                 Helper::Library(name) => {

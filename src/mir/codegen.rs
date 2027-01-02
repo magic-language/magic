@@ -292,6 +292,97 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn collect_json_decode_invs(
+        &self,
+        ty: &Type,
+        fn_idx: &HashMap<&str, usize>,
+        visiting: &mut HashSet<String>,
+        callees: &mut Vec<usize>,
+    ) -> bool {
+        match ty {
+            Type::Struct(name) => {
+                if !visiting.insert(name.clone()) {
+                    return true;
+                }
+                let mut ok = true;
+                if let Some(sd) = self.structs.get(name.as_str()) {
+                    if let Some(ref inv_fn) = sd.json_inv_fn {
+                        match fn_idx.get(inv_fn.as_str()) {
+                            Some(&id) => callees.push(id),
+                            None => ok = false,
+                        }
+                    }
+                    for (_, fty) in &sd.fields {
+                        if !self.collect_json_decode_invs(fty, fn_idx, visiting, callees) {
+                            ok = false;
+                        }
+                    }
+                }
+                visiting.remove(name);
+                ok
+            }
+            Type::List(inner) | Type::Option(inner) => {
+                self.collect_json_decode_invs(inner, fn_idx, visiting, callees)
+            }
+            Type::Map(_, v) => self.collect_json_decode_invs(v, fn_idx, visiting, callees),
+            Type::Result(ok, err) => {
+                self.collect_json_decode_invs(ok, fn_idx, visiting, callees)
+                    && self.collect_json_decode_invs(err, fn_idx, visiting, callees)
+            }
+            _ => true,
+        }
+    }
+
+    fn explain_json_decode_invs(
+        &self,
+        mir: &'a MirProgram,
+        fn_name: &str,
+        ty: &Type,
+        visiting: &mut HashSet<String>,
+        seen: &mut HashSet<&'a str>,
+    ) -> Option<String> {
+        match ty {
+            Type::Struct(name) => {
+                if !visiting.insert(name.clone()) {
+                    return None;
+                }
+                let mut reason = None;
+                if let Some(sd) = self.structs.get(name.as_str()) {
+                    if let Some(ref inv_fn) = sd.json_inv_fn
+                        && !self.eligible.contains(inv_fn.as_str())
+                    {
+                        if let Some(g) = mir.funcs.iter().find(|g| g.name == *inv_fn)
+                            && !seen.contains(g.name.as_str())
+                        {
+                            reason = self.explain_fn(mir, g, seen);
+                        }
+                        if reason.is_none() {
+                            reason = Some(format!("`{fn_name}` uses unsupported invariant `{inv_fn}`"));
+                        }
+                    }
+                    if reason.is_none() {
+                        for (_, fty) in &sd.fields {
+                            if let Some(r) = self.explain_json_decode_invs(mir, fn_name, fty, visiting, seen) {
+                                reason = Some(r);
+                                break;
+                            }
+                        }
+                    }
+                }
+                visiting.remove(name);
+                reason
+            }
+            Type::List(inner) | Type::Option(inner) => {
+                self.explain_json_decode_invs(mir, fn_name, inner, visiting, seen)
+            }
+            Type::Map(_, v) => self.explain_json_decode_invs(mir, fn_name, v, visiting, seen),
+            Type::Result(ok, err) => self
+                .explain_json_decode_invs(mir, fn_name, ok, visiting, seen)
+                .or_else(|| self.explain_json_decode_invs(mir, fn_name, err, visiting, seen)),
+            _ => None,
+        }
+    }
+
     fn expr_scan(&self, e: &MirExpr, fn_idx: &HashMap<&str, usize>, callees: &mut Vec<usize>) -> bool {
         if !self.supports(&e.ty) {
             return self.target == Target::Native && matches!(&e.kind, MirExprKind::Intrinsic { name, args }
@@ -378,6 +469,11 @@ impl<'a> Codegen<'a> {
                         _ => return false,
                     }
                     return self.expr_scan(&args[0], fn_idx, callees) && self.expr_scan(&args[1], fn_idx, callees);
+                }
+                if name == "json_decode"
+                    && !self.collect_json_decode_invs(&e.ty, fn_idx, &mut HashSet::new(), callees)
+                {
+                    return false;
                 }
                 self.intrinsic(name) && args.iter().all(|a| self.expr_scan(a, fn_idx, callees))
             }
@@ -635,6 +731,12 @@ impl<'a> Codegen<'a> {
                 if !self.intrinsic(name) {
                     return Some(format!("`{fn_name}` uses unsupported call `{name}`"));
                 }
+                if name == "json_decode"
+                    && let Some(reason) =
+                        self.explain_json_decode_invs(mir, fn_name, &e.ty, &mut HashSet::new(), seen)
+                {
+                    return Some(reason);
+                }
                 args.iter().find_map(|a| self.explain_expr(mir, fn_name, a, seen))
             }
             MirExprKind::FnRef(name) => {
@@ -781,7 +883,7 @@ impl<'a> Codegen<'a> {
             | "view_utf8" | "view_parse_i64" | "view_to_owned" | "text_view_to_owned" => true,
             "simd_splat" | "simd_load" | "simd_load_window" | "simd_store" | "simd_store_window"
             | "simd_extract" | "simd_add" | "simd_sub" | "simd_mul" | "simd_min" | "simd_max"
-            | "simd_eq" | "simd_lt" | "simd_movemask" | "simd_any" | "simd_all" => true,
+            | "simd_eq" | "simd_lt" | "simd_fma" | "simd_movemask" | "simd_any" | "simd_all" => true,
             "clock_us" | "now_ms" | "sleep_ms" | "env_get" | "signal_should_stop"
             | "fs_open_write" | "fs_open_read" | "fs_open_rw" | "fs_pread"
             | "fs_pwrite" | "fs_size" | "fs_read_bytes" | "fs_write_bytes" | "fs_write_i64_buf"
@@ -804,7 +906,7 @@ impl<'a> Codegen<'a> {
             | "map_reserve" | "map_capacity"
             | "chan" | "mutex_new" | "send" | "recv" | "recv_timeout" | "runtime_stats"
             | "sched_workers" | "parallel_map_with" | "http_serve_start" => self.target == Target::Native,
-            "min" | "max" | "clamp" | "sqrt" | "sin" | "cos" | "abs" | "consume" | "black_box" | "host_log" | "print"
+            "min" | "max" | "clamp" | "sqrt" | "sin" | "cos" | "abs" | "fma" | "consume" | "black_box" | "host_log" | "print"
             | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
             | "is_some" | "is_none" | "is_ok" | "is_err"
             | "list_slice" | "list_pop" | "list_copy"
@@ -848,6 +950,7 @@ mod tests {
                 value: false,
                 fields,
                 field_json: Vec::new(),
+                json_inv_fn: None,
             });
         }
         let mut funcs = Vec::with_capacity(n);
