@@ -49,7 +49,7 @@ Use `import std/url`, `import std/router`, `import std/ws`, `import std/uuid` an
 Effects: `needs { ... }`. Contracts: `requires`/`ensures`/`invariant` (Z3; `--no-cache`; site-specific release check elision). SIMD: `u8x16`/`i64x4`/`f32x4`/`f64x2`/`Mask<N>`. Arenas: `arena { let r: ArenaRef<T> = arena.alloc(v); let xs: [T] = arena.list(cap) }`. `Table`/`Idx`, `Pool`/`Id`, `linear struct`.
 "##);
 
-pub const MAGIC_SKILL_FULL: &str = r##"# Magic (.mg) v0.4.0 - Canonical Language & Compiler Reference
+pub const MAGIC_SKILL_FULL: &str = r##"# Magic (.mg) v0.4.2 - Canonical Language & Compiler Reference
 
 ## Build a command-line tool
 

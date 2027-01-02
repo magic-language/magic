@@ -6,7 +6,7 @@
 
 # Magic (`.mg`)
 
-Magic v0.4.0 is a small, statically typed language with explicit capabilities, safe portable SIMD, scoped lexical arenas, multi-core work-stealing execution, and optional parallel Z3 proofs with site-specific check elision in release builds. Run and test Magic programs on the included VM, or compile them to native executables or WebAssembly.
+Magic v0.4.2 is a small, statically typed language with explicit capabilities, safe portable SIMD, scoped lexical arenas, multi-core work-stealing execution, and optional parallel Z3 proofs with site-specific check elision in release builds. Run and test Magic programs on the included VM, or compile them to native executables or WebAssembly.
 
 [Read the docs](docs/README.md) · [Read the spec](spec.md) · [Browse the examples](examples/) · [See checked benchmarks](https://github.com/magic-language/benchmarks)
 
@@ -98,6 +98,12 @@ magic build --wasm examples/sandboxed_plugin.mg -o target/plugin.wasm
 - Both the VM and native runtimes scale across available CPU cores (up to 256,
   respecting Linux CPU affinity and `MAGIC_THREADS`) with per-worker sharded
   `epoll`/`kqueue` HTTP listeners and an unboxed scalar VM fast path.
+- Native runtime parsing and cryptography are backed by pinned, permissive-licensed
+  C libraries compiled on demand as cached object files (and never linked into
+  programs that do not use them): `yyjson 0.13.0` (RFC 8259 JSON), `picohttpparser`
+  (HTTP/1.1 framing), `Monocypher 4.0.3` (Ed25519, SHA-512, Argon2id, constant-time
+  verification and wiping), and `BearSSL 0.6` (SHA-256 and HMAC-SHA256). See
+  [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 - The embedded standard library covers URL and cookie handling (`std/url`),
   request dispatch (`std/router`), WebSocket handshakes and frames (`std/ws`),
   UUIDv7 (`std/uuid`), RFC 3339 timestamps (`std/datetime`), `fs.mtime_ms`,
@@ -129,4 +135,5 @@ contains the cross-language workloads and measurement tools.
 
 Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 Magic is available under either the [MIT license](LICENSE-MIT) or the
-[Apache License 2.0](LICENSE-APACHE).
+[Apache License 2.0](LICENSE-APACHE). Vendored native runtime libraries are
+documented in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
